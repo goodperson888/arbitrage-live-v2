@@ -2,6 +2,8 @@
 
 仓库使用 GitHub Actions 的 **Build Windows (manual)** 流水线，只接受 `workflow_dispatch` 手动触发。推送代码、推送标签和提交 PR 均不会自动打包，也不会自动创建 Release。工作流文件必须先存在于仓库默认分支，Actions 页面才会显示手动入口。
 
+2026-12-07 已完成首次 Windows 发行验收，构建版本、运行编号与校验值见 [Windows 发行验收记录](windows-acceptance-2026-12-07.md)。
+
 ## 在 GitHub 打包和下载
 
 1. 打开仓库的 **Actions**，选择 **Build Windows (manual)**。
