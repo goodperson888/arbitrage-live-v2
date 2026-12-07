@@ -1,0 +1,254 @@
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import threading
+import zlib
+from contextlib import contextmanager
+from pathlib import Path
+
+from .common import Rejected, canonical, digest, now_us
+
+ENTITY_KINDS = ("bundles", "instances", "orders", "fills", "positions")
+OPEN_ORDERS = ("INTENT", "PREPARED", "SUBMITTING", "ACKNOWLEDGED", "PARTIAL", "UNKNOWN", "CANCEL_REQUESTED")
+
+
+def initial_state():
+    return dict(
+        version=1,
+        active=None,
+        bundles={},
+        instances={},
+        orders={},
+        fills={},
+        positions={},
+        config=dict(
+            allocation="100",
+            maxOrder="10",
+            maxExposure="25",
+            maxDailyLoss="10",
+            maxDrawdown="20",
+            maxClockUs=500000,
+            maxBookAgeUs=2000000,
+            maxWalletAgeUs=15000000,
+            baseAmount=None,
+        ),
+        wallet=dict(balance=None, allowance=None, atUs=0, status="未连接"),
+        daily={},
+        peakEquity="0",
+        pnl="0",
+        halted=None,
+        lastTickUs=0,
+        market=None,
+        probes={},
+        trail=[],
+        grid=None,
+        observedMarket=None,
+    )
+
+
+class Store:
+    """One writer per data directory; every state transition and event commits together."""
+
+    def __init__(self, directory: Path):
+        self.directory = Path(directory).resolve()
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.lock = threading.RLock()
+        self._file = (self.directory / "writer.lock").open("a+b")
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                self._file.seek(0)
+                self._file.write(b"0")
+                self._file.flush()
+                self._file.seek(0)
+                msvcrt.locking(self._file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(self._file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            self._file.close()
+            raise Rejected("该数据目录已有 V2 进程，禁止重复运行") from None
+        self.path = self.directory / "live-v2.sqlite3"
+        self.db = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=FULL")
+        self.db.executescript("""
+          CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS events (
+            seq INTEGER PRIMARY KEY, at_us INTEGER NOT NULL, kind TEXT NOT NULL,
+            body TEXT NOT NULL, previous_hash TEXT NOT NULL, hash TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS observations (
+            at_us INTEGER PRIMARY KEY, body TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS entities (
+            kind TEXT NOT NULL, id TEXT NOT NULL, body BLOB NOT NULL,
+            status TEXT NOT NULL, at_us INTEGER NOT NULL, owner TEXT NOT NULL,
+            PRIMARY KEY(kind,id));
+          CREATE INDEX IF NOT EXISTS entity_status ON entities(kind,status,at_us);
+          CREATE INDEX IF NOT EXISTS entity_owner ON entities(kind,owner);
+        """)
+        self.db.execute("INSERT OR IGNORE INTO state VALUES(1, ?)", (canonical(initial_state()).decode(),))
+        # A local schema transition is atomic; previous V2 snapshots are never reset.
+        meta = self._decode(self.db.execute("SELECT body FROM state WHERE id=1").fetchone()[0])
+        if any(kind in meta for kind in ENTITY_KINDS):
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                for kind in ENTITY_KINDS:
+                    for key, value in meta.pop(kind, {}).items():
+                        self._write_entity(kind, key, value)
+                meta["entitySchema"] = 1
+                self.db.execute("UPDATE state SET body=? WHERE id=1", (self._encode(meta),))
+                self.db.execute("COMMIT")
+            except BaseException:
+                self.db.execute("ROLLBACK")
+                raise
+        if meta.get("entitySchema") != 1:
+            raise Rejected("未知V2账本结构，不能自动重置")
+        statuses = (*OPEN_ORDERS, "FILLED", "PARTIAL_FILLED", "CANCELED", "REJECTED")
+        placeholders = ",".join("?" for _ in statuses)
+        if self.db.execute(
+            f"SELECT 1 FROM entities WHERE kind='orders' AND status NOT IN ({placeholders}) LIMIT 1", statuses
+        ).fetchone():
+            raise Rejected("存在未知订单状态，禁止静默恢复")
+        if os.name != "nt":
+            os.chmod(self.path, 0o600)
+
+    @staticmethod
+    def _encode(value):
+        return b"Z" + zlib.compress(canonical(value), 3)
+
+    @staticmethod
+    def _decode(body):
+        return json.loads(zlib.decompress(body[1:]) if isinstance(body, bytes) and body[:1] == b"Z" else body)
+
+    def _write_entity(self, kind, key, value):
+        at = value.get("updatedUs", value.get("createdUs", value.get("resolvedUs", 0)))
+        owner = value.get("orderId", value.get("instanceId", ""))
+        self.db.execute(
+            "INSERT INTO entities(kind,id,body,status,at_us,owner) VALUES(?,?,?,?,?,?) "
+            "ON CONFLICT(kind,id) DO UPDATE SET body=excluded.body,status=excluded.status,"
+            "at_us=excluded.at_us,owner=excluded.owner",
+            (kind, key, self._encode(value), value.get("status", ""), at, owner),
+        )
+
+    def read(self):
+        """Working set: all unresolved exposure plus recent history. Full history stays indexed."""
+        with self.lock:
+            state = self._decode(self.db.execute("SELECT body FROM state WHERE id=1").fetchone()[0])
+            for kind in ("bundles", "instances"):
+                state[kind] = {
+                    key: self._decode(body)
+                    for key, body in self.db.execute("SELECT id,body FROM entities WHERE kind=?", (kind,))
+                }
+            for kind, statuses in (("orders", OPEN_ORDERS), ("positions", ("OPEN",))):
+                placeholders = ",".join("?" for _ in statuses)
+                rows = self.db.execute(
+                    f"SELECT id,body FROM entities WHERE kind=? AND (status IN ({placeholders}) OR id IN "
+                    "(SELECT id FROM entities WHERE kind=? ORDER BY rowid DESC LIMIT 100)) ORDER BY rowid",
+                    (kind, *statuses, kind),
+                )
+                state[kind] = {key: self._decode(body) for key, body in rows}
+            keys = list(state["orders"])
+            state["fills"] = {}
+            if keys:
+                placeholders = ",".join("?" for _ in keys)
+                state["fills"] = {
+                    key: self._decode(body)
+                    for key, body in self.db.execute(
+                        f"SELECT id,body FROM entities WHERE kind='fills' AND owner IN ({placeholders})", keys
+                    )
+                }
+            return state
+
+    @contextmanager
+    def transaction(self):
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                state = self.read()
+                previous = {kind: {k: canonical(v) for k, v in state[kind].items()} for kind in ENTITY_KINDS}
+                yield state
+                for kind in ENTITY_KINDS:
+                    for key, value in state[kind].items():
+                        if previous[kind].get(key) != canonical(value):
+                            self._write_entity(kind, key, value)
+                metadata = {k: v for k, v in state.items() if k not in ENTITY_KINDS}
+                self.db.execute("UPDATE state SET body=? WHERE id=1", (self._encode(metadata),))
+                self.db.execute("COMMIT")
+            except BaseException:
+                self.db.execute("ROLLBACK")
+                raise
+
+    def history(self, kind, cursor=None, limit=100):
+        if kind not in {"orders", "positions", "fills", "instances"}:
+            raise Rejected("未知历史记录类型")
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT rowid,body FROM entities WHERE kind=? AND rowid < ? ORDER BY rowid DESC LIMIT ?",
+                (kind, cursor if cursor is not None else 9223372036854775807, min(100, max(1, limit))),
+            ).fetchall()
+            return dict(
+                items=[self._decode(body) for _, body in rows], nextCursor=rows[-1][0] if rows else None
+            )
+
+    def event(self, kind, *, at_us=None, **details):
+        # Called inside a state transaction so a crash cannot separate money and evidence.
+        row = self.db.execute("SELECT seq, hash FROM events ORDER BY seq DESC LIMIT 1").fetchone()
+        seq, previous = (row[0] + 1, row[1]) if row else (1, "0" * 64)
+        at = now_us() if at_us is None else at_us
+        body = canonical(details).decode()
+        hashed = digest(dict(seq=seq, atUs=at, type=kind, details=details, previousHash=previous))
+        self.db.execute("INSERT INTO events VALUES(?,?,?,?,?,?)", (seq, at, kind, body, previous, hashed))
+
+    def events(self, limit=100):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT seq,at_us,kind,body,hash FROM events ORDER BY seq DESC LIMIT ?",
+                (min(500, max(1, limit)),),
+            ).fetchall()
+        return [dict(seq=r[0], atUs=r[1], type=r[2], details=json.loads(r[3]), hash=r[4]) for r in rows]
+
+    def events_after(self, after_seq=0, limit=100):
+        """Forward-only, bounded read API; transition evidence is never pruned."""
+        if type(after_seq) is not int or not 0 <= after_seq <= 9223372036854775807:
+            raise Rejected("afterSeq必须是非负整数")
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise Rejected("limit必须为1至500的整数")
+        with self.lock:
+            latest = self.db.execute("SELECT COALESCE(MAX(seq),0) FROM events").fetchone()[0]
+            rows = self.db.execute(
+                "SELECT seq,at_us,kind,body,previous_hash,hash FROM events "
+                "WHERE seq > ? ORDER BY seq LIMIT ?", (after_seq, limit + 1),
+            ).fetchall()
+        items = [dict(seq=r[0], atUs=r[1], type=r[2], details=json.loads(r[3]),
+                      previousHash=r[4], hash=r[5]) for r in rows[:limit]]
+        return dict(schemaVersion=1, items=items,
+                    nextAfterSeq=items[-1]["seq"] if items else after_seq,
+                    hasMore=len(rows) > limit, latestSeq=latest)
+
+    def observe(self, at, snapshot):
+        # Bounded audit samples; full opportunity evidence belongs to transition events.
+        for book in snapshot.get("books", {}).values():
+            book["asks"] = book["asks"][:20]
+        body = zlib.compress(canonical(snapshot), level=3)
+        self.db.execute("INSERT OR IGNORE INTO observations VALUES(?,?)", (at, body))
+        # Compressed one-second snapshots for 24h; money and transition events are never pruned.
+        self.db.execute("DELETE FROM observations WHERE at_us < ?", (at - 24 * 3600 * 1000000,))
+
+    def verify_events(self):
+        previous = "0" * 64
+        with self.lock:
+            for seq, at, kind, body, prev, hashed in self.db.execute("SELECT * FROM events ORDER BY seq"):
+                if prev != previous or hashed != digest(
+                    dict(seq=seq, atUs=at, type=kind, details=json.loads(body), previousHash=prev)
+                ):
+                    raise Rejected("审计链损坏，禁止恢复交易")
+                previous = hashed
+
+    def close(self):
+        with self.lock:
+            self.db.close()
+            self._file.close()

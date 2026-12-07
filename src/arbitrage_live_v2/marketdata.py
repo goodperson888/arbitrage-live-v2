@@ -1,0 +1,413 @@
+from __future__ import annotations
+
+import asyncio
+import importlib
+import json
+import threading
+from copy import deepcopy
+
+from .common import Rejected, dec, now_us, safe_error
+from .pricing import parse_fee
+
+MINUTE = 60000000
+ROUND = 5 * MINUTE
+CLOB = "https://clob.polymarket.com"
+GAMMA = "https://gamma-api.polymarket.com"
+BINANCE = "https://api.binance.com"
+
+
+class Features:
+    """I/O adapter around the exact shared FeatureState; no duplicated indicators."""
+
+    def __init__(self, core, saved=None):
+        core.require()
+        shared = importlib.import_module("arb_research.portable_strategy.features")
+        self.state = shared.FeatureState()
+        if saved:
+            for key, state in saved["trends"].items():
+                tf, period, factor = key.split(":")
+                self.state.trends[(int(tf), int(period), float(factor))].s = state
+            for field in ("rows", "ema", "five", "minutes"):
+                setattr(self.state, field, deepcopy(saved[field]))
+            self.state.last_end = {int(k): v for k, v in saved["ends"].items()}
+            self.state.ema_state = {int(k): v for k, v in saved["ema_state"].items()}
+
+    @property
+    def minutes(self):
+        return self.state.minutes
+
+    @staticmethod
+    def validate_bar(tf, bar, received):
+        if bar["endUs"] > received or received < bar["openUs"]:
+            raise Rejected("未收盘或未来K线不能进入指标")
+        if bar["endUs"] - bar["openUs"] != tf * MINUTE or bar["openUs"] % (tf * MINUTE):
+            raise Rejected("K线周期或边界不匹配")
+        for field in ("open", "high", "low", "close"):
+            dec(bar[field], minimum="0.00000001")
+        if not (
+            bar["low"] <= min(bar["open"], bar["close"]) <= max(bar["open"], bar["close"]) <= bar["high"]
+        ):
+            raise Rejected("OHLC边界不一致")
+
+    def push(self, tf, bar, received):
+        self.validate_bar(tf, bar, received)
+        if bar["endUs"] <= self.state.last_end[tf]:
+            return False
+        self.state._push(tf, bar, received)
+        return True
+
+    def minute(self, bar, received):
+        self.validate_bar(1, bar, received)
+        if bar["endUs"] <= self.state.last_end[1]:
+            return False
+        self.state.accept_bar(bar, received)
+        return True
+
+    def snapshot(self):
+        return deepcopy(dict(rows=self.state.rows, ema=self.state.ema, five=self.state.five))
+
+    def checkpoint(self):
+        return deepcopy(
+            dict(
+                trends={
+                    f"{tf}:{period}:{factor:g}": t.s for (tf, period, factor), t in self.state.trends.items()
+                },
+                rows=self.state.rows,
+                ema=self.state.ema,
+                five=self.state.five,
+                minutes=self.state.minutes,
+                ends=self.state.last_end,
+                ema_state=self.state.ema_state,
+            )
+        )
+
+
+def normalize_market(raw, start):
+    slug = f"btc-updown-5m-{start // 1000000}"
+    if raw.get("slug") != slug or not raw.get("active") or raw.get("closed"):
+        raise Rejected("市场不是当前可用BTC五分钟场次")
+    outcomes, tokens = raw.get("outcomes"), raw.get("clobTokenIds")
+    outcomes = json.loads(outcomes) if isinstance(outcomes, str) else outcomes
+    tokens = json.loads(tokens) if isinstance(tokens, str) else tokens
+    if not isinstance(outcomes, list) or not isinstance(tokens, list) or len(outcomes) != len(tokens):
+        raise Rejected("Token与Outcome映射缺失")
+    by_outcome = {str(k).upper(): str(v) for k, v in zip(outcomes, tokens)}
+    if set(by_outcome) != {"UP", "DOWN"} or len(set(by_outcome.values())) != 2:
+        raise Rejected("市场必须有两个不同的UP/DOWN Token")
+    condition = raw.get("conditionId")
+    if not isinstance(condition, str) or not condition.startswith("0x") or len(condition) != 66:
+        raise Rejected("缺少有效conditionId")
+    # Never use Gamma startDate: it is often the market creation date.
+    from datetime import datetime
+
+    end = int(datetime.fromisoformat(raw["endDate"].replace("Z", "+00:00")).timestamp() * 1000000)
+    if end != start + ROUND:
+        raise Rejected("市场结束时间与slug五分钟边界不一致")
+    return dict(
+        marketId=str(raw["id"]),
+        conditionId=condition,
+        slug=slug,
+        startUs=start,
+        endUs=end,
+        tokenByOutcome=by_outcome,
+        question=raw.get("question", slug),
+    )
+
+
+def official_resolution(raw, market, received):
+    if raw.get("condition_id") != market["conditionId"] or raw.get("closed") is not True:
+        return None
+    tokens = raw.get("tokens", [])
+    winners = [t for t in tokens if t.get("winner") is True]
+    if len(winners) != 1:
+        return None
+    winner = str(winners[0].get("outcome", "")).upper()
+    if winner not in {"UP", "DOWN"} or str(winners[0].get("token_id")) != market["tokenByOutcome"][winner]:
+        raise Rejected("官方结算Token不匹配")
+    if received < market["endUs"]:
+        raise Rejected("官方结果出现在结束时间之前")
+    return dict(
+        winner=winner, receivedUs=received, source="CLOB tokens.winner", conditionId=market["conditionId"]
+    )
+
+
+class Feed:
+    def __init__(self, core, store, *, proxy=None):
+        self.core, self.store, self.proxy = core, store, proxy
+        self.lock = threading.RLock()
+        self.market, self.books, self.spot, self.opens, self.fee = None, {}, None, {}, None
+        self.labels, self.health = {}, {}
+        self.clock = dict(status="unsynced", atUs=0, uncertaintyUs=1000000)
+        self.features = Features(core, store.read().get("features")) if not core.error else None
+        self.running = False
+        self.stop_event = None
+
+    def snapshot(self, now=None):
+        now = now_us() if now is None else now
+        with self.lock:
+            clock = dict(self.clock)
+            if not 0 <= now - clock["atUs"] <= 45000000:
+                clock["status"] = "expired"
+            return deepcopy(
+                dict(
+                    market=self.market,
+                    books=self.books,
+                    feed=dict(
+                        timeSync=clock,
+                        spot=self.spot,
+                        opens=self.opens,
+                        status="network" if self.running else "offline",
+                    ),
+                    data=self.features.snapshot() if self.features else dict(rows={}, ema={}, five={}),
+                    fee=self.fee,
+                    labels=self.labels,
+                    health=self.health,
+                )
+            )
+
+    def book_event(self, raw, received=None):
+        received = now_us() if received is None else received
+        items = raw if isinstance(raw, list) else [raw]
+        with self.lock:
+            if not self.market:
+                return
+            for event in items:
+                kind = event.get("event_type")
+                if kind not in {"book", "price_change"}:
+                    continue
+                source = int(event.get("timestamp", 0)) * 1000
+                changes = event.get("price_changes", []) if kind == "price_change" else [event]
+                for change in changes:
+                    token = str(change.get("asset_id"))
+                    outcome = next((s for s, t in self.market["tokenByOutcome"].items() if t == token), None)
+                    if not outcome:
+                        continue
+                    old = self.books.get(outcome)
+                    if old and source < old["sourceUs"]:
+                        continue
+                    if kind == "book":
+                        asks = {str(dec(v["price"])): str(dec(v["size"], minimum=0)) for v in event["asks"]}
+                    elif old and change.get("side") == "SELL":
+                        asks = dict(old["asks"])
+                        price, size = str(dec(change["price"])), dec(change["size"], minimum=0)
+                        if size:
+                            asks[price] = str(size)
+                        else:
+                            asks.pop(price, None)
+                    else:
+                        # A bid-only update cannot refresh the age of stale asks.
+                        continue
+                    self.books[outcome] = dict(
+                        asks=sorted(asks.items(), key=lambda x: dec(x[0])),
+                        sourceUs=source,
+                        receivedUs=received,
+                        clockUncertaintyUs=self.clock["uncertaintyUs"],
+                        tokenId=token,
+                    )
+
+    def checkpoint(self):
+        if self.features:
+            with self.lock:
+                saved = self.features.checkpoint()
+            with self.store.transaction() as state:
+                state["features"] = saved
+
+    async def get(self, url, params=None):
+        response = await self.http.get(url, params=params)
+        response.raise_for_status()
+        return response.json()
+
+    async def _retry(self, name, job):
+        delay = 1
+        while not self.stop_event.is_set():
+            try:
+                await job()
+                delay = 1
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                with self.lock:
+                    self.health[name] = dict(status="reconnecting", error=safe_error(exc), atUs=now_us())
+                    if name == "polymarket_book":
+                        self.books = {}
+                await asyncio.sleep(delay)
+                delay = min(30, delay * 2)
+
+    async def _clock(self):
+        offsets, uncertainties = [], []
+        for venue, url in (("binance", BINANCE + "/api/v3/time"), ("clob", CLOB + "/time")):
+            before = now_us()
+            result = await self.get(url)
+            after = now_us()
+            remote = int(result["serverTime"]) * 1000 if venue == "binance" else int(result) * 1000000
+            offsets.append(remote - (before + after) // 2)
+            uncertainties.append((after - before) // 2 + (500000 if venue == "clob" else 1000))
+        with self.lock:
+            self.clock = dict(
+                status="synced"
+                if all(
+                    abs(offset) - uncertainty <= 500000 for offset, uncertainty in zip(offsets, uncertainties)
+                )
+                else "skewed",
+                offsetsUs=offsets,
+                uncertaintyUs=min(uncertainties),
+                atUs=now_us(),
+            )
+        await asyncio.sleep(15)
+
+    async def _bootstrap(self):
+        if not self.features:
+            return
+        # Sequential prefix construction avoids concurrent REST / WS seed races.
+        for tf, interval in ((1, "1m"), (5, "5m"), (15, "15m"), (60, "1h")):
+            rows = await self.get(
+                BINANCE + "/api/v3/klines", dict(symbol="BTCUSDT", interval=interval, limit=500)
+            )
+            received = now_us()
+            with self.lock:
+                for row in rows:
+                    bar = dict(
+                        openUs=int(row[0]) * 1000,
+                        endUs=(int(row[0]) + tf * 60000) * 1000,
+                        open=float(row[1]),
+                        high=float(row[2]),
+                        low=float(row[3]),
+                        close=float(row[4]),
+                    )
+                    if bar["endUs"] <= received:
+                        self.features.push(tf, bar, received)
+                    if tf == 1:
+                        self.opens[str(bar["openUs"])] = dict(price=bar["open"], receivedUs=received)
+                        if bar["endUs"] <= received:
+                            self.features.minutes[str(bar["openUs"])] = bar
+        self.opens = dict(sorted(self.opens.items(), key=lambda x: int(x[0]))[-20:])
+        self.checkpoint()
+
+    async def _binance(self):
+        from websockets.asyncio.client import connect
+
+        await self._bootstrap()
+        url = "wss://stream.binance.com:9443/stream?streams=btcusdt@trade/btcusdt@kline_1m"
+        async with connect(url, proxy=self.proxy, ping_interval=20, close_timeout=3) as ws:
+            with self.lock:
+                self.health["binance"] = dict(status="connected", atUs=now_us())
+            while not self.stop_event.is_set():
+                payload = json.loads(await asyncio.wait_for(ws.recv(), timeout=10))["data"]
+                received = now_us()
+                with self.lock:
+                    if payload["e"] == "trade":
+                        source = int(payload["T"]) * 1000
+                        if self.spot is None or source >= self.spot["sourceUs"]:
+                            self.spot = dict(
+                                price=float(dec(payload["p"], minimum="0.01")),
+                                sourceUs=source,
+                                receivedUs=received,
+                                clockUncertaintyUs=self.clock["uncertaintyUs"],
+                            )
+                    elif payload["e"] == "kline":
+                        k = payload["k"]
+                        opened = int(k["t"]) * 1000
+                        self.opens[str(opened)] = dict(price=float(k["o"]), receivedUs=received)
+                        self.opens = dict(sorted(self.opens.items(), key=lambda x: int(x[0]))[-20:])
+                        if k["x"] is True and self.features:
+                            self.features.minute(
+                                dict(
+                                    openUs=opened,
+                                    endUs=(int(k["T"]) + 1) * 1000,
+                                    open=float(k["o"]),
+                                    high=float(k["h"]),
+                                    low=float(k["l"]),
+                                    close=float(k["c"]),
+                                ),
+                                received,
+                            )
+                if payload["e"] == "kline" and payload["k"]["x"] is True:
+                    self.checkpoint()
+
+    async def _polymarket(self):
+        from websockets.asyncio.client import connect
+
+        start = now_us() // ROUND * ROUND
+        raw = await self.get(GAMMA + "/markets/slug/" + f"btc-updown-5m-{start // 1000000}")
+        market = normalize_market(raw, start)
+        fee_raw = await self.get(CLOB + "/clob-markets/" + market["conditionId"])
+        fee = parse_fee(fee_raw, received_us=now_us())
+        with self.lock:
+            self.market, self.books, self.fee = market, {}, fee
+        url = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
+        async with connect(url, proxy=self.proxy, ping_interval=None, close_timeout=3) as ws:
+            await ws.send(
+                json.dumps(
+                    dict(
+                        type="market",
+                        assets_ids=list(market["tokenByOutcome"].values()),
+                        custom_feature_enabled=True,
+                    )
+                )
+            )
+            with self.lock:
+                self.health["polymarket_book"] = dict(status="connected", atUs=now_us())
+            last_ping, last_fee, last_message = now_us(), now_us(), now_us()
+            while now_us() < market["endUs"] and not self.stop_event.is_set():
+                try:
+                    data = await asyncio.wait_for(ws.recv(), timeout=1)
+                    last_message = now_us()
+                    if data not in ("PONG", "PING"):
+                        self.book_event(json.loads(data))
+                except asyncio.TimeoutError:
+                    pass
+                if now_us() - last_message > 12000000:
+                    raise Rejected("盘口流心跳超时，需要重新建立完整盘口")
+                if now_us() - last_ping >= 5000000:
+                    await ws.send("PING")
+                    last_ping = now_us()
+                if now_us() - last_fee >= 15000000:
+                    fee_raw = await self.get(CLOB + "/clob-markets/" + market["conditionId"])
+                    with self.lock:
+                        self.fee = parse_fee(fee_raw, received_us=now_us())
+                    last_fee = now_us()
+        with self.lock:
+            self.books = {}
+
+    async def _settlements(self):
+        state = self.store.read()
+        held = {
+            p["market"]["marketId"]: p["market"] for p in state["positions"].values() if p["status"] == "OPEN"
+        }
+        for market in held.values():
+            if now_us() < market["endUs"]:
+                continue
+            raw = await self.get(CLOB + "/markets/" + market["conditionId"])
+            label = official_resolution(raw, market, now_us())
+            if label:
+                with self.lock:
+                    self.labels[market["marketId"]] = label
+                    self.labels = dict(list(self.labels.items())[-100:])
+        await asyncio.sleep(5)
+
+    async def run(self):
+        import httpx
+
+        self.running = True
+        self.stop_event = asyncio.Event()
+        try:
+            async with httpx.AsyncClient(
+                proxy=self.proxy, timeout=8, follow_redirects=False, trust_env=False
+            ) as self.http:
+                tasks = [
+                    asyncio.create_task(self._retry(name, job))
+                    for name, job in (
+                        ("clock_sync", self._clock),
+                        ("binance", self._binance),
+                        ("polymarket_book", self._polymarket),
+                        ("polymarket_settlement", self._settlements),
+                    )
+                ]
+                try:
+                    await self.stop_event.wait()
+                finally:
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            self.running = False

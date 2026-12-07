@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "arbitrage-live-v2"
+version = "0.1.0"
+description = "Independent strategy bundle execution host"
+requires-python = ">=3.11"
+dependencies = ["websockets>=15,<16", "httpx>=0.28,<0.29"]
+
+[project.optional-dependencies]
+live = ["polymarket-client==0.21.0"]
+dev = ["pytest>=8,<9", "ruff>=0.11,<1"]
+
+[project.scripts]
+arb-live-v2 = "arbitrage_live_v2.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+arbitrage_live_v2 = ["static/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]

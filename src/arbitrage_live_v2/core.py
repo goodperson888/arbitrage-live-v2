@@ -1,0 +1,101 @@
+from __future__ import annotations
+
+import importlib
+import os
+import sys
+from pathlib import Path
+
+from .common import Rejected, digest, reject_secrets, strict_json
+
+
+class PortableCore:
+    """No strategy logic lives here. Only the paper-owned package is imported."""
+
+    def __init__(self, directory: Path | None = None):
+        root = Path(__file__).resolve().parents[2]
+        requested = directory or os.environ.get("ARB_V2_CORE_DIR")
+        candidates = [
+            root / "vendor/arb_research/portable_strategy",
+            Path(__file__).parent.parent / "arb_research/portable_strategy",
+            root.parent / "arbitrage-research/src/arb_research/portable_strategy",
+        ]
+        if requested:
+            candidates = [requested]
+        self.directory = next((Path(p).resolve() for p in candidates if p and Path(p).is_dir()), None)
+        self.error = None
+        self.descriptor = None
+        self.bundle = self.runtime = None
+        if self.directory is None:
+            self.error = "共享 portable_strategy 尚未交付；导入、启动均不可用"
+            return
+        # Import its real namespace and nothing from the research application or its services.
+        # A development checkout is read-only to this host, including Python cache files.
+        sys.dont_write_bytecode = True
+        sys.path.insert(0, str(self.directory.parent.parent))
+        try:
+            self.bundle = importlib.import_module("arb_research.portable_strategy.bundle")
+            self.runtime = importlib.import_module("arb_research.portable_strategy.runtime")
+            loaded = Path(self.runtime.__file__).resolve().parent
+            if loaded != self.directory:
+                raise Rejected("共享核心路径冲突，请使用独立进程")
+            self.descriptor = self.bundle.runtime_descriptor()
+        except Exception as exc:
+            self.error = f"共享核心加载失败：{type(exc).__name__}"
+
+    def require(self):
+        if self.error:
+            raise Rejected(self.error)
+        try:
+            current = self.bundle.runtime_descriptor()
+        except OSError:
+            raise Rejected("共享核心文件不可读；保留账本并停止新增交易") from None
+        if self.descriptor != current:
+            raise Rejected("共享核心在进程运行时发生变化，请重新启动并校验策略包")
+
+    def validate(self, raw: bytes):
+        self.require()
+        value = strict_json(raw)
+        if not isinstance(value, dict):
+            raise Rejected("策略包必须是对象")
+        reject_secrets(value)
+        # The shared validator is authoritative for runtime/sourceHash and definition boundaries.
+        try:
+            self.bundle.validate_bundle(value)
+        except Exception as exc:
+            raise Rejected(f"共享契约校验失败：{type(exc).__name__}: {str(exc)[:180]}") from None
+        return value
+
+    def probe(self, *args, **kwargs):
+        self.require()
+        return self.runtime.probe(*args, **kwargs)
+
+    def decide(self, *args, **kwargs):
+        self.require()
+        return self.runtime.decide(*args, **kwargs)
+
+    @property
+    def status(self):
+        error = self.error
+        if not error:
+            try:
+                self.require()
+            except Rejected as exc:
+                error = str(exc)
+        return dict(
+            ready=not error,
+            error=error,
+            path=str(self.directory) if self.directory else None,
+            runtime=self.descriptor,
+            host="0.1.0",
+            contract="strategy_bundle_v1",
+        )
+
+
+def run_config_hash(bundle, config):
+    return digest(
+        dict(
+            contentHash=bundle["contentHash"],
+            overrides=config,
+            execution=dict(orderDelayUs=0, feeSource="venue", orderType="FAK"),
+        )
+    )

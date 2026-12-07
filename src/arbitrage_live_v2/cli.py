@@ -1,0 +1,153 @@
+from __future__ import annotations
+
+import argparse
+import asyncio
+import os
+import signal
+import sys
+import threading
+from pathlib import Path
+
+from .common import now_us, safe_error
+from .core import PortableCore
+from .engine import Engine, UNRESOLVED
+from .marketdata import Feed
+from .server import make_server
+from .store import Store
+from .transport import VenueTransport
+
+
+class Worker:
+    def __init__(self, engine, feed, network=False):
+        self.engine, self.feed, self.network = engine, feed, network
+        self.stop = threading.Event()
+        self.loop = None
+        self.threads = []
+
+    def start(self):
+        def network():
+            self.loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(self.loop)
+            try:
+                self.loop.run_until_complete(self.feed.run())
+            finally:
+                self.loop.close()
+
+        def decisions():
+            last_wallet = last_reconcile = 0
+            while not self.stop.is_set():
+                try:
+                    self.engine.tick()
+                    self.engine.error = None
+                    now = now_us()
+                    state = self.engine.store.read()
+                    if self.engine.transport.connected and now - last_wallet > 5000000:
+                        self.engine.enqueue("wallet")
+                        last_wallet = now
+                    if self.engine.transport.connected and now - last_reconcile > 2000000:
+                        for order in state["orders"].values():
+                            if order["status"] in UNRESOLVED - {"INTENT", "PREPARED", "SUBMITTING"}:
+                                self.engine.enqueue("reconcile", order["id"])
+                        last_reconcile = now
+                except Exception as exc:
+                    error = safe_error(exc)
+                    if error != self.engine.error:
+                        self.engine.error = error
+                        self.engine.pause(error)
+                self.stop.wait(0.1)
+
+        if self.network:
+            self.threads.append(threading.Thread(target=network, name="v2-feeds", daemon=True))
+        self.threads.append(threading.Thread(target=decisions, name="v2-decisions", daemon=True))
+        for thread in self.threads:
+            thread.start()
+
+    def close(self):
+        self.stop.set()
+        if self.loop and self.loop.is_running() and self.feed.stop_event:
+            self.loop.call_soon_threadsafe(self.feed.stop_event.set)
+        for thread in self.threads:
+            thread.join(timeout=12)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Independent V2 strategy execution console")
+    parser.add_argument("--port", type=int, default=8782)
+    default_home = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path.cwd()
+    parser.add_argument("--data-dir", type=Path, default=default_home / "data/v2")
+    parser.add_argument(
+        "--self-check", action="store_true", help="verify the distribution without network or accounts"
+    )
+    parser.add_argument(
+        "--open-browser", action="store_true", help="open this console in the default browser"
+    )
+    parser.add_argument("--core-dir", type=Path)
+    parser.add_argument("--network", action="store_true", help="connect public read-only feeds")
+    parser.add_argument(
+        "--allow-live", action="store_true", help="allow explicit UI activation of real orders"
+    )
+    proxy_options = parser.add_mutually_exclusive_group()
+    proxy_options.add_argument("--proxy", default=os.environ.get("ARB_V2_PROXY") or "http://127.0.0.1:7890")
+    proxy_options.add_argument("--no-proxy", action="store_true", help="connect directly")
+    args = parser.parse_args(argv)
+    if args.self_check:
+        import json
+        from .healthcheck import check
+
+        print(json.dumps(check(), sort_keys=True), flush=True)
+        return
+    if args.no_proxy:
+        args.proxy = None
+    if args.allow_live and not args.network:
+        parser.error("--allow-live requires --network")
+    if args.proxy:
+        from urllib.parse import urlparse
+
+        parsed = urlparse(args.proxy)
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username
+            or parsed.password
+        ):
+            parser.error("proxy must be an HTTP(S) URL without embedded credentials")
+    store = Store(args.data_dir)
+    core = PortableCore(args.core_dir)
+    feed = Feed(core, store, proxy=args.proxy)
+    engine = Engine(store, core, feed, transport=VenueTransport(proxy=args.proxy), allow_live=args.allow_live)
+    server = make_server(engine, port=args.port)
+    worker = Worker(engine, feed, network=args.network)
+    stop = threading.Event()
+
+    def stopping(*_):
+        stop.set()
+
+    signal.signal(signal.SIGINT, stopping)
+    signal.signal(signal.SIGTERM, stopping)
+    if hasattr(signal, "SIGBREAK"):
+        signal.signal(signal.SIGBREAK, stopping)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    thread.start()
+    print(
+        f"V2 console: http://127.0.0.1:{server.server_port} | observe | public network={args.network}",
+        flush=True,
+    )
+    if args.open_browser:
+        import webbrowser
+
+        webbrowser.open(f"http://127.0.0.1:{server.server_port}")
+    try:
+        while not stop.wait(0.5):
+            pass
+    finally:
+        engine.live_enabled = False
+        server.shutdown()
+        server.server_close()
+        worker.close()
+        engine.close()
+        store.close()
+
+
+if __name__ == "__main__":
+    main()

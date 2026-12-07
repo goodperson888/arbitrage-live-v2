@@ -1,0 +1,54 @@
+# V2 架构与状态
+
+契约上游：`arbitrage-research/docs/integration/strategy_bundle_v1.md`。V2不修改该文档及共享核心。发布包附带构建时契约副本；规则及源码哈希以实际核心为准。
+
+## 模块
+
+| 模块 | 职责 |
+| --- | --- |
+| `core.py` | 定位真实共享包、严格JSON导入、版本和源码哈希检查、直接调用probe/decide |
+| `marketdata.py` | Gamma当前场次、Token映射、CLOB盘口与官方结果、币安spot及已收盘K线、共享FeatureState持久化 |
+| `pricing.py` | 平台费率报价回调、双时间新鲜度；不含策略方向或触发逻辑 |
+| `engine.py` | 独立实例、观察状态、风控门、订单关联、成交去重、结算与资金模型反馈 |
+| `transport.py` | 固定官方SDK边界，签名、一次发送、只读核对和显式撤单 |
+| `store.py` | 独占写锁、SQLite WAL/FULL、原子账户与事件提交、审计哈希链 |
+| `server.py` | 仅本机HTTP、端口占用自动回退、Host/Origin/CSRF校验、有界JSON接口与静态页面 |
+| `cli.py` | 独立进程、公共行情任务、1秒决策格、串行订单工作队列及优雅停止 |
+
+所有外部I/O只在V2适配器内。纸上网页轮询、研究服务和历史文件均不是实盘信号源。行情重连采用1–30秒退避，盘口重连时清空旧盘口；源时间回退不覆盖新值。完整盘口快照以前不接受增量初始化，bid更新不刷新ask年龄。
+
+## 核心语义
+
+每个新的1秒格先处理反馈，再在允许剩余时间及健康时钟下调用共用probe，然后调用共用decide。被EMA拒绝的首次机会同样持久化；相同场次恢复不清除探针和attempted。换场清除市场级状态，断档按gapReset分段。真实执行使用`order_delay_us=0`；观察保留300000微秒意图时序，但不模拟成交。运行哈希显式包含金额覆盖、风险配置、FAK、真实费率来源和执行时序。
+
+指标适配仅验证OHLC、已收盘、周期边界和真实收到时间，然后交由共用FeatureState。REST回补的receivedUs是本次实际收到时刻，不伪装成历史当时已收到。当前未收盘一分钟K线只可提供精确开盘锚点，不能输入收盘指标。
+
+## 订单状态
+
+`INTENT → SUBMITTING → ACKNOWLEDGED → PARTIAL → FILLED/PARTIAL_FILLED`
+
+签名前/发送前明确拒绝可到`REJECTED`；发送超时到`UNKNOWN`；撤单请求到`CANCEL_REQUESTED`，随后仍查成交。权威确认零成交并结束才到`CANCELED`。FAK只有确认成交的实际数量产生持仓，不能按请求预算虚构整笔成功。
+
+资金占用分为未决订单剩余预算、实际持仓成本、官方结果应收权益、平台核对后的可用余额。任何成功确认或结算都会使旧钱包快照过期。新单须同时满足实例可分配资金、近期实际余额/授权、单笔上限、总敞口、当日亏损和已实现回撤限制。外部未纳入账本的订单阻止新增发送。
+
+订单幂等键来自实例ID、marketId与方向。发送状态事务提交后才进入SDK。失败重试只适用于只读查询；POST不会自动重复。相同远端ID不能关联两个本地订单；同一成交ID内容冲突会拒绝记账。
+
+## 数据与运维
+
+只创建所指定V2数据目录内的`live-v2.sqlite3`、WAL/SHM和writer.lock。金融状态、成交、持仓、探针、窗口、运行覆盖和事件永久保留；1秒观察快照压缩并只保留24小时，每侧最多20档。重要探针和订单事件包含对应规则证据；观察快照不是完整交易所档案。状态和审计事件同事务提交，磁盘错误时不得发送未可靠保存的意图。
+
+订单、成交、持仓、实例和策略包按记录独立保存，事务只更新有变化的记录。工作集包含全部未决订单、全部未结算敞口和最近100条订单/持仓；完整历史不清理。只读分页接口为`GET /api/history/orders`、`positions`、`fills`、`instances`，每页最多100条，使用响应的`nextCursor`传入`?cursor=`继续读取。页内资金总额使用独立累计账和全部未决敞口，不依赖历史展示条数。
+
+真实SDK异常只记录异常类型及安全说明，不落完整请求、认证头、私钥或签名。本机凭据表单提交后清空，后端仅保存在当前进程内存，读接口和审计仅返回配置状态；也可从V2专用环境变量初始化。`POST /api/credentials`受Host/Origin/CSRF保护，暂停且无未结敞口和正在执行的账户任务时才可更新或清除；变更后余额快照失效，不自动连接。
+
+SDK 0.21.0 的 `_create` 是已审查但非稳定公共入口。其`validate_credentials=True`在已有凭据无效时会转入派生流程，因此宿主使用`False`且显式传入完整已有凭据及钱包，再调用只读`fetch_api_keys`核验；失败拒绝连接。版本锁定的HTTP适配层在首个认证GET前为全部SDK transport装入显式代理及`trust_env=False`，保留其签名和认证头解析器，不改写系统或进程代理变量。默认7890，支持`--proxy`、`ARB_V2_PROXY`及`--no-proxy`。升级前须重新核验这些私有边界；不能直接改用公共`create/ place_*`。
+
+当前实现按UTC划分当日亏损，页面统一显示北京时间。回撤门基于已实现损益，持仓可能损失另由成本敞口门控制。需要继续交易的赢单应先在平台赎回，再只读核对实际余额。未经真实账户验收，不将软件交付视为已验证实盘盈利或网络可用性。
+
+## 官方接口参考
+
+- [Polymarket订单生命周期](https://docs.polymarket.com/trading/orders/lifecycle)
+- [Polymarket创建订单](https://docs.polymarket.com/trading/orders/create)
+- [Polymarket费用](https://docs.polymarket.com/trading/fees)
+- [官方Python SDK](https://github.com/Polymarket/py-sdk)
+- [Binance Spot WebSocket流](https://developers.binance.com/docs/binance-spot-api-docs/web-socket-streams)

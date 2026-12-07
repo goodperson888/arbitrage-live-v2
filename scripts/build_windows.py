@@ -1,0 +1,210 @@
+"""Build and smoke-test the self-contained Windows x64 distribution."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import queue
+import re
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tomllib
+from urllib.request import build_opener, ProxyHandler
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(ROOT / "src"))
+from arbitrage_live_v2.common import canonical  # noqa: E402
+from arbitrage_live_v2.core import PortableCore  # noqa: E402
+
+
+def archive_release(folder, output):
+    manifest = json.loads((folder / "manifest.json").read_bytes())
+    actual = {str(p.relative_to(folder)).replace("\\", "/") for p in folder.rglob("*") if p.is_file()}
+    if actual != set(manifest["contents"]) | {"manifest.json"}:
+        raise RuntimeError("Unexpected files in the release directory")
+    for name, expected in manifest["contents"].items():
+        if hashlib.sha256((folder / name).read_bytes()).hexdigest() != expected:
+            raise RuntimeError("Release content changed before archiving: " + name)
+    with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+        for path in sorted(folder.rglob("*")):
+            if path.is_file():
+                archive.write(path, str(Path(folder.name) / path.relative_to(folder)))
+    checksum = hashlib.sha256(output.read_bytes()).hexdigest()
+    output.with_suffix(output.suffix + ".sha256").write_text(
+        checksum + "  " + output.name + "\n", encoding="ascii"
+    )
+    return checksum
+
+
+def smoke_test(executable, descriptor):
+    # No account material is passed to the build check, even on a developer machine.
+    environ = {k: v for k, v in os.environ.items() if not k.startswith("ARB_V2_")}
+    environ["PYTHONUTF8"] = "1"
+    check = subprocess.run(
+        [str(executable), "--self-check"],
+        env=environ,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        check=True,
+    )
+    health = json.loads(check.stdout)
+    if health["runtime"] != descriptor or not health["offline"]:
+        raise RuntimeError("Frozen distribution core mismatch")
+    with tempfile.TemporaryDirectory(prefix="arb-v2-exe-smoke-") as temp:
+        process = subprocess.Popen(
+            [str(executable), "--port", "0", "--data-dir", temp],
+            env=environ,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
+        )
+        lines, output = queue.Queue(), []
+
+        def read():
+            for line in process.stdout:
+                lines.put(line.rstrip())
+
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        try:
+            deadline, address = time.monotonic() + 60, None
+            while time.monotonic() < deadline:
+                try:
+                    line = lines.get(timeout=0.25)
+                except queue.Empty:
+                    if process.poll() is not None:
+                        break
+                    continue
+                output.append(line)
+                match = re.search(r"V2 console: (http://127\.0\.0\.1:\d+)", line)
+                if match:
+                    address = match.group(1)
+                    break
+            if not address:
+                raise RuntimeError("Frozen app did not start: " + "\n".join(output[-20:]))
+            opener = build_opener(ProxyHandler({}))
+            with opener.open(address + "/api/state", timeout=10) as response:
+                state = json.load(response)
+            if (
+                not state["core"]["ready"]
+                or state["core"]["runtime"] != descriptor
+                or state["liveEnabled"]
+                or state["liveAllowed"]
+                or state["orders"]
+                or state["positions"]
+                or any(state["credentialStatus"].values())
+                or state["feed"]["status"] != "offline"
+            ):
+                raise RuntimeError("Frozen app is not in the expected empty offline state")
+            for resource in ("/", "/app.js", "/style.css"):
+                with opener.open(address + resource, timeout=10) as response:
+                    if response.status != 200 or not response.read():
+                        raise RuntimeError("Missing frozen UI resource")
+            process.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
+            if process.wait(timeout=30) != 0:
+                raise RuntimeError("Frozen app did not shut down cleanly")
+            reader.join(timeout=3)
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+            process.stdout.close()
+    return dict(
+        selfCheck=True, localHttp=True, uiResources=True, offline=True, realOrders=0, gracefulExit=True
+    )
+
+
+def build():
+    if os.name != "nt" or struct.calcsize("P") != 8 or platform.machine().lower() not in {"amd64", "x86_64"}:
+        raise RuntimeError("Build this distribution on Windows x64 (use the manual GitHub workflow)")
+    core = PortableCore()
+    core.require()
+    version = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+    build_dir, output_dir = ROOT / "build/windows", ROOT / "dist"
+    build_dir.mkdir(parents=True, exist_ok=True)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="stage-", dir=build_dir) as temp:
+        stage = Path(temp)
+        command = [
+            sys.executable,
+            "-m",
+            "PyInstaller",
+            "--noconfirm",
+            "--clean",
+            "--onedir",
+            "--console",
+            "--name",
+            "ArbitrageLiveV2",
+            "--distpath",
+            str(stage / "dist"),
+            "--workpath",
+            str(stage / "work"),
+            "--specpath",
+            str(stage / "spec"),
+            "--paths",
+            str(ROOT / "src"),
+            "--collect-all",
+            "polymarket",
+            "--collect-submodules",
+            "websockets",
+            "--hidden-import",
+            "eth_hash.backends.pycryptodome",
+            "--copy-metadata",
+            "polymarket-client",
+            "--add-data",
+            str(ROOT / "src/arbitrage_live_v2/static") + os.pathsep + "arbitrage_live_v2/static",
+            "--add-data",
+            str(core.directory) + os.pathsep + "arb_research/portable_strategy",
+            str(ROOT / "launch.py"),
+        ]
+        subprocess.run(command, cwd=ROOT, check=True, timeout=900)
+        app = stage / "dist/ArbitrageLiveV2"
+        for path in (ROOT / "packaging/windows").glob("*.cmd"):
+            shutil.copyfile(path, app / path.name)
+        for name in ("README.md", "requirements-live.lock", "core-snapshot.json"):
+            shutil.copyfile(ROOT / name, app / name)
+        shutil.copytree(ROOT / "docs", app / "docs")
+        verification = smoke_test(app / "ArbitrageLiveV2.exe", core.descriptor)
+        core.require()
+        manifest = dict(
+            application="arbitrage-live-v2",
+            version=version,
+            platform="windows-x64",
+            commit=os.environ.get("GITHUB_SHA"),
+            runtime=core.descriptor,
+            verification=verification,
+            contents={
+                str(p.relative_to(app)).replace("\\", "/"): hashlib.sha256(p.read_bytes()).hexdigest()
+                for p in sorted(app.rglob("*"))
+                if p.is_file()
+            },
+        )
+        (app / "manifest.json").write_bytes(canonical(manifest))
+        output = output_dir / f"arbitrage-live-v2-{version}-windows-x64.zip"
+        checksum = archive_release(app, output)
+    return dict(output=str(output), sha256=checksum, runtime=core.descriptor, verification=verification)
+
+
+if __name__ == "__main__":
+    print(json.dumps(build(), sort_keys=True))

@@ -1,0 +1,53 @@
+# Windows 手动打包
+
+仓库使用 GitHub Actions 的 **Build Windows (manual)** 流水线，只接受 `workflow_dispatch` 手动触发。推送代码、推送标签和提交 PR 均不会自动打包，也不会自动创建 Release。工作流文件必须先存在于仓库默认分支，Actions 页面才会显示手动入口。
+
+## 在 GitHub 打包和下载
+
+1. 打开仓库的 **Actions**，选择 **Build Windows (manual)**。
+2. 点击 **Run workflow**，选择需要构建的分支，再点击绿色 **Run workflow**。
+3. 等待该次运行成功。流水线会安装锁定依赖、运行离线测试和 Ruff，再构建 Windows x64 应用，并对生成的 EXE 做离线自检。
+4. 在该次运行页面底部 **Artifacts** 下载 **ArbitrageLiveV2-Windows-x64**。产物保存30天，过期后可再次手动构建。
+
+Actions 下载文件是外层归档，解压后得到：
+
+- `arbitrage-live-v2-0.1.0-windows-x64.zip`：Windows 应用发行包。
+- `arbitrage-live-v2-0.1.0-windows-x64.zip.sha256`：发行包 SHA-256。
+
+在 PowerShell 中可核对发行包：
+
+```powershell
+Get-FileHash .\arbitrage-live-v2-0.1.0-windows-x64.zip -Algorithm SHA256
+Get-Content .\arbitrage-live-v2-0.1.0-windows-x64.zip.sha256
+```
+
+## 在 Windows 运行
+
+将发行包再次完整解压到自己的可写目录，运行 **Start-Observe.cmd**。无需预装 Python。保留 EXE 周围的完整目录结构；页面、SDK依赖和策略核心都随包提供。
+
+`Start-Offline.cmd`完全离线观察。`Start-Live.cmd`开放本地实盘申请入口，但仍以观察启动，必须在页面明确确认并通过风控后才允许下单。直接运行EXE同样默认离线观察。
+
+观察入口连接公共行情，默认代理为 `http://127.0.0.1:7890`；可按启动说明通过 `--proxy` 更换，或用 `--no-proxy` 直连。浏览器地址以控制台打印的本机地址为准。端口占用时会自动选择空闲端口。
+
+关闭时在该应用控制台按 **Ctrl+C**，等待退出。运行数据保存在所选 V2 数据目录；请继续使用独立目录。凭据在本地页面填写，当前进程中保存，重启后需重新填写。
+
+## 构建边界
+
+流水线使用 Windows Server 2022、Python 3.12 x64 和 PyInstaller，打包源码目录中的最小共享策略核心快照。GitHub 构建不依赖纸上服务，也不需要交易账户 Secret、私钥或 API 凭据。
+
+构建与自检不连接真实账户、不发送订单。打包成功只代表 Windows 发行包通过软件检查；真实账户联通、费用账单和撮合仍需另行验收。应用默认观察模式，实盘入口仍受进程配置、页面明确确认与风控检查约束。
+
+## 本地 Windows 手动构建
+
+在仓库根目录安装 Python 3.12 x64 后执行：
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-live.lock -r requirements-build.lock
+.\.venv\Scripts\python.exe -m pip install --no-deps -e .
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m ruff check --config pyproject.toml src tests scripts launch.py
+.\.venv\Scripts\python.exe scripts/build_windows.py
+```
+
+输出同样位于 `dist/`。Windows 可执行文件需要在 Windows 构建；macOS 开发机上的源码归档不等同于 Windows EXE。

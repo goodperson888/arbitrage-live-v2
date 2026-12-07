@@ -1,0 +1,141 @@
+from __future__ import annotations
+
+import hmac
+import errno
+import secrets
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+from .common import Rejected, canonical, safe_error, strict_json
+
+
+def make_server(engine, *, host="127.0.0.1", port=8782):
+    if host not in {"127.0.0.1", "localhost"}:
+        raise Rejected("本地交易控制台只允许绑定127.0.0.1")
+    if not isinstance(port, int) or not 0 <= port <= 65535:
+        raise Rejected("本地端口无效")
+    csrf = secrets.token_urlsafe(32)
+    static = Path(__file__).with_name("static")
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "ArbitrageLiveV2"
+
+        def log_message(self, *_):
+            pass  # URLs and provider payloads are not sent to an unbounded terminal log.
+
+        def send(self, code, value, content_type="application/json; charset=utf-8"):
+            body = value if isinstance(value, bytes) else canonical(value)
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; style-src 'self'; script-src 'self'; "
+                "connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'",
+            )
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def local(self):
+            host_header = self.headers.get("Host", "")
+            allowed = {f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}"}
+            if host_header not in allowed:
+                raise Rejected("Host校验失败")
+            origin = self.headers.get("Origin")
+            if origin and origin not in {"http://" + h for h in allowed}:
+                raise Rejected("拒绝跨站交易操作")
+
+        def do_GET(self):
+            try:
+                self.local()
+                path = urlparse(self.path).path
+                if path == "/api/state":
+                    return self.send(200, dict(engine.state(), csrf=csrf))
+                if path == "/api/events":
+                    values = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+                    if "afterSeq" in values:
+                        try:
+                            after_seq = int(values["afterSeq"][0])
+                            limit = int(values.get("limit", ["100"])[0])
+                        except (TypeError, ValueError):
+                            raise Rejected("afterSeq和limit必须为整数") from None
+                        return self.send(200, engine.store.events_after(after_seq, limit))
+                    return self.send(200, engine.store.events())
+                if path.startswith("/api/history/"):
+                    values = parse_qs(urlparse(self.path).query)
+                    cursor = int(values["cursor"][0]) if values.get("cursor") else None
+                    return self.send(200, engine.store.history(path.rsplit("/", 1)[-1], cursor))
+                files = {
+                    "/": ("index.html", "text/html; charset=utf-8"),
+                    "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+                    "/style.css": ("style.css", "text/css; charset=utf-8"),
+                }
+                if path in files:
+                    name, mime = files[path]
+                    return self.send(200, (static / name).read_bytes(), mime)
+                self.send(404, {"error": "不存在的页面"})
+            except Exception as exc:
+                self.send(400 if isinstance(exc, Rejected) else 500, dict(error=safe_error(exc)))
+
+        def do_POST(self):
+            try:
+                self.local()
+                if not hmac.compare_digest(self.headers.get("X-CSRF-Token", ""), csrf):
+                    raise Rejected("操作会话已失效，请刷新页面")
+                if self.headers.get("Content-Type", "").split(";")[0] != "application/json":
+                    raise Rejected("只接受application/json")
+                size = int(self.headers.get("Content-Length", "0"))
+                if not 0 < size <= 262144:
+                    raise Rejected("请求体为空或超过256KiB")
+                raw = self.rfile.read(size)
+                if len(raw) != size:
+                    raise Rejected("请求体不完整")
+                path = urlparse(self.path).path
+                data = strict_json(raw)
+                if not isinstance(data, dict):
+                    raise Rejected("请求必须是JSON对象")
+                if path == "/api/import":
+                    result = engine.import_bundle(raw)
+                elif path == "/api/activate":
+                    result = dict(instanceId=engine.activate(data.get("contentHash")))
+                elif path == "/api/config":
+                    result = engine.configure(data)
+                elif path == "/api/credentials":
+                    result = engine.configure_credentials(data)
+                elif path == "/api/live/enable":
+                    engine.enable(data.get("confirmation"))
+                    result = dict(enabled=True)
+                elif path == "/api/live/pause":
+                    engine.pause()
+                    result = dict(enabled=False)
+                elif path == "/api/wallet/sync":
+                    engine.enqueue("wallet")
+                    result = dict(queued=True)
+                elif path == "/api/orders/reconcile":
+                    engine.reconcile(data.get("orderId"), data.get("remoteId"))
+                    result = dict(queued=True)
+                elif path == "/api/orders/cancel":
+                    if data.get("orderId") not in engine.store.read()["orders"]:
+                        raise Rejected("订单不存在")
+                    engine.enqueue("cancel", data["orderId"])
+                    result = dict(queued=True)
+                else:
+                    return self.send(404, dict(error="不存在的操作"))
+                self.send(200, dict(ok=True, result=result))
+            except Exception as exc:
+                self.send(
+                    400 if isinstance(exc, (Rejected, ValueError)) else 500, dict(error=safe_error(exc))
+                )
+
+    try:
+        server = ThreadingHTTPServer((host, port), Handler)
+    except OSError as exc:
+        if exc.errno != errno.EADDRINUSE or port == 0:
+            raise
+        server = ThreadingHTTPServer((host, 0), Handler)
+    server.daemon_threads = True
+    return server

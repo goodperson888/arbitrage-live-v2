@@ -1,0 +1,113 @@
+import json
+import threading
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+import pytest
+
+from arbitrage_live_v2.common import Rejected, canonical
+from arbitrage_live_v2.server import make_server
+from arbitrage_live_v2.store import Store
+from arbitrage_live_v2.transport import VenueTransport
+from conftest import bundle
+
+
+def test_same_data_directory_cannot_run_two_writers(env):
+    with pytest.raises(Rejected):
+        Store(env.store.directory)
+
+
+def test_audit_chain_detects_corruption(env):
+    env.store.verify_events()
+    env.store.db.execute("UPDATE events SET body='{}' WHERE seq=1")
+    with pytest.raises(Rejected):
+        env.store.verify_events()
+
+
+def test_working_set_is_bounded_but_all_history_and_old_unknown_are_retained(env):
+    with env.store.transaction() as s:
+        for i in range(205):
+            s["orders"][f"history-{i}"] = dict(id=f"history-{i}", status="CANCELED", reserve="0", createdUs=i)
+        s["orders"]["old-unknown"] = dict(id="old-unknown", status="UNKNOWN", reserve="2", createdUs=-1)
+    # Put the unresolved row first in history so it is outside the most recent 100.
+    env.store.db.execute("UPDATE entities SET rowid=-1 WHERE kind='orders' AND id='old-unknown'")
+    assert len(env.store.read()["orders"]) == 101
+    assert "old-unknown" in env.store.read()["orders"]
+    page, seen = env.store.history("orders"), []
+    while page["items"]:
+        seen.extend(page["items"])
+        page = env.store.history("orders", page["nextCursor"])
+    assert len(seen) == 206
+    before = env.store.db.total_changes
+    with env.store.transaction():
+        pass
+    assert env.store.db.total_changes - before == 1  # metadata only, no historical record rewrite
+
+
+def test_local_http_import_preview_activate_config_pause_and_csrf(env):
+    server = make_server(env.engine, port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_port}"
+
+    def get(path):
+        with urlopen(base + path, timeout=3) as r:
+            return r.status, r.read(), r.headers
+
+    def post(path, value, token=None, origin=None):
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["X-CSRF-Token"] = token
+        if origin:
+            headers["Origin"] = origin
+        req = Request(base + path, data=canonical(value), headers=headers)
+        with urlopen(req, timeout=3) as r:
+            return json.loads(r.read())
+
+    try:
+        status, body, headers = get("/")
+        assert status == 200 and "策略执行台" in body.decode()
+        assert "frame-ancestors 'none'" in headers["Content-Security-Policy"]
+        state = json.loads(get("/api/state")[1])
+        token = state["csrf"]
+        with pytest.raises(HTTPError):
+            post("/api/live/enable", dict(confirmation="开启真实交易"))
+        with pytest.raises(HTTPError):
+            post("/api/live/pause", {}, token, "https://attacker.invalid")
+        b = bundle(env.core)
+        post("/api/import", b, token)
+        activated = post("/api/activate", dict(contentHash=b["contentHash"]), token)
+        assert activated["result"]["instanceId"]
+        post("/api/config", dict(baseAmount="2"), token)
+        post("/api/live/pause", {}, token)
+        final = json.loads(get("/api/state")[1])
+        assert not final["liveEnabled"] and final["config"]["baseAmount"] == "2"
+        assert env.transport.posts == 0
+        env.engine.transport = VenueTransport(environ={})
+        synthetic = dict(API_SECRET="synthetic-http-only-secret")
+        response = post("/api/credentials", synthetic, token)
+        assert response["result"]["API_SECRET"] is True
+        assert synthetic["API_SECRET"] not in json.dumps(response)
+        assert synthetic["API_SECRET"] not in get("/api/state")[1].decode()
+        assert synthetic["API_SECRET"] not in get("/api/events")[1].decode()
+        legacy_events = json.loads(get("/api/events")[1])
+        assert isinstance(legacy_events, list)
+        first_page = json.loads(get("/api/events?afterSeq=0&limit=2")[1])
+        assert len(first_page["items"]) == 2 and first_page["hasMore"] is True
+        second_page = json.loads(get(
+            "/api/events?afterSeq=" + str(first_page["nextAfterSeq"]) + "&limit=2")[1])
+        assert second_page["items"][0]["seq"] > first_page["items"][-1]["seq"]
+        assert "previousHash" in second_page["items"][0]
+        assert synthetic["API_SECRET"] not in canonical(first_page).decode()
+        for query in ("afterSeq=-1", "afterSeq=bad", "afterSeq=0&limit=501", "afterSeq=0&limit=bad"):
+            with pytest.raises(HTTPError) as invalid:
+                get("/api/events?" + query)
+            assert invalid.value.code == 400
+        post("/api/credentials", dict(clear=True), token)
+        assert not any(json.loads(get("/api/state")[1])["credentialStatus"].values())
+        with pytest.raises(HTTPError):
+            get("/../pyproject.toml")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)
