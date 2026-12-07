@@ -43,7 +43,7 @@ jobs:
 
       - name: Run offline tests
         timeout-minutes: 5
-        run: python -m pytest -vv -o faulthandler_timeout=45
+        run: python -m pytest -vv --tb=short -o faulthandler_timeout=45
 
       - name: Check Python source
         run: ruff check --config pyproject.toml src tests scripts launch.py

@@ -27,13 +27,13 @@ def test_release_hashes_and_offline_activation_without_research_or_site_packages
         archive.extractall(extract)
     release = extract / "arbitrage-live-v2"
     manifest = json.loads((release / "manifest.json").read_bytes())
-    actual = {str(p.relative_to(release)) for p in release.rglob("*") if p.is_file()}
+    actual = {p.relative_to(release).as_posix() for p in release.rglob("*") if p.is_file()}
     assert actual == set(manifest["contents"]) | {"manifest.json"}
     for name, expected in manifest["contents"].items():
         assert hashlib.sha256((release / name).read_bytes()).hexdigest() == expected
         assert not {"data", ".venv", "__pycache__", ".env", "tests"} & set(Path(name).parts)
     research = {
-        str(p.relative_to(release / "src/arb_research"))
+        p.relative_to(release / "src/arb_research").as_posix()
         for p in (release / "src/arb_research").rglob("*")
         if p.is_file()
     }

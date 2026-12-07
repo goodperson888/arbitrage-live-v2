@@ -71,7 +71,7 @@ def build(output: Path, core_dir=None):
             version="0.1.0",
             runtime=descriptor,
             contents={
-                str(p.relative_to(stage)): hashlib.sha256(p.read_bytes()).hexdigest()
+                p.relative_to(stage).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
                 for p in sorted(stage.rglob("*"))
                 if p.is_file()
             },
@@ -80,7 +80,7 @@ def build(output: Path, core_dir=None):
         with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
             for path in sorted(stage.rglob("*")):
                 if path.is_file():
-                    archive.write(path, str(Path(stage.name) / path.relative_to(stage)))
+                    archive.write(path, (Path(stage.name) / path.relative_to(stage)).as_posix())
     output.with_suffix(output.suffix + ".sha256").write_text(
         hashlib.sha256(output.read_bytes()).hexdigest() + "  " + output.name + "\n", encoding="ascii"
     )

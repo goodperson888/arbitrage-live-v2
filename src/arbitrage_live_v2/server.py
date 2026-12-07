@@ -3,11 +3,21 @@ from __future__ import annotations
 import hmac
 import errno
 import secrets
+import socket
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from .common import Rejected, canonical, safe_error, strict_json
+
+
+class LocalHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = not hasattr(socket, "SO_EXCLUSIVEADDRUSE")
+
+    def server_bind(self):
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
 
 def make_server(engine, *, host="127.0.0.1", port=8782):
@@ -132,10 +142,14 @@ def make_server(engine, *, host="127.0.0.1", port=8782):
                 )
 
     try:
-        server = ThreadingHTTPServer((host, port), Handler)
+        server = LocalHTTPServer((host, port), Handler)
     except OSError as exc:
-        if exc.errno != errno.EADDRINUSE or port == 0:
+        # Windows reports an exclusive address conflict as 10048 or 10013.
+        address_conflict = exc.errno in {errno.EADDRINUSE, 10048, 10013} or getattr(
+            exc, "winerror", None
+        ) in {10048, 10013}
+        if not address_conflict or port == 0:
             raise
-        server = ThreadingHTTPServer((host, 0), Handler)
+        server = LocalHTTPServer((host, 0), Handler)
     server.daemon_threads = True
     return server

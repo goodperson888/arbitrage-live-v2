@@ -90,6 +90,27 @@ def test_occupied_local_port_automatically_uses_an_available_port(env):
         first.server_close()
 
 
+@pytest.mark.parametrize("code", [10048, 10013])
+def test_windows_address_conflict_automatically_uses_an_available_port(env, monkeypatch, code):
+    from arbitrage_live_v2 import server as server_module
+
+    original, ports = server_module.LocalHTTPServer, []
+
+    def create(address, handler):
+        ports.append(address[1])
+        if address[1]:
+            raise OSError(code, "synthetic Windows address conflict")
+        return original(address, handler)
+
+    monkeypatch.setattr(server_module, "LocalHTTPServer", create)
+    server = make_server(env.engine, port=8782)
+    try:
+        assert ports == [8782, 0]
+        assert server.server_port > 0
+    finally:
+        server.server_close()
+
+
 @pytest.mark.parametrize(
     "options,expected",
     [
