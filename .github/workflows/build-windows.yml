@@ -42,7 +42,8 @@ jobs:
           python -m pip install --no-deps -e .
 
       - name: Run offline tests
-        run: python -m pytest -q
+        timeout-minutes: 5
+        run: python -m pytest -vv -o faulthandler_timeout=45
 
       - name: Check Python source
         run: ruff check --config pyproject.toml src tests scripts launch.py
