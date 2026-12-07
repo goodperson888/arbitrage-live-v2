@@ -57,6 +57,7 @@ def test_invalid_bundles_are_never_stored(env, mutation):
         b"\xff",
         b"x" * 262145,
     ],
+    ids=["duplicate-keys", "nan", "infinity", "array", "invalid-utf8", "over-size-limit"],
 )
 def test_strict_data_only_json(env, raw):
     with pytest.raises(Rejected):
