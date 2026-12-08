@@ -4,9 +4,9 @@
 
 Windows免安装包通过仓库 **Actions → Build Windows (manual) → Run workflow** 手动生成，下载产物后完整解压并运行`Start-Observe.cmd`。无需安装Python。推送、PR或标签不会自动打包。具体步骤见[Windows手动打包](docs/windows-build.md)。
 
-当前版本 **0.2.1** 新增页面代理配置与公开连接诊断，并保留0.2.0的11档资金计划与下一单全损投影。详见[11档适配验收](docs/capital-risk-acceptance-2026-12-08.md)及[Windows手动打包说明](docs/windows-build.md)。
+当前版本 **0.2.2** 增加分来源校时证据、脱敏诊断文件，固定Windows发行包与最新版下载链接，并保留页面代理配置、11档资金计划与下一单全损投影。详见[11档适配验收](docs/capital-risk-acceptance-2026-12-08.md)及[Windows手动打包说明](docs/windows-build.md)。
 
-[下载Windows 0.2.1](https://github.com/goodperson888/arbitrage-live-v2/releases/tag/v0.2.1)；[本地代理配置与排障](docs/network-settings.md)及[0.2.1验收记录](docs/network-acceptance-2026-12-08.md)。0.2.0构建记录保留在[Windows发行验收](docs/windows-acceptance-2026-12-08.md)。
+[下载Windows最新版（固定链接）](https://github.com/goodperson888/arbitrage-live-v2/releases/latest/download/arbitrage-live-v2-windows-x64.zip)；[本地代理配置与排障](docs/network-settings.md)及[0.2.2校时与固定下载验收](docs/clock-release-acceptance-2026-12-08.md)。0.2.0构建记录保留在[Windows发行验收](docs/windows-acceptance-2026-12-08.md)。
 
 ## 本地启动
 
@@ -94,7 +94,7 @@ Windows 可使用 `.venv\Scripts\python.exe`。优先端口用 `--port` 设置�
 .venv/bin/python scripts/package.py
 ```
 
-生成 `dist/arbitrage-live-v2-0.2.1.zip` 及同名 `.zip.sha256` 校验文件。包内只有 V2源码、静态页面、文档、依赖锁定文件和共用策略核心的最小命名空间快照；`manifest.json`记录每个文件 SHA-256 及核心 `sourceHash`。不包含研究服务、研究依赖、原账本、缓存、虚拟环境、测试资金或凭据。打包时用 `-I -S` 隔离进程核对复制前后的核心哈希。
+生成 `dist/arbitrage-live-v2-source.zip` 及同名 `.zip.sha256` 校验文件。包内只有 V2源码、静态页面、文档、依赖锁定文件和共用策略核心的最小命名空间快照；`manifest.json`记录每个文件 SHA-256 及核心 `sourceHash`。不包含研究服务、研究依赖、原账本、缓存、虚拟环境、测试资金或凭据。打包时用 `-I -S` 隔离进程核对复制前后的核心哈希。
 
 发布包解压后，不需要研究目录：
 

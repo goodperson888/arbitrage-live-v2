@@ -9,6 +9,7 @@ from copy import deepcopy
 from .common import Rejected, dec, now_us
 from .network import connection_error
 from .pricing import parse_fee
+from .time_sync import evaluate, sample
 
 MINUTE = 60000000
 ROUND = 5 * MINUTE
@@ -149,6 +150,9 @@ class Feed:
             clock = dict(self.clock)
             if clock["atUs"] and not 0 <= now - clock["atUs"] <= 45000000:
                 clock["status"] = "expired"
+            health = deepcopy(self.health)
+            if clock["status"] == "expired":
+                health["clock_sync"] = dict(status="blocked", atUs=clock["atUs"], error="校时证据已过期，等待重新采样；禁止新增交易")
             return deepcopy(
                 dict(
                     market=self.market,
@@ -162,7 +166,7 @@ class Feed:
                     data=self.features.snapshot() if self.features else dict(rows={}, ema={}, five={}),
                     fee=self.fee,
                     labels=self.labels,
-                    health=self.health,
+                    health=health,
                 )
             )
 
@@ -245,27 +249,16 @@ class Feed:
                 delay = min(30, delay * 2)
 
     async def _clock(self):
-        offsets, uncertainties = [], []
-        for venue, url in (("binance", BINANCE + "/api/v3/time"), ("clob", CLOB + "/time")):
-            before = now_us()
-            result = await self.get(url)
-            after = now_us()
-            remote = int(result["serverTime"]) * 1000 if venue == "binance" else int(result) * 1000000
-            offsets.append(remote - (before + after) // 2)
-            uncertainties.append((after - before) // 2 + (500000 if venue == "clob" else 1000))
+        samples = await asyncio.gather(
+            sample(self.http, "binance", BINANCE + "/api/v3/time"),
+            sample(self.http, "clob", CLOB + "/time"),
+        )
+        clock = evaluate(samples, at_us=now_us())
         with self.lock:
-            self.clock = dict(
-                status="synced"
-                if all(
-                    abs(offset) - uncertainty <= 500000 for offset, uncertainty in zip(offsets, uncertainties)
-                )
-                else "skewed",
-                offsetsUs=offsets,
-                uncertaintyUs=min(uncertainties),
-                atUs=now_us(),
-            )
+            clock["history"] = (self.clock.get("history", []) + [deepcopy(clock)])[-12:]
+            self.clock = clock
             self.health["clock_sync"] = dict(status="ready" if self.clock["status"] == "synced" else "blocked",
-                                             atUs=now_us(), error=None if self.clock["status"] == "synced" else "本机时钟偏差过大，请先同步操作系统时间")
+                                             atUs=clock["atUs"], error=None if self.clock["status"] == "synced" else clock["detail"])
         await asyncio.sleep(15)
 
     async def _bootstrap(self):

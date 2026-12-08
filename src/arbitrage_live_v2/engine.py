@@ -971,7 +971,7 @@ class Engine:
         inst = state["instances"].get(state["active"])
         issues = self._gates(state, inst, snap, now, budget=self._budget(inst)) if inst else ["未激活策略"]
         return dict(
-            version="0.2.1",
+            version="0.2.2",
             network=self.network_settings.snapshot() if self.network_settings else None,
             session=self.session,
             liveEnabled=self.live_enabled,

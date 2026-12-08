@@ -22,6 +22,7 @@ from urllib.request import build_opener, ProxyHandler, Request
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
+WINDOWS_ARCHIVE_NAME = "arbitrage-live-v2-windows-x64.zip"
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT / "src"))
 from arbitrage_live_v2.common import canonical  # noqa: E402
@@ -31,6 +32,8 @@ from arbitrage_live_v2.core import PortableCore  # noqa: E402
 def archive_release(folder, output):
     manifest = json.loads((folder / "manifest.json").read_bytes())
     actual = {str(p.relative_to(folder)).replace("\\", "/") for p in folder.rglob("*") if p.is_file()}
+    if any(n.split("/", 1)[0].lower() in {"data", "logs", ".env"} for n in actual):
+        raise RuntimeError("User data must never be included in the release directory")
     if actual != set(manifest["contents"]) | {"manifest.json"}:
         raise RuntimeError("Unexpected files in the release directory")
     for name, expected in manifest["contents"].items():
@@ -117,6 +120,14 @@ def smoke_test(executable, descriptor):
                 network = state["network"]
                 if network["publicEnabled"] or network["restartRequired"]:
                     raise RuntimeError("Unexpected frozen network mode")
+                diagnostic_request = Request(address + "/api/diagnostics/export", data=b"{}",
+                                             headers={"Content-Type": "application/json", "X-CSRF-Token": state["csrf"]})
+                with opener.open(diagnostic_request, timeout=10) as response:
+                    diagnostic = json.load(response)["result"]
+                if diagnostic["schemaVersion"] != 1 or diagnostic["runtime"] != descriptor or diagnostic["liveEnabled"]:
+                    raise RuntimeError("Frozen diagnostic export is invalid")
+                if {"wallet", "orders", "positions", "credentialStatus", "csrf"} & diagnostic.keys():
+                    raise RuntimeError("Frozen diagnostic export includes account material")
                 if attempt == 0:
                     if network["source"] != "default" or network["active"]["proxyUrl"] != "http://127.0.0.1:7890":
                         raise RuntimeError("Unexpected first-run proxy")
@@ -147,7 +158,7 @@ def smoke_test(executable, descriptor):
                 process.stdout.close()
     return dict(
         selfCheck=True, localHttp=True, uiResources=True, offline=True, realOrders=0, gracefulExit=True,
-        networkSettings=True, restartPersistence=True
+        networkSettings=True, restartPersistence=True, publicDiagnostics=True
     )
 
 
@@ -217,7 +228,7 @@ def build():
             },
         )
         (app / "manifest.json").write_bytes(canonical(manifest))
-        output = output_dir / f"arbitrage-live-v2-{version}-windows-x64.zip"
+        output = output_dir / WINDOWS_ARCHIVE_NAME
         checksum = archive_release(app, output)
     return dict(output=str(output), sha256=checksum, runtime=core.descriptor, verification=verification)
 

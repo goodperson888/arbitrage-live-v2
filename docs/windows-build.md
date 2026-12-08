@@ -17,14 +17,14 @@
 
 Actions 下载文件是外层归档，解压后得到：
 
-- `arbitrage-live-v2-0.2.1-windows-x64.zip`：Windows 应用发行包。
-- `arbitrage-live-v2-0.2.1-windows-x64.zip.sha256`：发行包 SHA-256。
+- `arbitrage-live-v2-windows-x64.zip`：Windows 应用发行包。
+- `arbitrage-live-v2-windows-x64.zip.sha256`：发行包 SHA-256。
 
 在 PowerShell 中可核对发行包：
 
 ```powershell
-Get-FileHash .\arbitrage-live-v2-0.2.1-windows-x64.zip -Algorithm SHA256
-Get-Content .\arbitrage-live-v2-0.2.1-windows-x64.zip.sha256
+Get-FileHash .\arbitrage-live-v2-windows-x64.zip -Algorithm SHA256
+Get-Content .\arbitrage-live-v2-windows-x64.zip.sha256
 ```
 
 ## 在 Windows 运行
@@ -36,6 +36,17 @@ Get-Content .\arbitrage-live-v2-0.2.1-windows-x64.zip.sha256
 观察入口连接公共行情，默认代理为 `http://127.0.0.1:7890`；可按启动说明通过 `--proxy` 更换，或用 `--no-proxy` 直连。浏览器地址以控制台打印的本机地址为准。端口占用时会自动选择空闲端口。
 
 关闭时在该应用控制台按 **Ctrl+C**，等待退出。运行数据保存在所选 V2 数据目录；请继续使用独立目录。凭据在本地页面填写，当前进程中保存，重启后需重新填写。
+
+
+## 固定下载与覆盖升级（0.2.2起）
+
+- Windows包名固定为 `arbitrage-live-v2-windows-x64.zip`，内部目录固定为 `ArbitrageLiveV2/`。源码包固定为 `arbitrage-live-v2-source.zip`。
+- [最新版Windows包（固定下载链接）](https://github.com/goodperson888/arbitrage-live-v2/releases/latest/download/arbitrage-live-v2-windows-x64.zip)。每次正式发布会更新这个入口；旧版本仍保留各自的Release标签、manifest版本与校验值。
+- [最新版SHA-256（固定链接）](https://github.com/goodperson888/arbitrage-live-v2/releases/latest/download/arbitrage-live-v2-windows-x64.zip.sha256)。升级前重新下载校验文件，旧版校验值不适用于新版。
+
+覆盖步骤：先关闭V2控制台并等待退出，备份原应用目录中的 `data/`，把ZIP内的 `ArbitrageLiveV2` **合并覆盖到原来的同名目录**。不要先删除原目录，也不要解压成嵌套的 `ArbitrageLiveV2/ArbitrageLiveV2`。包里不含 `data/`，启动器继续使用自身目录下的 `data/v2`，已保存代理、配置、实例、档位与账本保留。使用自定义 `--data-dir` 时继续使用原路径。旧包的外层文件名曾带版本号，第一次迁移只需认准实际应用目录。
+
+启动后仍为观察模式，密钥仅在当前进程内保存，重启后按需重新填写；覆盖升级不表示保留当前进程凭据或自动开启实盘。若误解压到新目录，请先关闭新进程并回到原数据目录启动，不要同时打开两份应用操作同一账户。
 
 ## 构建边界
 

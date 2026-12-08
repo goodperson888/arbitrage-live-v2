@@ -32,9 +32,12 @@ function renderStrategy(active){
 function connectionText(p){return p?.mode==='direct'?'直连（不使用代理）':p?.proxyUrl||'未配置';}
 function renderFeed(){
   const p=$('#feed-status');p.replaceChildren();const sync=state.feed.timeSync;
-  kv(p,'时钟同步',({synced:'已同步',expired:'已过期',unsynced:'未就绪',skewed:'时钟偏差'})[sync.status]||'未就绪',sync.status==='synced'?'positive':'warning');
+  kv(p,'时钟同步',({synced:'已同步',expired:'已过期',unsynced:'未就绪',skewed:'时钟偏差',unreliable:'校时证据不可靠'})[sync.status]||'未就绪',sync.status==='synced'?'positive':'warning');
   kv(p,'时钟不确定度',sync.atUs?`${Math.round((sync.uncertaintyUs||0)/1000)} ms`:'尚未取得有效校时');
-  ['UP','DOWN'].forEach(side=>{const b=state.books[side];const age=b?Math.max(0,(state.atUs-b.sourceUs)/1000):null;kv(p,`${side} 盘口年龄`,age===null?'等待行情':`${Math.round(age)} ms`,age!==null&&age<=2000?'positive':'warning');});
+  ['UP','DOWN'].forEach(side=>{const b=state.books[side],age=b?(state.atUs-b.sourceUs)/1000:null;kv(p,`${side} 盘口来源时间`,age===null?'等待行情':age<0?`领先本机 ${Math.ceil(-age)} ms`:`距本机现在 ${Math.round(age)} ms`,age!==null&&age>=0&&age<=2000?'positive':'warning');if(b){const received=(state.atUs-b.receivedUs)/1000;kv(p,`${side} 本机接收年龄`,received<0?`本机时间跳变 ${Math.ceil(-received)} ms`:`${Math.round(received)} ms`,received>=0&&received<=2000?'positive':'warning');}});
+  const samples=$('#clock-samples');samples.replaceChildren();if(!sync.samples?.length)empty(samples,'尚无校时样本，请开启公共行情后等待。');
+  for(const sample of sync.samples||[]){const box=el('div',undefined,'network-channel'),label=sample.source==='binance'?'Binance':'Polymarket';kv(box,label,({ok:'通过',skewed:'偏差过大',cached:'疑似缓存',slow:'请求过慢',clock_changed:'本机时间跳变',unavailable:'请求失败',invalid:'响应无效'})[sample.status]||'等待采样',sample.status==='ok'?'positive':'warning');if(sample.offsetUs!==undefined){const offset=sample.offsetUs/1000;kv(box,'服务端 − 本机',`${offset>=0?'+':''}${Math.round(offset)} ms（误差范围 ±${Math.ceil(sample.uncertaintyUs/1000)} ms）`);kv(box,'往返耗时 / 服务端精度',`${Math.round(sample.rttUs/1000)} ms / ${sample.precisionUs===1000000?'1秒':'1毫秒'}`);}if(sample.afterUs)kv(box,'本机采样时间',time(sample.afterUs));if(sample.cache?.ageSeconds!==undefined||sample.cache?.cacheStatus)kv(box,'响应缓存证据',`Age=${sample.cache.ageSeconds??'未提供'} / ${sample.cache.cacheStatus||'未提供'}`);samples.append(box);}
+
   kv(p,'真实费用参数',state.fee?`${state.fee.rate} × [p(1−p)]^${state.fee.exponent}`:'等待平台数据');
   const h=state.health||{},connected=h.binance?.status==='connected'&&h.polymarket_book?.status==='connected',failed=Object.values(h).some(v=>v.status==='reconnecting'||v.status==='blocked');
   kv(p,'公共行情',state.feed.status==='offline'?'离线，未启动公共连接':failed?'部分通道失败，正在重试':connected?'行情流已连接；新鲜度仍逐项核对':'正在连接 / 加载历史K线',connected&&!failed?'positive':'warning');
@@ -116,3 +119,5 @@ $('#open-live').addEventListener('click',()=>{if(!state)return;const p=$('#live-
 $('#close-live').addEventListener('click',()=>$('#live-dialog').close());
 $('#live-form').addEventListener('submit',async e=>{e.preventDefault();try{await api('/api/live/enable',Object.fromEntries(new FormData(e.target)));$('#live-dialog').close();notify('真实交易已明确开启。');await refresh();await loadEvents();}catch(err){$('#live-error').textContent=err.message;}});
 refresh();setInterval(refresh,2000);setInterval(()=>{if(!document.hidden)loadEvents();},15000);
+
+$('#export-diagnostics').addEventListener('click',async()=>{const b=$('#export-diagnostics'),status=$('#diagnostics-status');b.disabled=true;status.textContent='正在生成公开行情脱敏诊断文件…';try{const result=(await api('/api/diagnostics/export',{})).result;const url=URL.createObjectURL(new Blob([JSON.stringify(result,null,2)],{type:'application/json'})),a=el('a');a.href=url;a.download='arbitrage-live-v2-diagnostics.json';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);status.textContent='诊断文件已生成，可发给开发者分析；其中含本机代理地址，不含账户与交易数据。';}catch(e){status.textContent=e.message;}finally{b.disabled=false;}});

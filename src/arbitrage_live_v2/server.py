@@ -112,6 +112,10 @@ def make_server(engine, *, host="127.0.0.1", port=8782):
                     raise Rejected("请求必须是JSON对象")
                 if path == "/api/import":
                     result = engine.import_bundle(raw)
+                elif path == "/api/diagnostics/export":
+                    from .diagnostics import report
+
+                    result = report(engine)
                 elif path == "/api/activate":
                     if type(data.get("newInstance", False)) is not bool:
                         raise Rejected("newInstance必须为布尔值")

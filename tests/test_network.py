@@ -265,15 +265,21 @@ def test_clock_success_and_retry_failure_have_visible_health(env, monkeypatch):
     feed = Feed(env.core, env.store)
     assert feed.snapshot()["feed"]["timeSync"]["status"] == "unsynced"
 
-    async def get(url):
-        return {"serverTime": now_us() // 1000} if "binance" in url else now_us() // 1000000
+    import httpx
+
+    def get(request):
+        value = {"serverTime": now_us() // 1000} if "binance" in str(request.url) else now_us() // 1000000
+        return httpx.Response(200, json=value)
 
     async def no_wait(_):
         pass
 
-    feed.get = get
     monkeypatch.setattr(asyncio, "sleep", no_wait)
-    asyncio.run(feed._clock())
+    async def clock():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(get)) as feed.http:
+            await feed._clock()
+
+    asyncio.run(clock())
     assert feed.health["clock_sync"]["status"] == "ready"
 
     async def retry():
