@@ -19,3 +19,17 @@
 ## 仍需现场验证
 
 需用户用新版观察模式确认其网络节点能持续获取符合缓存/Date/RTT要求的完整快照。平台内部数据滞后、用户代理响应、真实账户余额授权、真实费用/签名/partial/UNKNOWN及撮合均未用真实资金验收；快照核验不是流动性或成交保证。失败时保留保护、下载脱敏诊断文件，不能放宽时间阈值强行开单。
+
+## Windows发行验收
+
+- 构建提交与标签v0.2.3：`3456c45d41a4d69d24dc034ae48c71b087f4fe56`。
+- [手动Actions运行48050978584](https://github.com/goodperson888/arbitrage-live-v2/actions/runs/48050978584)：workflow_dispatch、success；Artifact ID `16161239936`。
+- Windows：193 passed、1 skipped，24.85秒；Ruff通过。EXE两次离线启动/退出、页面、本机HTTP、代理保存/重启、诊断导出与政策版本1核验通过，realOrders=0。
+- Windows ZIP：23,052,696字节，manifest的466个文件逐一SHA-256通过，commit、版本、核心哈希与核验证据政策均匹配。
+- Windows SHA-256：`7715426ac10fe003142ca65b29db4d299a676f78782a1fb8f12c22a4b4a7e55d`。
+- 源码ZIP：156,742字节，50个manifest文件全部验证；SHA-256为`3b0d198ec2225f8650a9b62f0806e2a714c880875bfb472e73162535ce1cdfac`。独立源码在无research路径、禁用site-packages的进程中载入共用核心及盘口证据模块成功。额外手工隔离检查曾因macOS的/tmp与/private/tmp路径别名断言失败，规范化路径后通过，未改动产物。
+- [v0.2.3正式发行](https://github.com/goodperson888/arbitrage-live-v2/releases/tag/v0.2.3)，北京时间2026-12-08 19:37:11发布。
+- 固定latest ZIP及checksum在无GitHub认证的HTTP请求中均返回200，重定向经过v0.2.3；下载后的23,052,696字节文件哈希与Actions及Release校验附件一致。
+- 包名及内部ArbitrageLiveV2目录保持不变，包内不包含data/logs/.env。原配置及账本未迁移或改写；只对临时数据做覆盖/恢复回归。
+
+本节及仓库导航说明在发布后补充为单独文档提交；发行附件保持原构建的验收快照，未改标签或重打包。

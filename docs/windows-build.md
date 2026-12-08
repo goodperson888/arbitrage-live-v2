@@ -8,7 +8,9 @@
 
 同日已发布 **v0.2.1**，新增页面本地代理设置与公开连接诊断，Windows EXE保存、退出与重启恢复验收通过。见[0.2.1下载页](https://github.com/goodperson888/arbitrage-live-v2/releases/tag/v0.2.1)及[对应验收记录](network-acceptance-2026-12-08.md)。
 
-当前正式版 **v0.2.2** 已发布，增加校时证据与脱敏诊断下载，固定ZIP名称及latest链接；见[本次发行验收](clock-release-acceptance-2026-12-08.md)。
+此前正式版 **v0.2.2** 已发布，增加校时证据与脱敏诊断下载，固定ZIP名称及latest链接；见[本次发行验收](clock-release-acceptance-2026-12-08.md)。
+
+当前正式版 **v0.2.3** 已发布，增加静止盘口完整快照核验，保留原2秒保护、固定包名与下载入口。见[本次发行验收](book-release-acceptance-2026-12-08.md)。
 
 ## 在 GitHub 打包和下载
 
