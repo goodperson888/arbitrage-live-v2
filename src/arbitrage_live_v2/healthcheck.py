@@ -4,6 +4,7 @@ from importlib.metadata import version
 from pathlib import Path
 
 from .core import PortableCore
+from .book_freshness import POLICY_VERSION
 
 
 def check():
@@ -24,5 +25,6 @@ def check():
     if sdk != "0.21.0":
         raise RuntimeError("Unexpected SDK version")
     return dict(
-        application="arbitrage-live-v2", version="0.2.2", runtime=core.descriptor, sdk=sdk, offline=True
+        application="arbitrage-live-v2", version="0.2.3", runtime=core.descriptor, sdk=sdk, offline=True,
+        bookFreshnessPolicyVersion=POLICY_VERSION,
     )

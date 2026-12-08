@@ -4,9 +4,11 @@ import asyncio
 import importlib
 import json
 import threading
+import time
 from copy import deepcopy
 
 from .common import Rejected, dec, now_us
+from .book_freshness import VERIFY_INTERVAL_SECONDS, SnapshotRejected, decision_book, snapshot_proof
 from .network import connection_error
 from .pricing import parse_fee
 from .time_sync import evaluate, sample
@@ -139,6 +141,7 @@ class Feed:
         self.lock = threading.RLock()
         self.market, self.books, self.spot, self.opens, self.fee = None, {}, None, {}, None
         self.labels, self.health = {}, {}
+        self.book_revisions, self.book_checks = {}, {}
         self.clock = dict(status="unsynced", atUs=0, uncertaintyUs=1000000)
         self.features = Features(core, store.read().get("features")) if not core.error else None
         self.running = False
@@ -156,12 +159,13 @@ class Feed:
             return deepcopy(
                 dict(
                     market=self.market,
-                    books=self.books,
+                    books={side: decision_book(book) for side, book in self.books.items()},
                     feed=dict(
                         timeSync=clock,
                         spot=self.spot,
                         opens=self.opens,
                         status="network" if self.running else "offline",
+                        bookVerification=self.book_checks,
                     ),
                     data=self.features.snapshot() if self.features else dict(rows={}, ema={}, five={}),
                     fee=self.fee,
@@ -170,7 +174,7 @@ class Feed:
                 )
             )
 
-    def book_event(self, raw, received=None):
+    def book_event(self, raw, received=None, *, receipt_kind="market_stream"):
         received = now_us() if received is None else received
         items = raw if isinstance(raw, list) else [raw]
         with self.lock:
@@ -179,10 +183,12 @@ class Feed:
             for event in items:
                 kind = event.get("event_type")
                 if kind == "tick_size_change":
-                    for book in self.books.values():
+                    for side, book in self.books.items():
                         if (book.get("tokenId") == str(event.get("asset_id"))
                                 and int(event.get("timestamp", 0)) * 1000 >= book["sourceUs"]):
                             book["tickSize"] = str(dec(event["new_tick_size"]))
+                            book.pop("verification", None)
+                            self.book_revisions[side] = self.book_revisions.get(side, 0) + 1
                     continue
                 if kind not in {"book", "price_change"}:
                     continue
@@ -216,7 +222,9 @@ class Feed:
                         tokenId=token,
                         minOrderSize=event.get("min_order_size", (old or {}).get("minOrderSize")),
                         tickSize=event.get("tick_size", (old or {}).get("tickSize")),
+                        receiptKind=receipt_kind,
                     )
+                    self.book_revisions[outcome] = self.book_revisions.get(outcome, 0) + 1
 
     def checkpoint(self):
         if self.features:
@@ -340,14 +348,8 @@ class Feed:
         fee = parse_fee(fee_raw, received_us=now_us())
         with self.lock:
             self.market, self.books, self.fee = market, {}, fee
-        async def refresh_books():
-            # /book explicitly defines min_order_size in shares. Do not mix in
-            # Gamma orderMinSize (documented as nominal USD) or an invented 5.
-            for token in market["tokenByOutcome"].values():
-                book = await self.get(CLOB + "/book", dict(token_id=token))
-                book.update(event_type="book", asset_id=token)
-                self.book_event(book)
-        await refresh_books()
+            self.book_revisions, self.book_checks = {}, {}
+            self.health["polymarket_fee"] = dict(status="ready", atUs=now_us())
         url = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
         async with connect(url, proxy=self.proxy, ping_interval=None, close_timeout=3) as ws:
             await ws.send(
@@ -362,27 +364,93 @@ class Feed:
             with self.lock:
                 self.health["polymarket_book"] = dict(status="connected", atUs=now_us())
             last_ping, last_fee, last_message = now_us(), now_us(), now_us()
-            while now_us() < market["endUs"] and not self.stop_event.is_set():
-                try:
-                    data = await asyncio.wait_for(ws.recv(), timeout=1)
-                    last_message = now_us()
-                    if data not in ("PONG", "PING"):
-                        self.book_event(json.loads(data))
-                except asyncio.TimeoutError:
-                    pass
-                if now_us() - last_message > 12000000:
-                    raise Rejected("盘口流心跳超时，需要重新建立完整盘口")
-                if now_us() - last_ping >= 5000000:
-                    await ws.send("PING")
-                    last_ping = now_us()
-                if now_us() - last_fee >= 15000000:
-                    fee_raw = await self.get(CLOB + "/clob-markets/" + market["conditionId"])
-                    with self.lock:
-                        self.fee = parse_fee(fee_raw, received_us=now_us())
-                    await refresh_books()
-                    last_fee = now_us()
+            workers = [asyncio.create_task(self._verify_books(market)), asyncio.create_task(self._refresh_fees(market, last_fee))]
+            try:
+                while now_us() < market["endUs"] and not self.stop_event.is_set():
+                    try:
+                        data = await asyncio.wait_for(ws.recv(), timeout=1)
+                        last_message = now_us()
+                        with self.lock:
+                            self.health["polymarket_book"]["lastMessageUs"] = last_message
+                            if data == "PONG":
+                                self.health["polymarket_book"]["lastPongUs"] = last_message
+                        if data not in ("PONG", "PING"):
+                            self.book_event(json.loads(data))
+                    except asyncio.TimeoutError:
+                        pass
+                    if now_us() - last_message > 12000000:
+                        raise Rejected("盘口流心跳超时，需要重新建立完整盘口")
+                    if now_us() - last_ping >= 5000000:
+                        await ws.send("PING")
+                        last_ping = now_us()
+            finally:
+                for worker in workers:
+                    worker.cancel()
+                await asyncio.gather(*workers, return_exceptions=True)
+                with self.lock:
+                    self.books, self.book_checks = {}, {}
+
+    async def _refresh_book(self, market, side):
+        token = market["tokenByOutcome"][side]
         with self.lock:
-            self.books = {}
+            if self.market is not market:
+                return
+            old = self.books.get(side)
+            confirmed = self.book_checks.get(side, {}).get("lastConfirmedUs", 0)
+            if old and 0 <= now_us() - old["sourceUs"] < 750000 and 0 <= now_us() - old["receivedUs"] < 750000 and now_us() - confirmed < 15000000:
+                return  # A genuinely new source event already supplies evidence.
+            revision = self.book_revisions.get(side, 0)
+        before, mono = now_us(), time.monotonic_ns()
+        try:
+            response = await asyncio.wait_for(self.http.get(CLOB + "/book", params=dict(token_id=token),
+                headers={"Cache-Control": "no-cache, no-store", "Pragma": "no-cache"}), timeout=1.2)
+            after, elapsed = now_us(), (time.monotonic_ns() - mono) // 1000
+            response.raise_for_status()
+            raw = response.json()
+            with self.lock:
+                proof = snapshot_proof(raw, response.headers, market=market, token=token,
+                                       before_us=before, after_us=after, elapsed_us=elapsed, clock=self.clock)
+                if self.market is not market or self.stop_event.is_set():
+                    return
+                if self.book_revisions.get(side, 0) != revision:
+                    return  # A newer stream ask update wins over an in-flight REST response.
+                if self.books.get(side) and proof["rawSourceUs"] < self.books[side]["sourceUs"]:
+                    raise SnapshotRejected("version")
+                self.book_event(dict(raw, event_type="book"), after, receipt_kind="clob_rest_snapshot")
+                self.books[side]["verification"] = proof
+                self.book_checks[side] = dict(status="confirmed", atUs=after, lastConfirmedUs=after, rttUs=elapsed)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            with self.lock:
+                if self.market is market:
+                    confirmed = self.book_checks.get(side, {}).get("lastConfirmedUs", 0)
+                    code = getattr(exc, "reason_code", "shape" if isinstance(exc, (Rejected, ValueError, KeyError, TypeError)) else "request")
+                    self.book_checks[side] = dict(status="blocked", atUs=now_us(), lastConfirmedUs=confirmed,
+                                                 reasonCode=code, error=connection_error(exc, self.proxy))
+
+    async def _verify_books(self, market):
+        while now_us() < market["endUs"] and not self.stop_event.is_set():
+            await asyncio.gather(*(self._refresh_book(market, side) for side in ("UP", "DOWN")))
+            await asyncio.sleep(VERIFY_INTERVAL_SECONDS)
+
+    async def _refresh_fees(self, market, last):
+        while now_us() < market["endUs"] and not self.stop_event.is_set():
+            await asyncio.sleep(1)
+            if now_us() - last < 15000000:
+                continue
+            try:
+                raw = await self.get(CLOB + "/clob-markets/" + market["conditionId"])
+                with self.lock:
+                    self.fee = parse_fee(raw, received_us=now_us())
+                    self.health["polymarket_fee"] = dict(status="ready", atUs=now_us())
+                last = now_us()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                with self.lock:
+                    self.health["polymarket_fee"] = dict(status="blocked", atUs=now_us(), error=connection_error(exc, self.proxy))
+                await asyncio.sleep(2)
 
     async def _settlements(self):
         state = self.store.read()

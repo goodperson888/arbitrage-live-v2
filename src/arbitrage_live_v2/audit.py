@@ -66,7 +66,8 @@ def snapshot_evidence(snapshot, now, *, features=None, quote=None):
                 capturedAskLevels=min(len(levels), MAX_BOOK_LEVELS),
                 coverage="complete_asks" if len(levels) <= MAX_BOOK_LEVELS else "top20_only",
                 **{key: bounded(book.get(key)) for key in
-                   ("sourceUs", "receivedUs", "clockUncertaintyUs")},
+                   ("sourceUs", "receivedUs", "clockUncertaintyUs", "rawSourceUs", "rawReceivedUs",
+                    "freshnessSource", "receiptKind", "verification")},
             )
         feed = snapshot.get("feed") or {}
         return dict(

@@ -105,6 +105,8 @@ def test_diagnostics_allowlist_never_reads_ledger_or_account(env, monkeypatch):
     feed.clock.update(secret="SYNTHETIC_SECRET", history=[dict(feed.clock, privateKey="SYNTHETIC_SECRET")])
     feed.health["binance"] = dict(status="connected", error="SYNTHETIC_SECRET")
     feed.books = {"UP": dict(sourceUs=NOW + 1000, receivedUs=NOW, account="SYNTHETIC_SECRET")}
+    feed.book_checks = {"UP": dict(status="blocked", atUs=NOW, lastConfirmedUs=NOW-1_000_000,
+                                   reasonCode="date", error="SYNTHETIC_SECRET")}
     env.engine.feed = feed
     monkeypatch.setattr(env.engine, "state", lambda: pytest.fail("Diagnostics read full account state"))
     monkeypatch.setattr(env.store, "read", lambda: pytest.fail("Diagnostics read ledger"))
@@ -115,6 +117,8 @@ def test_diagnostics_allowlist_never_reads_ledger_or_account(env, monkeypatch):
     assert "SYNTHETIC_SECRET" not in raw
     assert not {"orders", "positions", "wallet", "credentialStatus", "csrf", "events"} & value.keys()
     assert value["bookTiming"]["UP"]["sourceUs"] == NOW + 1000
+    assert value["bookTiming"]["UP"]["lastCheck"]["reasonCode"] == "date"
+    assert value["bookFreshnessPolicyVersion"] == 1
 
 
 def test_export_requires_local_post_and_csrf_and_preserves_settings(env):

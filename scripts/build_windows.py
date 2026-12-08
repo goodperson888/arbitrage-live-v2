@@ -27,6 +27,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT / "src"))
 from arbitrage_live_v2.common import canonical  # noqa: E402
 from arbitrage_live_v2.core import PortableCore  # noqa: E402
+from arbitrage_live_v2.book_freshness import POLICY_VERSION  # noqa: E402
 
 
 def archive_release(folder, output):
@@ -67,6 +68,8 @@ def smoke_test(executable, descriptor):
     health = json.loads(check.stdout)
     if health["runtime"] != descriptor or not health["offline"]:
         raise RuntimeError("Frozen distribution core mismatch")
+    if health.get("bookFreshnessPolicyVersion") != POLICY_VERSION:
+        raise RuntimeError("Frozen distribution is missing the current book evidence policy")
     with tempfile.TemporaryDirectory(prefix="arb-v2-exe-smoke-") as temp:
         for attempt in range(2):
             process = subprocess.Popen(
@@ -126,6 +129,10 @@ def smoke_test(executable, descriptor):
                     diagnostic = json.load(response)["result"]
                 if diagnostic["schemaVersion"] != 1 or diagnostic["runtime"] != descriptor or diagnostic["liveEnabled"]:
                     raise RuntimeError("Frozen diagnostic export is invalid")
+                if diagnostic.get("bookFreshnessPolicyVersion") != POLICY_VERSION or any(
+                    "lastCheck" not in diagnostic["bookTiming"][side] for side in ("UP", "DOWN")
+                ):
+                    raise RuntimeError("Frozen book diagnostic evidence is missing")
                 if {"wallet", "orders", "positions", "credentialStatus", "csrf"} & diagnostic.keys():
                     raise RuntimeError("Frozen diagnostic export includes account material")
                 if attempt == 0:
@@ -158,7 +165,7 @@ def smoke_test(executable, descriptor):
                 process.stdout.close()
     return dict(
         selfCheck=True, localHttp=True, uiResources=True, offline=True, realOrders=0, gracefulExit=True,
-        networkSettings=True, restartPersistence=True, publicDiagnostics=True
+        networkSettings=True, restartPersistence=True, publicDiagnostics=True, bookFreshnessPolicyVersion=POLICY_VERSION
     )
 
 

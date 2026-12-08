@@ -86,7 +86,7 @@ class PortableCore:
             error=error,
             path=str(self.directory) if self.directory else None,
             runtime=self.descriptor,
-            host="0.2.2",
+            host="0.2.3",
             contract="strategy_bundle_v1",
         )
 

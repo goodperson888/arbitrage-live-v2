@@ -338,7 +338,7 @@ class Engine:
         if clock.get("status") != "synced" or int(clock.get("uncertaintyUs", 1000001)) > cfg["maxClockUs"]:
             issues.append("校时未就绪或不确定度过大")
         if not all(fresh(snap["books"].get(s), now, cfg["maxBookAgeUs"]) for s in ("UP", "DOWN")):
-            issues.append("UP/DOWN盘口不新鲜")
+            issues.append("UP/DOWN缺少有效的新推送或完整盘口核验；静止盘口需核验后使用")
         fee = snap.get("fee")
         if not fee or not 0 <= now - fee["atUs"] <= 30000000:
             issues.append("缺少新鲜真实费率")
@@ -971,7 +971,7 @@ class Engine:
         inst = state["instances"].get(state["active"])
         issues = self._gates(state, inst, snap, now, budget=self._budget(inst)) if inst else ["未激活策略"]
         return dict(
-            version="0.2.2",
+            version="0.2.3",
             network=self.network_settings.snapshot() if self.network_settings else None,
             session=self.session,
             liveEnabled=self.live_enabled,
