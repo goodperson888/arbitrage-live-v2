@@ -1,6 +1,6 @@
 # 0.2.4 诊断下载与盘口提示修复验收
 
-日期：2026-12-08。仅修改V2宿主与打包检查，不修改共用策略规则、用户数据、凭据或资金配置。发布前状态见文末。
+日期：2026-12-08。仅修改V2宿主与打包检查，不修改共用策略规则、用户数据、凭据或资金配置。正式发行结果见文末。
 
 ## 现场问题与处理
 
@@ -25,4 +25,14 @@
 
 ## Windows与正式发行状态
 
-开发回归已完成，Windows新增真实浏览器检查及正式发布仍待执行。只有手动Actions实际成功并核对发行附件后，才在此补录运行编号、提交与校验值。本轮没有连接用户账户或进行真实资金撮合测试；用户现场代理与浏览器仍需更新后核验。
+- 构建提交与v0.2.4标签：`22729feeb5a8f4e3bda05e8476d5472ee5da15f1`。
+- [手动Actions运行48059488430](https://github.com/goodperson888/arbitrage-live-v2/actions/runs/48059488430)：workflow_dispatch、success；Artifact ID `16166921783`。推送、PR或标签仍不自动构建。
+- Windows回归201 passed、1 skipped，30.68秒；跳过项需相邻纸上适配器，在开发目录已通过。Ruff、EXE两次离线启动/退出、页面资源、代理保存/重启与诊断附件核验通过，realOrders=0。
+- Windows真实临时Edge（msedge.exe）点击页面下载成功，实际JSON为1,597字节，本机HTTP附件来源、内容与页面预览一致。独立临时浏览器使用新profile、禁止外网DNS、无用户账户或原浏览器资料；结束后退出。
+- Windows ZIP为23,058,040字节，manifest的467个文件全部SHA-256通过；提交、版本、核心哈希与政策版本匹配。应用顶层没有data/logs；SDK自带models/data是库源码，不是用户交易数据。
+- Windows SHA-256：`0b265ef9aa02650a4bd5a67d5d3dfafdce4ffde9e34778f732e35ab102f09821`。
+- 源码ZIP为162,955字节，manifest的51个文件全部核验；SHA-256为`1d2a75dea68e215ba7e284c77cddf2cbe3d553ad8ae6e68cdcdabdd87eaad850`。在无research路径、禁用site-packages的隔离进程中载入共用核心、诊断模块和下载票据成功。
+- [v0.2.4正式发行](https://github.com/goodperson888/arbitrage-live-v2/releases/tag/v0.2.4)：北京时间2026-12-08 20:30:20发布。固定latest ZIP及checksum均已用无GitHub认证的HTTP请求核验200，重定向经过v0.2.4，完整下载后哈希与Actions及Release附件一致。
+- 固定压缩包名称和内部ArbitrageLiveV2目录保持不变；覆盖升级保留原data目录、已保存代理和运行配置，重启仍为观察模式。
+
+本节及仓库导航说明在发布后单独提交；发行附件保持原构建的验收快照，不改标签或重打包。本轮没有连接用户账户或进行真实资金撮合测试；用户现场代理与浏览器仍需更新后核验。若下载仍失败，可展开页面报告文本并复制分析，不必依赖下载文件。
