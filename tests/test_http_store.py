@@ -111,3 +111,48 @@ def test_local_http_import_preview_activate_config_pause_and_csrf(env):
         server.shutdown()
         server.server_close()
         thread.join(timeout=3)
+
+
+def test_capital_preview_full_draft_resume_and_explicit_new_over_http(env):
+    server = make_server(env.engine, port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f'http://127.0.0.1:{server.server_port}'
+    def get():
+        with urlopen(base+'/api/state', timeout=3) as r:
+            return json.loads(r.read())
+    token = get()['csrf']
+    def post(path, value):
+        req = Request(base+path, data=canonical(value), headers={
+            'Content-Type':'application/json', 'X-CSRF-Token':token})
+        with urlopen(req, timeout=3) as r:
+            return json.loads(r.read())['result']
+    try:
+        b = bundle(env.core, sizing='martin11')
+        post('/api/import', b)
+        one = post('/api/activate', dict(contentHash=b['contentHash']))['instanceId']
+        with env.store.transaction() as s:
+            s['instances'][one]['account'].update(step=3, cycleTrades=3, cyclePnl='-7', cycleInvested='7')
+            s['pnl']='-7'
+        before = get()
+        draft = post('/api/config/preview', {})
+        assert draft['saved'] is False and draft['plan']['fullRound'] == '2047'
+        assert get()['config'] == before['config']
+        preview = post('/api/config/preview', draft['suggestedConfig'])
+        assert preview['plan']['fullCompatible']
+        assert not get()['liveEnabled']
+        assert post('/api/activate', dict(contentHash=b['contentHash']))['instanceId'] == one
+        assert get()['capital']['plan']['currentLevel'] == 4
+        two = post('/api/activate', dict(contentHash=b['contentHash'], newInstance=True))['instanceId']
+        assert one != two and get()['pnl']=='-7'
+        post('/api/activate', dict(contentHash=b['contentHash'], instanceId=one))
+        assert get()['capital']['cycle']['pnl']=='-7'
+        with pytest.raises(HTTPError):
+            post('/api/activate', dict(contentHash=b['contentHash'], newInstance='true'))
+        with pytest.raises(HTTPError):
+            post('/api/config', dict(capitalMode='full'))
+        assert env.transport.posts == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)

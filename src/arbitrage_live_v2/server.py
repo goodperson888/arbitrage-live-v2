@@ -63,6 +63,8 @@ def make_server(engine, *, host="127.0.0.1", port=8782):
             try:
                 self.local()
                 path = urlparse(self.path).path
+                if path == "/favicon.ico":
+                    return self.send(204, b"", "image/x-icon")
                 if path == "/api/state":
                     return self.send(200, dict(engine.state(), csrf=csrf))
                 if path == "/api/events":
@@ -111,7 +113,12 @@ def make_server(engine, *, host="127.0.0.1", port=8782):
                 if path == "/api/import":
                     result = engine.import_bundle(raw)
                 elif path == "/api/activate":
-                    result = dict(instanceId=engine.activate(data.get("contentHash")))
+                    if type(data.get("newInstance", False)) is not bool:
+                        raise Rejected("newInstance必须为布尔值")
+                    result = dict(instanceId=engine.activate(data.get("contentHash"),
+                                  new_instance=data.get("newInstance", False), instance_id=data.get("instanceId")))
+                elif path == "/api/config/preview":
+                    result = engine.preview_config(data)
                 elif path == "/api/config":
                     result = engine.configure(data)
                 elif path == "/api/credentials":

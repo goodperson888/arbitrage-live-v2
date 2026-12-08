@@ -16,6 +16,7 @@ def request():
         cap=".5",
         quote=dict(principal="1.91"),
         fee=dict(exponent="1"),
+        execution=dict(rules=dict(tickSize=".01", minShares="1", rate=".07", exponent="1")),
         market=snapshot()["market"],
         remoteId="0x" + "b" * 64,
     )
@@ -49,7 +50,7 @@ class SDKStub:
             signature="0xTEST",
             signature_type=0,
             signer="0x" + "a" * 40,
-            taker_amount=4775000,
+            taker_amount=3820000,
             timestamp=NOW // 1000,
             token_id="10001",
         )

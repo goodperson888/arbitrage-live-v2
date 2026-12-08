@@ -10,7 +10,7 @@ from pathlib import Path
 
 from .common import Rejected, canonical, digest, now_us
 
-ENTITY_KINDS = ("bundles", "instances", "orders", "fills", "positions")
+ENTITY_KINDS = ("bundles", "instances", "orders", "fills", "positions", "cycles")
 OPEN_ORDERS = ("INTENT", "PREPARED", "SUBMITTING", "ACKNOWLEDGED", "PARTIAL", "UNKNOWN", "CANCEL_REQUESTED")
 
 
@@ -23,6 +23,7 @@ def initial_state():
         orders={},
         fills={},
         positions={},
+        cycles={},
         config=dict(
             allocation="100",
             maxOrder="10",
@@ -33,6 +34,8 @@ def initial_state():
             maxBookAgeUs=2000000,
             maxWalletAgeUs=15000000,
             baseAmount=None,
+            capitalMode="custom",
+            riskVersion=2,
         ),
         wallet=dict(balance=None, allowance=None, atUs=0, status="未连接"),
         daily={},
@@ -151,6 +154,15 @@ class Store:
                     (kind, *statuses, kind),
                 )
                 state[kind] = {key: self._decode(body) for key, body in rows}
+            state["cycles"] = {key: self._decode(body) for key, body in self.db.execute(
+                "SELECT id,body FROM entities WHERE kind='cycles' ORDER BY rowid DESC LIMIT 100")}
+            # OPEN positions may belong to older terminal orders. Keep their order evidence.
+            for position in state["positions"].values():
+                if position["status"] == "OPEN" and position.get("orderId") and position["orderId"] not in state["orders"]:
+                    row = self.db.execute("SELECT body FROM entities WHERE kind='orders' AND id=?",
+                                          (position["orderId"],)).fetchone()
+                    if row:
+                        state["orders"][position["orderId"]] = self._decode(row[0])
             keys = list(state["orders"])
             state["fills"] = {}
             if keys:
@@ -183,7 +195,7 @@ class Store:
                 raise
 
     def history(self, kind, cursor=None, limit=100):
-        if kind not in {"orders", "positions", "fills", "instances"}:
+        if kind not in {"orders", "positions", "fills", "instances", "cycles"}:
             raise Rejected("未知历史记录类型")
         with self.lock:
             rows = self.db.execute(

@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from decimal import Decimal as D
 from uuid import uuid4
 
+from . import accounting, capital, risk, order_rules
 from .audit import ACCOUNT_FIELDS, decision_evidence, decision_id, evidence_copy, link, snapshot_evidence
 from .common import Rejected, canonical, dec, digest, now_us, safe_error
 from .core import run_config_hash
@@ -20,6 +21,9 @@ TERMINAL = {"FILLED", "PARTIAL_FILLED", "CANCELED", "REJECTED"}
 def new_account(instance_id, sizing, allocation):
     # Local allocation is a risk limit, never a copy of the paper account's capital.
     return dict(
+        cycleId=uuid4().hex,
+        cycleInvested="0",
+        cycleFees="0",
         id=instance_id,
         sizing=sizing,
         cash=allocation,
@@ -83,6 +87,7 @@ class Engine:
         self._last_grid = None
         self.store.verify_events()
         with self.store.transaction() as state:
+            accounting.migrate(self.store, state)
             state["wallet"]["atUs"] = 0
             if not self.core.error:
                 for bundle in state["bundles"].values():
@@ -119,50 +124,74 @@ class Engine:
                 )
         return bundle
 
-    def activate(self, content_hash):
+    def activate(self, content_hash, *, new_instance=False, instance_id=None):
         with self.lock, self.store.transaction() as state:
             if content_hash not in state["bundles"]:
                 raise Rejected("找不到已验证的策略包")
             bundle = self.core.validate(canonical(state["bundles"][content_hash]))
+            candidates = [i for i in state["instances"].values() if i["contentHash"] == content_hash]
+            if instance_id:
+                target = state["instances"].get(instance_id)
+                if not target or target["contentHash"] != content_hash or new_instance:
+                    raise Rejected("恢复实例与策略包不匹配")
+            else:
+                target = candidates[-1] if candidates and not new_instance else None
             self.live_enabled = False
             if state["active"]:
                 state["instances"][state["active"]]["status"] = "archived"
-            key = uuid4().hex
-            config = deepcopy(state["config"])
-            state["instances"][key] = dict(
-                id=key,
-                contentHash=content_hash,
-                status="active",
-                createdUs=self.clock(),
-                config=config,
-                configHash=run_config_hash(bundle, config),
-                reason="观察模式，等待行情",
-                account=new_account(key, bundle["sizing"]["mode"], config["allocation"]),
-                observer=new_account(key + ":observe", bundle["sizing"]["mode"], config["allocation"]),
-            )
+            if target:
+                target["status"] = "active"
+                # Restoring cannot resurrect more permissive historical hard limits.
+                cfg = dict(target["config"])
+                cfg.update({k: str(min(dec(cfg[k]), dec(state["config"][k]))) for k in capital.LIMITS})
+                target["config"] = cfg
+                target["configHash"] = run_config_hash(bundle, cfg)
+                target["reason"] = "已恢复原实例；档位/亏损/未完成轮次保留，观察并核对后才能开启"
+                if not target["account"]["failureStopped"]:
+                    target["account"]["stopped"] = False
+                key = target["id"]
+                event = "INSTANCE_RESUMED"
+            else:
+                key, cfg = uuid4().hex, deepcopy(state["config"])
+                # A new instance is a new round, not a fresh global allocation.
+                available = max(D(0), dec(cfg["allocation"]) + min(D(0), dec(state["pnl"])) - self.exposure(state))
+                target = dict(id=key, contentHash=content_hash, status="active", createdUs=self.clock(),
+                              config=cfg, configHash=run_config_hash(bundle, cfg), reason="新实例观察模式，等待行情",
+                              account=new_account(key, bundle["sizing"]["mode"], str(available)),
+                              observer=new_account(key + ":observe", bundle["sizing"]["mode"], str(available)))
+                state["instances"][key] = target
+                event = "INSTANCE_CREATED" if new_instance else "STRATEGY_ACTIVATED"
             state["active"] = key
-            # Market-level probes remain consumed even when a new instance is selected.
-            self.store.event(
-                "STRATEGY_ACTIVATED",
-                instanceId=key,
-                contentHash=content_hash,
-                configHash=state["instances"][key]["configHash"],
-                mode="observe",
-            )
+            self.store.event(event, instanceId=key, contentHash=content_hash,
+                             configHash=target["configHash"], cycleId=target["account"]["cycleId"],
+                             preservedGlobalPnl=state["pnl"], mode="observe")
             return key
 
+    def _capital_report(self, state, inst, now, snap=None):
+        bundle = state["bundles"][inst["contentHash"]]
+        result = risk.report(state, inst, bundle, now)
+        if self.core.error:
+            return result
+        result["executionPreview"] = order_rules.preview(
+            snap or self.feed.snapshot(), now, result["plan"]["nextBudget"],
+            self.core.runtime.price_cap(bundle["strategy"]["definition"]), inst["config"]["maxBookAgeUs"])
+        return result
+
+    def preview_config(self, changes):
+        state = self.store.read()
+        inst = deepcopy(self._active(state))
+        old = inst["config"]
+        inst["config"] = capital.normalize_config(old, changes)
+        for a in (inst["account"], inst["observer"]):
+            a["cash"] = str(dec(a["cash"]) + dec(inst["config"]["allocation"]) - dec(old["allocation"]))
+        state["config"] = inst["config"]
+        result = self._capital_report(state, inst, self.clock())
+        result["config"] = inst["config"]
+        result["configHash"] = run_config_hash(state["bundles"][inst["contentHash"]], inst["config"])
+        result["saved"] = False
+        return result
+
     def configure(self, changes):
-        allowed = {"allocation", "maxOrder", "maxExposure", "maxDailyLoss", "maxDrawdown", "baseAmount"}
-        if not isinstance(changes, dict) or set(changes) - allowed:
-            raise Rejected("配置包含未知字段")
-        config_changes = {
-            k: (
-                None
-                if k == "baseAmount" and v in (None, "")
-                else str(dec(v, minimum="0.01", maximum="1000000"))
-            )
-            for k, v in changes.items()
-        }
         with self.lock, self.store.transaction() as state:
             if self.live_enabled:
                 raise Rejected("请先暂停实盘，再修改运行配置")
@@ -170,25 +199,43 @@ class Engine:
                 p["status"] == "OPEN" for p in state["positions"].values()
             ):
                 raise Rejected("存在未决订单或未结算持仓，不能更改其运行金额")
-            old = state["config"]
-            new = dict(old, **config_changes)
-            if dec(new["maxOrder"]) > dec(new["allocation"]) or dec(new["maxExposure"]) > dec(
-                new["allocation"]
-            ):
-                raise Rejected("单笔和总敞口上限不能超过分配资金上限")
-            state["config"] = new
+            old = self._active(state)["config"] if state["active"] else state["config"]
+            new = capital.normalize_config(old, changes)
             if state["active"]:
                 inst = self._active(state)
-                for account in (inst["account"], inst["observer"]):
-                    account["cash"] = str(
-                        dec(account["cash"]) + dec(new["allocation"]) - dec(old["allocation"])
-                    )
-                    if account["stopped"] and not account["failureStopped"]:
-                        account["stopped"] = False
+                bundle = state["bundles"][inst["contentHash"]]
+                account = inst["account"]
+                if (account["cycleTrades"] or account["step"] or dec(account["cycleInvested"])) and (
+                    (new.get("baseAmount") or bundle["sizing"]["baseAmount"]) !=
+                    (inst["config"].get("baseAmount") or bundle["sizing"]["baseAmount"])
+                ):
+                    raise Rejected("未完成轮次不能改变首档金额；请保留当前倍投规则")
+                plan = capital.build_plan(bundle, new, account)
+                if new["capitalMode"] == "full" and not plan["fullCompatible"]:
+                    raise Rejected("完整资金计划限额冲突：" + "；".join(c["message"] for c in plan["conflicts"]))
+                for a in (account, inst["observer"]):
+                    a["cash"] = str(dec(a["cash"]) + dec(new["allocation"]) - dec(inst["config"]["allocation"]))
+                    if a["stopped"] and not a["failureStopped"]:
+                        a["stopped"] = False
+                previous_hash = inst["configHash"]
                 inst["config"] = deepcopy(new)
-                inst["configHash"] = run_config_hash(state["bundles"][inst["contentHash"]], new)
-            self.store.event("CONFIG_CHANGED", overrides=config_changes, configHash=digest(new))
+                inst["configHash"] = run_config_hash(bundle, new)
+                self.store.event("INSTANCE_CONFIG_CHANGED", instanceId=inst["id"],
+                                 previousConfigHash=previous_hash, configHash=inst["configHash"],
+                                 cycleId=account["cycleId"], riskVersion=capital.VERSION)
+            state["config"] = new
+            self.store.event("CONFIG_CHANGED", overrides=changes, configHash=digest(new), riskVersion=capital.VERSION)
         return new
+
+    def _finish(self, state, inst, account, reason, now):
+        if reason == "stop":
+            # Core stop is a host funding interruption, not a completed round.
+            return
+        if account is inst["account"]:
+            accounting.close_cycle(state, inst, account, reason, now)
+        else:
+            account.update(cycleId=uuid4().hex, cycleInvested="0", cycleFees="0")
+        finish_chain(account, reason)
 
     def pause(self, reason="用户暂停"):
         # Revocation does not wait for an outstanding request to return.
@@ -255,16 +302,17 @@ class Engine:
             issues = self._gates(state, inst, snap, now, budget=self._budget(inst))
             if issues:
                 raise Rejected("；".join(issues))
-            if inst["account"]["stopped"]:
-                raise Rejected("该实例已停止，请检查失败状态并创建新实例")
+            if inst["account"]["failureStopped"]:
+                raise Rejected("11档失败停止，不能继续此实例")
+            inst["account"]["stopped"] = False
             self.live_enabled = True
             self.store.event(
                 "LIVE_ENABLED", instanceId=inst["id"], configHash=inst["configHash"], session=self.session
             )
 
     def _budget(self, inst):
-        base = dec(inst["config"]["baseAmount"] or "1")
-        return base * (2 ** inst["account"]["step"] if inst["account"]["sizing"] == "martin11" else 1)
+        state = self.store.read()
+        return dec(capital.build_plan(state["bundles"][inst["contentHash"]], inst["config"], inst["account"])["nextBudget"])
 
     @staticmethod
     def reserves(state):
@@ -299,32 +347,18 @@ class Engine:
         if "binance_spot" in bundle["requiredData"]["feeds"] and not fresh(snap["feed"].get("spot"), now):
             issues.append("币安Spot不新鲜")
         wallet = state["wallet"]
-        if wallet["balance"] is None or not 0 <= now - wallet["atUs"] <= cfg["maxWalletAgeUs"]:
+        if wallet["balance"] is None or wallet["allowance"] is None or not 0 <= now - wallet["atUs"] <= cfg["maxWalletAgeUs"]:
             issues.append("可用余额尚未核对或已过期")
-        own_reserve = dec(state["orders"][order_id]["reserve"]) if order_id else D(0)
-        if (
-            wallet["balance"] is not None
-            and min(dec(wallet["balance"]), dec(wallet["allowance"] or 0))
-            - self.reserves(state)
-            + own_reserve
-            < budget
-        ):
-            issues.append("已核对可用资金或授权额度不足")
         if wallet.get("externalOrders"):
             issues.append("账户存在未纳入V2的外部订单")
         if any(o["status"] in UNRESOLVED and o["id"] != order_id for o in state["orders"].values()):
             issues.append("存在未决订单，先对账")
-        if self.exposure(state) - own_reserve + budget > dec(cfg["maxExposure"]):
-            issues.append("超出总敞口上限")
-        if budget > dec(cfg["maxOrder"]) or budget > dec(inst["account"]["cash"]):
-            issues.append("超过单笔上限或实例可分配资金")
-        day = datetime.fromtimestamp(now / 1000000, timezone.utc).date().isoformat()
-        if -dec(state["daily"].get(day, "0")) >= dec(cfg["maxDailyLoss"]):
-            issues.append("达到UTC当日亏损上限")
-        if dec(state["peakEquity"]) - dec(state["pnl"]) >= dec(cfg["maxDrawdown"]):
-            issues.append("达到已实现回撤上限")
-        if not 0 <= inst["account"]["step"] <= 10:
-            issues.append("倍投档位非法")
+        projection = risk.project(state, inst, now, budget, order_id=order_id)
+        issues.extend(i["message"] for i in projection["issues"])
+        if inst["account"]["failureStopped"]:
+            issues.append("11档已失败停止；没有第12笔，恢复仅供观察对账")
+        if not 0 <= inst["account"]["step"] < bundle["sizing"]["maxLevels"]:
+            issues.append("资金档位非法")
         return issues
 
     def _gap(self, state, now):
@@ -338,7 +372,7 @@ class Engine:
                 else:
                     a["segmentLossStreak"] = 0
                     if spec["gapReset"]:
-                        finish_chain(a, "gap")
+                        self._finish(state, inst, a, "gap", now)
                 if spec["gapReset"]:
                     a["window"] = None
         self.store.event("DATA_GAP", at_us=now, reason="连续性中断，未决交易继续对账")
@@ -455,9 +489,9 @@ class Engine:
                 state["trail"],
                 state["probes"],
                 emit=emit,
-                finish_chain=lambda r: finish_chain(account, r),
+                finish_chain=lambda r: self._finish(state, inst, account, r, now),
                 quote_budget=quote,
-                base_amount=inst["config"]["baseAmount"] or "1",
+                base_amount=inst["config"]["baseAmount"] or bundle["sizing"]["baseAmount"],
                 order_delay_us=0 if live else 300000,
             )
             inst["reason"] = reason
@@ -472,10 +506,18 @@ class Engine:
                         inst["reason"] = "；".join(issues)
                         account["pending"] = None
                         self.store.event("RISK_REJECTED", at_us=now, instanceId=inst["id"], reasons=issues,
+                                         cycleId=account["cycleId"], configHash=inst["configHash"],
+                                         riskVersion=capital.VERSION,
                                          **link(pending))
                     else:
-                        order = self._register(state, inst, pending, fee, quote, snap, now)
-                        dispatch.append(order["id"])
+                        try:
+                            order = self._register(state, inst, pending, fee, quote, snap, now)
+                            dispatch.append(order["id"])
+                        except Rejected as exc:
+                            account["pending"] = None
+                            inst["reason"] = str(exc)
+                            self.store.event("EXECUTION_RULE_REJECTED", instanceId=inst["id"],
+                                             cycleId=account["cycleId"], reason=str(exc), **link(pending))
                 else:
                     account["pending"] = None
                     self.store.event("OBSERVED_INTENT", at_us=now, instanceId=inst["id"], intent=pending,
@@ -501,17 +543,25 @@ class Engine:
         key = digest(dict(instance=inst["id"], market=pending["market"]["marketId"], side=pending["side"]))
         if key in state["orders"]:
             raise Rejected("该实例本场方向已存在订单，禁止重复发送")
-        result = quote(snap["books"][pending["side"]]["asks"], dec(pending["budget"]), dec(pending["cap"]))
+        rules = order_rules.constraints(fee, snap["books"][pending["side"]])
+        venue_cap = order_rules.execution_cap(pending["cap"], rules)
+        result = quote(snap["books"][pending["side"]]["asks"], dec(pending["budget"]), venue_cap)
         if not result:
             raise Rejected("最终完整预算深度不足")
+        execution = order_rules.check(pending["budget"], venue_cap, result, rules)
         order = dict(
+            execution=execution,
+            cycleId=inst["account"]["cycleId"],
+            riskVersion=capital.VERSION,
+            riskProjection=risk.project(state, inst, now, pending["budget"]),
             id=key,
             instanceId=inst["id"],
             market=deepcopy(pending["market"]),
             side=pending["side"],
             tokenId=pending["market"]["tokenByOutcome"][pending["side"]],
             budget=pending["budget"],
-            cap=pending["cap"],
+            cap=str(venue_cap),
+            strategyCap=pending["cap"],
             quote=result,
             fee=deepcopy(fee),
             createdUs=now,
@@ -567,61 +617,80 @@ class Engine:
             self.jobs = {k: v for k, v in self.jobs.items() if not v.done()}
             self.jobs[key] = self.pool.submit(safe)
 
+    def _send_review(self, state, order, snap, now):
+        inst = state["instances"][order["instanceId"]]
+        issues = self._gates(state, inst, snap, now, budget=dec(order["budget"]), order_id=order["id"])
+        if not self.live_enabled or state["active"] != inst["id"] or order["session"] != self.session:
+            issues.append("实盘授权已撤销或策略已切换")
+        market = snap.get("market")
+        if (not market or market["marketId"] != order["market"]["marketId"]
+                or market["conditionId"] != order["market"]["conditionId"]
+                or market["tokenByOutcome"] != order["market"]["tokenByOutcome"]
+                or now - order["createdUs"] > 2000000):
+            issues.append("信号过期或已换场")
+        quote = None
+        if not issues:
+            try:
+                rules = order_rules.constraints(snap["fee"], snap["books"][order["side"]])
+                if rules != order["execution"]["rules"]:
+                    raise Rejected("签名前后费用、tick或最小订单份额改变；等待下一机会")
+                quote = quote_budget(snap["books"][order["side"]]["asks"], dec(order["budget"]),
+                                     dec(order["cap"]), rate=rules["rate"], exponent=rules["exponent"])
+                if not quote:
+                    raise Rejected("发送前完整预算深度不足")
+                # Validate the original order that will actually be signed/sent.
+                order_rules.check(order["budget"], order["cap"], order["quote"], rules)
+            except Rejected as exc:
+                issues.append(str(exc))
+        return issues, quote
+
+    def _reject_send(self, state, order, phase, issues):
+        order.update(status="REJECTED", reserve="0", reason="；".join(issues))
+        self._clear_pending(state, order)
+        state["instances"][order["instanceId"]]["reason"] = order["reason"]
+        self.store.event(phase, orderId=order["id"], reasons=issues, cycleId=order["cycleId"],
+                         configHash=order["configHash"], riskVersion=capital.VERSION, **link(order))
+
     def _submit(self, key):
-        order = self.store.read()["orders"][key]
+        snap, now = self.feed.snapshot(), self.clock()
+        with self.lock, self.store.transaction() as state:
+            order = state["orders"][key]
+            if order["status"] != "INTENT":
+                return
+            issues, _ = self._send_review(state, order, snap, now)
+            if issues:
+                self._reject_send(state, order, "SIGN_GATE_REJECTED", issues)
+                return
+            order["signRiskProjection"] = risk.project(state, state["instances"][order["instanceId"]],
+                                                       now, order["budget"], order_id=key)
         try:
-            prepared = self.transport.prepare(order)
+            prepared = self.transport.prepare(deepcopy(order))
         except Exception as exc:
             with self.store.transaction() as state:
                 current = state["orders"][key]
                 if current["status"] == "INTENT":
-                    current.update(status="REJECTED", reserve="0", reason=safe_error(exc))
-                    self._clear_pending(state, current)
-                    self.store.event("PREPARE_REJECTED", orderId=key, reason=safe_error(exc), **link(current))
+                    self._reject_send(state, current, "PREPARE_REJECTED", [safe_error(exc)])
             return
         snap, now = self.feed.snapshot(), self.clock()
         with self.lock, self.store.transaction() as state:
             order = state["orders"][key]
-            inst = state["instances"][order["instanceId"]]
             if order["status"] != "INTENT":
+                if hasattr(type(self.transport), "discard"):
+                    self.transport.discard(key)
                 return
-            issues = self._gates(state, inst, snap, now, budget=dec(order["budget"]), order_id=key)
-            if not self.live_enabled or state["active"] != inst["id"] or order["session"] != self.session:
-                issues.append("实盘授权已撤销或策略已切换")
-            if (
-                not snap["market"]
-                or snap["market"]["marketId"] != order["market"]["marketId"]
-                or snap["market"]["conditionId"] != order["market"]["conditionId"]
-                or snap["market"]["tokenByOutcome"] != order["market"]["tokenByOutcome"]
-                or now - order["createdUs"] > 2000000
-            ):
-                issues.append("信号过期或已换场")
-            if snap.get("fee") and any(
-                snap["fee"][k] != order["fee"][k] for k in ("rate", "exponent", "tickSize")
-            ):
-                issues.append("签名前后费用或精度改变")
-            if not issues:
-                fee = order["fee"]
-                quote = quote_budget(
-                    snap["books"][order["side"]]["asks"],
-                    dec(order["budget"]),
-                    dec(order["cap"]),
-                    rate=fee["rate"],
-                    exponent=fee["exponent"],
-                )
-                if not quote:
-                    issues.append("发送前完整预算深度不足")
+            issues, quote = self._send_review(state, order, snap, now)
             if issues:
-                order.update(status="REJECTED", reserve="0", reason="；".join(issues))
-                self._clear_pending(state, order)
-                self.store.event("SEND_GATE_REJECTED", orderId=key, reasons=issues, **link(order))
+                self._reject_send(state, order, "SEND_GATE_REJECTED", issues)
+                if hasattr(type(self.transport), "discard"):
+                    self.transport.discard(key)
                 return
             self.core.require()
-            order.update(status="SUBMITTING", prepared=prepared, updatedUs=now)
+            order.update(status="SUBMITTING", prepared=prepared, updatedUs=now,
+                         sendRiskProjection=risk.project(state, state["instances"][order["instanceId"]],
+                                                         now, order["budget"], order_id=key))
             if order.get("comparisonEvidence"):
                 order["comparisonEvidence"].update(
-                    submittedUs=now,
-                    submissionSnapshot=snapshot_evidence(snap, now, quote=quote),
+                    submittedUs=now, submissionSnapshot=snapshot_evidence(snap, now, quote=quote),
                     submittedTimeKind="local_durable_dispatch_boundary_not_exchange_receipt")
             self.store.event("ORDER_SUBMITTING", orderId=key, prepared=prepared,
                              comparisonEvidence=evidence_copy(order), **link(order))
@@ -753,10 +822,13 @@ class Engine:
                 order["confirmedCost"] = str(dec(order["confirmedCost"]) + cost)
                 order["confirmedQuantity"] = str(dec(order["confirmedQuantity"]) + quantity)
                 account["cash"] = str(dec(account["cash"]) - cost)
+                account["cycleInvested"] = str(dec(account["cycleInvested"]) + cost)
+                account["cycleFees"] = str(dec(account["cycleFees"]) + fee)
                 position = state["positions"].setdefault(
                     key,
                     dict(
                         id=key,
+                        cycleId=account["cycleId"],
                         orderId=key,
                         instanceId=inst["id"],
                         market=order["market"],
@@ -848,15 +920,15 @@ class Engine:
                 a["segmentLossStreak"], a["segmentResetPending"] = 0, False
             cap = not won and a["sizing"] == "martin11" and a["step"] == 10
             if won:
-                finish_chain(a, "win")
+                self._finish(state, inst, a, "win", now)
             elif cap:
-                finish_chain(a, "failure")
+                self._finish(state, inst, a, "failure", now)
                 a.update(stopped=True, failureStopped=True, stopReason="11档失败，实例停止")
                 self.live_enabled = False
             elif a["sizing"] == "martin11":
                 a["step"] += 1
             if a["gapPending"] and not won and not cap:
-                finish_chain(a, "gap")
+                self._finish(state, inst, a, "gap", now)
             if won or cap or a["gapPending"]:
                 a["window"] = None
             a["gapPending"], a["position"] = False, None
@@ -870,6 +942,7 @@ class Engine:
                 resolvedUs=now,
                 collateralStatus="待链上赎回；可用资金以余额核对为准" if payout else "无兑付",
             )
+            state["payoutReceivable"] = str(dec(state.get("payoutReceivable", "0")) + payout)
             state["pnl"] = str(dec(state["pnl"]) + pnl)
             state["peakEquity"] = str(max(dec(state["peakEquity"]), dec(state["pnl"])))
             day = datetime.fromtimestamp(now / 1000000, timezone.utc).date().isoformat()
@@ -895,7 +968,7 @@ class Engine:
         inst = state["instances"].get(state["active"])
         issues = self._gates(state, inst, snap, now, budget=self._budget(inst)) if inst else ["未激活策略"]
         return dict(
-            version="0.1.0",
+            version="0.2.0",
             session=self.session,
             liveEnabled=self.live_enabled,
             liveAllowed=self.allow_live,
@@ -907,7 +980,10 @@ class Engine:
             orders=list(state["orders"].values()),
             positions=list(state["positions"].values()),
             wallet=state["wallet"],
-            config=state["config"],
+            config=inst["config"] if inst else state["config"],
+            capital=self._capital_report(state, inst, now, snap) if inst else None,
+            cycles=list(state["cycles"].values()),
+            payoutReceivable=state.get("payoutReceivable", "0"),
             pnl=state["pnl"],
             reserve=str(self.reserves(state)),
             exposure=str(self.exposure(state)),

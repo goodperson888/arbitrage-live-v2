@@ -11,3 +11,5 @@ output/
 *.env
 !*.env.example
 secrets.json
+
+.playwright-cli/

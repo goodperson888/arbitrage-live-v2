@@ -45,7 +45,7 @@ def snapshot(spec=None, now=NOW):
         tokenByOutcome={"UP": "10001", "DOWN": "10002"},
     )
     books = {
-        side: dict(asks=[[".40", "10000"]], sourceUs=now, receivedUs=now, clockUncertaintyUs=1000)
+        side: dict(minOrderSize="1", tickSize="0.01", asks=[[".40", "10000"]], sourceUs=now, receivedUs=now, clockUncertaintyUs=1000)
         for side in ("UP", "DOWN")
     }
     rows = {}

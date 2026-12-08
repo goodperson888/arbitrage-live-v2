@@ -13,14 +13,14 @@
 
 Actions 下载文件是外层归档，解压后得到：
 
-- `arbitrage-live-v2-0.1.0-windows-x64.zip`：Windows 应用发行包。
-- `arbitrage-live-v2-0.1.0-windows-x64.zip.sha256`：发行包 SHA-256。
+- `arbitrage-live-v2-0.2.0-windows-x64.zip`：Windows 应用发行包。
+- `arbitrage-live-v2-0.2.0-windows-x64.zip.sha256`：发行包 SHA-256。
 
 在 PowerShell 中可核对发行包：
 
 ```powershell
-Get-FileHash .\arbitrage-live-v2-0.1.0-windows-x64.zip -Algorithm SHA256
-Get-Content .\arbitrage-live-v2-0.1.0-windows-x64.zip.sha256
+Get-FileHash .\arbitrage-live-v2-0.2.0-windows-x64.zip -Algorithm SHA256
+Get-Content .\arbitrage-live-v2-0.2.0-windows-x64.zip.sha256
 ```
 
 ## 在 Windows 运行

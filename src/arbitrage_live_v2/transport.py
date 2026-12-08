@@ -157,6 +157,8 @@ class VenueTransport:
         ]
 
     def prepare(self, request):
+        from .order_rules import check
+        check(request["budget"], request["cap"], request["quote"], request["execution"]["rules"])
         self.connect()
         amount = dec(request["quote"]["principal"]).quantize(D("0.01"), rounding=ROUND_FLOOR)
         if amount <= 0:
@@ -169,6 +171,10 @@ class VenueTransport:
             max_price=request["cap"],
             order_type="FAK",
         )
+        check(request["budget"], request["cap"], request["quote"], request["execution"]["rules"],
+              encoded=(signed.maker_amount, signed.taker_amount))
+        if signed.side != "BUY":
+            raise Rejected("SDK签名方向必须为BUY")
         # Never persist a reusable signed order. Non-secret fields allow operator correlation.
         fields = asdict(signed)
         fields.pop("signature", None)

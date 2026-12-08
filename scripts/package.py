@@ -68,7 +68,7 @@ def build(output: Path, core_dir=None):
             raise RuntimeError("Core changed during build; no release was produced")
         manifest = dict(
             application="arbitrage-live-v2",
-            version="0.1.0",
+            version="0.2.0",
             runtime=descriptor,
             contents={
                 p.relative_to(stage).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
@@ -89,7 +89,7 @@ def build(output: Path, core_dir=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--output", type=Path, default=ROOT / "dist/arbitrage-live-v2-0.1.0.zip")
+    parser.add_argument("--output", type=Path, default=ROOT / "dist/arbitrage-live-v2-0.2.0.zip")
     parser.add_argument("--core-dir", type=Path)
     args = parser.parse_args()
     result = build(args.output, args.core_dir)

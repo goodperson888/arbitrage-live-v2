@@ -64,7 +64,7 @@ def parse_fee(raw, *, received_us):
         rate=str(dec(raw["fd"].get("r"), minimum=0, maximum=1)),
         exponent=str(dec(raw["fd"].get("e"), minimum=0, maximum=10)),
         tickSize=str(dec(raw.get("mts"), minimum="0.0001", maximum="0.1")),
-        minOrderSize=str(dec(raw.get("mos", "5"), minimum="0.01")),
+        minOrderSize=None if raw.get("mos") is None else str(dec(raw["mos"], minimum="0.000001")),
         atUs=received_us,
         source="CLOB /clob-markets",
     )

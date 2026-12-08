@@ -4,3 +4,7 @@
 @media(prefers-reduced-motion:reduce){*{transition:none!important;scroll-behavior:auto!important}}
 
 #clear-credentials{margin-top:12px}
+
+.config-actions{display:flex;flex-wrap:wrap;gap:8px;grid-column:1/-1}.config-actions .button{min-height:44px}.config-grid select{width:100%;min-height:44px;background:var(--surface,#fff);color:inherit;border:1px solid #c9cfd9;border-radius:8px;padding:10px;font:inherit}.config-grid #config-draft-status{grid-column:1/-1}#config-preview:empty{display:none}#config-preview{margin-top:24px;padding-top:16px;border-top:1px solid #c9cfd9}#capital-plan .table-wrap,#config-preview .table-wrap{max-width:100%;overflow:auto}#capital-plan li,#config-preview li{margin-bottom:6px}.rules .kv{min-width:0}.rules .kv span{overflow-wrap:anywhere}button:focus-visible,select:focus-visible{outline:2px solid #3466de;outline-offset:3px}@media(max-width:600px){.bundle-heading .config-actions{width:100%}.config-actions .button{flex:1 1 150px}}
+
+#capital-plan td:first-child,#config-preview td:first-child{white-space:nowrap}

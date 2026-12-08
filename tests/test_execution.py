@@ -178,7 +178,7 @@ def test_pause_while_signing_prevents_send(env):
 def test_switch_preserves_original_unresolved_order_and_blocks_new_live(env):
     first, key = placed(env)
     s = env.store.read()
-    second = env.engine.activate(s["instances"][first]["contentHash"])
+    second = env.engine.activate(s["instances"][first]["contentHash"], new_instance=True)
     assert second != first and not env.engine.live_enabled
     assert env.store.read()["orders"][key]["instanceId"] == first
     with pytest.raises(Rejected):

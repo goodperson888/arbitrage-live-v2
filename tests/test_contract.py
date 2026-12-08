@@ -17,7 +17,7 @@ def test_import_validation_and_new_instances_start_at_zero(env):
     first = env.engine.activate(value["contentHash"])
     with env.store.transaction() as s:
         s["instances"][first]["account"]["step"] = 8
-    second = env.engine.activate(value["contentHash"])
+    second = env.engine.activate(value["contentHash"], new_instance=True)
     s = env.store.read()
     assert s["instances"][second]["account"]["step"] == 0
     assert s["instances"][first]["status"] == "archived"

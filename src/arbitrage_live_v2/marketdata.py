@@ -173,6 +173,12 @@ class Feed:
                 return
             for event in items:
                 kind = event.get("event_type")
+                if kind == "tick_size_change":
+                    for book in self.books.values():
+                        if (book.get("tokenId") == str(event.get("asset_id"))
+                                and int(event.get("timestamp", 0)) * 1000 >= book["sourceUs"]):
+                            book["tickSize"] = str(dec(event["new_tick_size"]))
+                    continue
                 if kind not in {"book", "price_change"}:
                     continue
                 source = int(event.get("timestamp", 0)) * 1000
@@ -203,6 +209,8 @@ class Feed:
                         receivedUs=received,
                         clockUncertaintyUs=self.clock["uncertaintyUs"],
                         tokenId=token,
+                        minOrderSize=event.get("min_order_size", (old or {}).get("minOrderSize")),
+                        tickSize=event.get("tick_size", (old or {}).get("tickSize")),
                     )
 
     def checkpoint(self):
@@ -334,6 +342,14 @@ class Feed:
         fee = parse_fee(fee_raw, received_us=now_us())
         with self.lock:
             self.market, self.books, self.fee = market, {}, fee
+        async def refresh_books():
+            # /book explicitly defines min_order_size in shares. Do not mix in
+            # Gamma orderMinSize (documented as nominal USD) or an invented 5.
+            for token in market["tokenByOutcome"].values():
+                book = await self.get(CLOB + "/book", dict(token_id=token))
+                book.update(event_type="book", asset_id=token)
+                self.book_event(book)
+        await refresh_books()
         url = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
         async with connect(url, proxy=self.proxy, ping_interval=None, close_timeout=3) as ws:
             await ws.send(
@@ -365,6 +381,7 @@ class Feed:
                     fee_raw = await self.get(CLOB + "/clob-markets/" + market["conditionId"])
                     with self.lock:
                         self.fee = parse_fee(fee_raw, received_us=now_us())
+                    await refresh_books()
                     last_fee = now_us()
         with self.lock:
             self.books = {}

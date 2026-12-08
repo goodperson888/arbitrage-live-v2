@@ -9,6 +9,10 @@
 | `core.py` | 定位真实共享包、严格JSON导入、版本和源码哈希检查、直接调用probe/decide |
 | `marketdata.py` | Gamma当前场次、Token映射、CLOB盘口与官方结果、币安spot及已收盘K线、共享FeatureState持久化 |
 | `pricing.py` | 平台费率报价回调、双时间新鲜度；不含策略方向或触发逻辑 |
+| `capital.py` | 纯资金计划、逐档限额预检、明确建议草稿，不授权订单 |
+| `risk.py` | 全局净亏/回撤与下一单全损投影，启用/签名/发送共用 |
+| `accounting.py` | 实际含费投入、轮次记录、追加式旧账迁移，历史审计不改写 |
+| `order_rules.py` | FAK BUY最小份额、tick与固定SDK精度，独立于1U理论探测 |
 | `engine.py` | 独立实例、观察状态、风控门、订单关联、成交去重、结算与资金模型反馈 |
 | `transport.py` | 固定官方SDK边界，签名、一次发送、只读核对和显式撤单 |
 | `store.py` | 独占写锁、SQLite WAL/FULL、原子账户与事件提交、审计哈希链 |
@@ -43,7 +47,9 @@
 
 SDK 0.21.0 的 `_create` 是已审查但非稳定公共入口。其`validate_credentials=True`在已有凭据无效时会转入派生流程，因此宿主使用`False`且显式传入完整已有凭据及钱包，再调用只读`fetch_api_keys`核验；失败拒绝连接。版本锁定的HTTP适配层在首个认证GET前为全部SDK transport装入显式代理及`trust_env=False`，保留其签名和认证头解析器，不改写系统或进程代理变量。默认7890，支持`--proxy`、`ARB_V2_PROXY`及`--no-proxy`。升级前须重新核验这些私有边界；不能直接改用公共`create/ place_*`。
 
-当前实现按UTC划分当日亏损，页面统一显示北京时间。回撤门基于已实现损益，持仓可能损失另由成本敞口门控制。需要继续交易的赢单应先在平台赎回，再只读核对实际余额。未经真实账户验收，不将软件交付视为已验证实盘盈利或网络可用性。
+当前实现按官方结果入账时的UTC日划分净损益，页面显示北京时间08:00至次日08:00。日亏和高点回撤均加入未决余量、OPEN持仓含费成本及本单新增全损风险；发送前以orderId替换自身已占风险，部分成交不重复计算。全局分配池为分配限额+min(0,累计已实现损益)，不因新实例得到新资金；硬限额同时受当前全局配置和原实例较严者限制。赢单应收不作可用余额；需在平台到账/赎回后只读核对。未经真实账户验收，不将软件交付视为已验证实盘盈利或网络可用性。
+
+资金接口：`POST /api/config/preview`返回未保存的计划、投影、建议与configHash；`POST /api/config`为明确保存。`POST /api/activate`默认复用同包最新实例，`instanceId`可恢复指定旧实例，仅`newInstance:true`明确另建；均回观察，不清全局损失与旧交易。`GET /api/state`新增capital/cycles/payoutReceivable；旧字段保留，`version=0.2.0`、`capital.plan.version=2`，资金风险版本参与运行配置hash。`GET /api/history/cycles`分页读取完整轮次历史。
 
 ## 官方接口参考
 
