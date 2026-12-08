@@ -6,6 +6,8 @@ Windows免安装包通过仓库 **Actions → Build Windows (manual) → Run wor
 
 当前版本 **0.2.0** 已增加11档资金计划与下一单全损投影。升级请使用0.2.0发行包；旧版v0.1.0 Windows包不含本次改动。详见[11档适配验收](docs/capital-risk-acceptance-2026-12-08.md)及[Windows手动打包说明](docs/windows-build.md)。
 
+[下载Windows 0.2.0发行包](https://github.com/goodperson888/arbitrage-live-v2/releases/tag/v0.2.0)；本次构建、自检和公开下载核对见[Windows发行验收](docs/windows-acceptance-2026-12-08.md)。
+
 ## 本地启动
 
 需要 Python 3.11+。macOS 上自带的 Python 3.9 不适用。

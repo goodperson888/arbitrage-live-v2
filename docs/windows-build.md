@@ -4,6 +4,8 @@
 
 2026-12-07 已完成首次 Windows 发行验收，构建版本、运行编号与校验值见 [Windows 发行验收记录](windows-acceptance-2026-12-07.md)。
 
+2026-12-08 已发布包含11档资金风控适配的 **v0.2.0**，见[新版发行验收记录](windows-acceptance-2026-12-08.md)及[公开下载页](https://github.com/goodperson888/arbitrage-live-v2/releases/tag/v0.2.0)。公开Release附件可在其他电脑直接下载，无需从Actions取得产物。
+
 ## 在 GitHub 打包和下载
 
 1. 打开仓库的 **Actions**，选择 **Build Windows (manual)**。
