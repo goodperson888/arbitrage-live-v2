@@ -19,13 +19,25 @@
 
 新增回归覆盖毫秒/秒精度与跨秒采样、正负3秒偏差、缓存命中/过期、慢请求、正负系统时钟跳变、恶意响应不回显、12轮历史上限、证据过期、导出白名单/CSRF/只读与零订单，以及固定顶层目录覆盖升级保留临时已有配置数据。
 
-Playwright使用临时账本、合成行情、DisabledTransport：375/844/1440宽度均无横向溢出，领先2300ms与来源+2400ms偏差明确可见；按钮实际下载并校验JSON版本及字段，浏览器无error级错误。截图位于开发目录 `output/playwright/clock-diagnostics-375.png`、`clock-diagnostics-1440.png`。测试浏览器和临时服务均已关闭。
+Playwright使用临时账本、合成行情、DisabledTransport：375/844/1440宽度均无横向溢出，领先2300ms与来源+2400ms偏差明确可见；按钮实际下载并校验JSON版本及字段，浏览器无error级错误。截图位于开发目录 `output/playwright/clock-evidence-375.png`（校时证据局部图）；额外检查页面只有一个header，滚动位置跨自动刷新保持稳定。测试浏览器和临时服务均已关闭。
 
 本机使用显式单次代理访问两家公开校时接口，确认响应为毫秒与整数秒格式；未访问任何用户账户。这个结果不能替代用户Windows电脑的时钟/节点现场诊断。
 
 ## Windows发行验收
 
-本文件记录构建前的软件验收。手动Windows构建成功后，在仓库中补记运行编号、构建提交、EXE验证与公开附件SHA-256；发行附件保持对应构建快照，不因后续记录更新而重新打包。
+已完成手动构建与公开发布：
+
+- 构建提交与标签 `v0.2.2`：`bd3dd833520b2f32379c31ce24772734e7b5a922`。
+- [手动Actions运行48038620223](https://github.com/goodperson888/arbitrage-live-v2/actions/runs/48038620223)：`workflow_dispatch`、`success`；Artifact ID `16158156621`。
+- Windows：158 passed、1 skipped，28.40秒；Ruff通过。EXE两次离线启动/退出、页面、本机HTTP、保存代理与重启恢复均通过，新增 `publicDiagnostics=true`，`realOrders=0`。
+- ZIP：23,036,631字节，manifest的464个文件逐一SHA-256核验通过；核心哈希保持不变。
+- Windows ZIP SHA-256：`6ccb8025a475524e2bb765db402b6ffe7a4e5d246137eac7aba8bb3ec1d3a9a4`。
+- [v0.2.2正式发行](https://github.com/goodperson888/arbitrage-live-v2/releases/tag/v0.2.2)，2026-12-08 18:24:08北京时间发布。GitHub latest指向v0.2.2。
+- 无GitHub认证的固定latest ZIP及checksum下载均HTTP 200，重定向经过v0.2.2；公开文件哈希与Actions下载、构建日志相同。
+- 同时附固定名源码包，47个manifest文件全部核验；源码ZIP SHA-256：`8ec0ca18e478ae94540ea7c13eb2414fd6b06b99df8e3b5d8757c9508a49f57b`。源码隔离核心自检、无research服务依赖验收通过。
+- 发布前误指向旧提交的运行48038362946已取消，未用于发行；正式标签、构建、附件均对应上述bd3dd833提交。
+
+发行附件为该构建的验收快照；本记录在发布后补充并作为单独文档提交推送，未修改标签或重打包。构建仅在独立临时克隆进行，父仓库与原交易数据未提交。
 
 ## 仍需现场验收
 
