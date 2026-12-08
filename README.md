@@ -4,7 +4,7 @@
 
 Windows免安装包通过仓库 **Actions → Build Windows (manual) → Run workflow** 手动生成，下载产物后完整解压并运行`Start-Observe.cmd`。无需安装Python。推送、PR或标签不会自动打包。具体步骤见[Windows手动打包](docs/windows-build.md)。
 
-当前版本 **0.2.3** 区分盘口事件年龄与有效性：静止卖盘通过近期官方完整快照重新核验后可用，心跳不会延长有效期；保留原2秒来源/接收保护。保留分来源校时、脱敏诊断、固定Windows下载入口、页面代理配置和11档资金风控。详见[盘口核验规则](docs/book-freshness.md)、[11档适配验收](docs/capital-risk-acceptance-2026-12-08.md)及[Windows手动打包说明](docs/windows-build.md)。
+当前版本 **0.2.4** 修复脱敏诊断下载：改用本机HTTP附件，显示实际报告字节数，并提供重新下载、文本预览与复制备用入口。盘口核验把“已有较新推送”和真正的格式/未来时间异常分开显示；只对网络请求失败提示检查代理。保留原2秒来源/接收保护、分来源校时、固定Windows下载入口、页面代理配置和11档资金风控。详见[下载修复验收](docs/diagnostic-download-acceptance-2026-12-08.md)、[盘口核验规则](docs/book-freshness.md)、[11档适配验收](docs/capital-risk-acceptance-2026-12-08.md)及[Windows手动打包说明](docs/windows-build.md)。
 
 [下载Windows最新版（固定链接）](https://github.com/goodperson888/arbitrage-live-v2/releases/latest/download/arbitrage-live-v2-windows-x64.zip)；[本地代理配置与排障](docs/network-settings.md)、[0.2.3静止盘口发行验收](docs/book-release-acceptance-2026-12-08.md)及[0.2.2校时与固定下载验收](docs/clock-release-acceptance-2026-12-08.md)。0.2.0构建记录保留在[Windows发行验收](docs/windows-acceptance-2026-12-08.md)。
 

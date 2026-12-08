@@ -8,7 +8,7 @@ import time
 from copy import deepcopy
 
 from .common import Rejected, dec, now_us
-from .book_freshness import VERIFY_INTERVAL_SECONDS, SnapshotRejected, decision_book, snapshot_proof
+from .book_freshness import REASONS as BOOK_REASONS, VERIFY_INTERVAL_SECONDS, decision_book, snapshot_proof
 from .network import connection_error
 from .pricing import parse_fee
 from .time_sync import evaluate, sample
@@ -412,10 +412,17 @@ class Feed:
                                        before_us=before, after_us=after, elapsed_us=elapsed, clock=self.clock)
                 if self.market is not market or self.stop_event.is_set():
                     return
-                if self.book_revisions.get(side, 0) != revision:
-                    return  # A newer stream ask update wins over an in-flight REST response.
-                if self.books.get(side) and proof["rawSourceUs"] < self.books[side]["sourceUs"]:
-                    raise SnapshotRejected("version")
+                current = self.books.get(side)
+                if (self.book_revisions.get(side, 0) != revision
+                        or current and proof["rawSourceUs"] < current["sourceUs"]):
+                    # Supersession is expected with parallel HTTP/WS delivery.
+                    # Retain the newer stream; never renew its evidence here.
+                    self.book_checks[side] = dict(status="superseded", atUs=after,
+                        lastConfirmedUs=self.book_checks.get(side, {}).get("lastConfirmedUs", 0), rttUs=elapsed,
+                        reasonCode="newer_stream", snapshotSourceUs=proof["rawSourceUs"],
+                        streamSourceUs=(current or {}).get("sourceUs", 0),
+                        versionLagUs=max(0, (current or {}).get("sourceUs", 0)-proof["rawSourceUs"]))
+                    return
                 self.book_event(dict(raw, event_type="book"), after, receipt_kind="clob_rest_snapshot")
                 self.books[side]["verification"] = proof
                 self.book_checks[side] = dict(status="confirmed", atUs=after, lastConfirmedUs=after, rttUs=elapsed)
@@ -426,8 +433,10 @@ class Feed:
                 if self.market is market:
                     confirmed = self.book_checks.get(side, {}).get("lastConfirmedUs", 0)
                     code = getattr(exc, "reason_code", "shape" if isinstance(exc, (Rejected, ValueError, KeyError, TypeError)) else "request")
+                    message = BOOK_REASONS.get(code, BOOK_REASONS["shape"]) if isinstance(exc, (Rejected, ValueError, KeyError, TypeError)) else connection_error(exc, self.proxy)
+                    timing = exc.timing if hasattr(exc, "timing") else {}
                     self.book_checks[side] = dict(status="blocked", atUs=now_us(), lastConfirmedUs=confirmed,
-                                                 reasonCode=code, error=connection_error(exc, self.proxy))
+                                                 reasonCode=code, error=message, **timing)
 
     async def _verify_books(self, market):
         while now_us() < market["endUs"] and not self.stop_event.is_set():

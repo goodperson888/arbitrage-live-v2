@@ -2,6 +2,7 @@
 const $ = s => document.querySelector(s);
 const el = (tag, text, cls) => {const e=document.createElement(tag); if(text!==undefined)e.textContent=text; if(cls)e.className=cls; return e;};
 let state, csrf, refreshBusy=false, eventsLoaded=false, configDirty=false, networkDirty=false;
+let diagnosticsExpiresAt=0;
 const names={overview:'运行概览',strategy:'策略管理',orders:'订单与持仓',settings:'设置与风控'};
 const money=v=>v===null||v===undefined?'—':Number(v).toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:4});
 const time=us=>us?new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}).format(us/1000):'—';
@@ -37,7 +38,8 @@ function renderFeed(){
   ['UP','DOWN'].forEach(side=>{
     const b=state.books[side],eventAge=b?(state.atUs-(b.rawSourceUs??b.sourceUs))/1000:null;
     kv(p,`${side} 盘口事件年龄（非网速）`,eventAge===null?'等待行情':eventAge<0?`领先本机 ${Math.ceil(-eventAge)} ms`:`距上次事件 ${Math.round(eventAge)} ms`,eventAge!==null&&eventAge<0?'warning':'muted');
-    const check=state.feed.bookVerification?.[side];if(check?.status==='blocked')p.append(el('p',`${side} 最近完整核验未通过：${check.error||'等待重试'}`,'network-error'));
+    const check=state.feed.bookVerification?.[side];if(check?.status==='blocked')p.append(el('p',`${side} 最近完整核验未通过：${check.error||'等待重试'}${check.sourceOffsetUs>0?`（领先 ${Math.ceil(check.sourceOffsetUs/1000)} ms）`:''}`,'network-error'));
+    if(check?.status==='superseded')kv(p,`${side} 完整快照核验`,'已保留较新盘口；该次快照未采纳','muted');
     if(!b){kv(p,`${side} 当前盘口有效性`,'等待完整盘口','warning');return;}
     const sourceAge=(state.atUs-b.sourceUs)/1000,received=(state.atUs-b.receivedUs)/1000,maxAge=Math.min(2000,(state.config.maxBookAgeUs||2000000)/1000),tolerance=Math.min(500,(b.clockUncertaintyUs||0)/1000),valid=sourceAge>=-tolerance&&sourceAge<=maxAge&&received>=0&&received<=maxAge,verified=b.freshnessSource==='clob_rest_snapshot';
     kv(p,`${side} 当前盘口有效性`,valid?(verified?'完整快照已核验':'近期推送可用'):'有效证据已过期，等待核验',valid?'positive':'warning');
@@ -128,4 +130,17 @@ $('#close-live').addEventListener('click',()=>$('#live-dialog').close());
 $('#live-form').addEventListener('submit',async e=>{e.preventDefault();try{await api('/api/live/enable',Object.fromEntries(new FormData(e.target)));$('#live-dialog').close();notify('真实交易已明确开启。');await refresh();await loadEvents();}catch(err){$('#live-error').textContent=err.message;}});
 refresh();setInterval(refresh,2000);setInterval(()=>{if(!document.hidden)loadEvents();},15000);
 
-$('#export-diagnostics').addEventListener('click',async()=>{const b=$('#export-diagnostics'),status=$('#diagnostics-status');b.disabled=true;status.textContent='正在生成公开行情脱敏诊断文件…';try{const result=(await api('/api/diagnostics/export',{})).result;const url=URL.createObjectURL(new Blob([JSON.stringify(result,null,2)],{type:'application/json'})),a=el('a');a.href=url;a.download='arbitrage-live-v2-diagnostics.json';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);status.textContent='诊断文件已生成，可发给开发者分析；其中含本机代理地址，不含账户与交易数据。';}catch(e){status.textContent=e.message;}finally{b.disabled=false;}});
+async function exportDiagnostics(){
+  const b=$('#export-diagnostics'),status=$('#diagnostics-status'),link=$('#diagnostics-download');if(b.disabled)return;
+  b.disabled=true;link.hidden=true;status.textContent='正在生成公开行情脱敏诊断文件…';
+  try{
+    const response=await api('/api/diagnostics/export',{}),result=response.result,download=response.download;
+    if(!result||result.application!=='arbitrage-live-v2'||result.schemaVersion!==1||!download||!Number.isInteger(download.byteLength)||download.byteLength<=0||!(download.expiresInSeconds>0&&download.expiresInSeconds<=3600)||!/^\/api\/diagnostics\/download\/[A-Za-z0-9_-]{43}$/.test(download.url))throw Error('报告响应不完整，未开始下载；请重新生成');
+    const text=JSON.stringify(result,null,2);$('#diagnostics-text').value=text;$('#diagnostics-preview').hidden=false;
+    link.href=download.url;link.download=download.filename;link.hidden=false;diagnosticsExpiresAt=Date.now()+download.expiresInSeconds*1000;
+    link.click();status.textContent=`报告已生成（${download.byteLength.toLocaleString('zh-CN')} 字节），已请求浏览器下载。若未收到文件，点“重新下载”或展开复制报告。包含本机代理地址，不含账户与交易数据。`;
+  }catch(e){status.textContent=`报告未能下载：${e.message}。若已有报告文本，可展开复制。`;}finally{b.disabled=false;}
+}
+$('#export-diagnostics').addEventListener('click',exportDiagnostics);
+$('#diagnostics-download').addEventListener('click',e=>{if(Date.now()>=diagnosticsExpiresAt){e.preventDefault();exportDiagnostics();}});
+$('#copy-diagnostics').addEventListener('click',async()=>{const text=$('#diagnostics-text');try{await navigator.clipboard.writeText(text.value);$('#diagnostics-status').textContent='报告文本已复制，可粘贴给开发者分析。';}catch{ text.focus();text.select();$('#diagnostics-status').textContent='浏览器未允许自动复制，已选中报告，请按 Ctrl+C（Mac为⌘C）复制。';}});

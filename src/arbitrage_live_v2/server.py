@@ -9,6 +9,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from .common import Rejected, canonical, safe_error, strict_json
+from .diagnostics import DIAGNOSTIC_FILENAME, DiagnosticDownloads
 
 
 class LocalHTTPServer(ThreadingHTTPServer):
@@ -26,6 +27,7 @@ def make_server(engine, *, host="127.0.0.1", port=8782):
     if not isinstance(port, int) or not 0 <= port <= 65535:
         raise Rejected("本地端口无效")
     csrf = secrets.token_urlsafe(32)
+    diagnostic_downloads = DiagnosticDownloads()
     static = Path(__file__).with_name("static")
 
     class Handler(BaseHTTPRequestHandler):
@@ -34,12 +36,14 @@ def make_server(engine, *, host="127.0.0.1", port=8782):
         def log_message(self, *_):
             pass  # URLs and provider payloads are not sent to an unbounded terminal log.
 
-        def send(self, code, value, content_type="application/json; charset=utf-8"):
+        def send(self, code, value, content_type="application/json; charset=utf-8", *, attachment=False):
             body = value if isinstance(value, bytes) else canonical(value)
             self.send_response(code)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            if attachment:
+                self.send_header("Content-Disposition", f'attachment; filename="{DIAGNOSTIC_FILENAME}"')
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header(
                 "Content-Security-Policy",
@@ -67,6 +71,11 @@ def make_server(engine, *, host="127.0.0.1", port=8782):
                     return self.send(204, b"", "image/x-icon")
                 if path == "/api/state":
                     return self.send(200, dict(engine.state(), csrf=csrf))
+                if path.startswith("/api/diagnostics/download/"):
+                    body = diagnostic_downloads.get(path.removeprefix("/api/diagnostics/download/"))
+                    if body is None:
+                        return self.send(404, dict(error="诊断下载链接已失效，请重新生成报告"))
+                    return self.send(200, body, attachment=True)
                 if path == "/api/events":
                     values = parse_qs(urlparse(self.path).query, keep_blank_values=True)
                     if "afterSeq" in values:
@@ -116,6 +125,8 @@ def make_server(engine, *, host="127.0.0.1", port=8782):
                     from .diagnostics import report
 
                     result = report(engine)
+                    download = diagnostic_downloads.prepare(result)
+                    return self.send(200, dict(ok=True, result=result, download=download))
                 elif path == "/api/activate":
                     if type(data.get("newInstance", False)) is not bool:
                         raise Rejected("newInstance必须为布尔值")

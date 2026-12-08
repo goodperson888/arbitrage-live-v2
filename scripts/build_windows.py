@@ -126,7 +126,8 @@ def smoke_test(executable, descriptor):
                 diagnostic_request = Request(address + "/api/diagnostics/export", data=b"{}",
                                              headers={"Content-Type": "application/json", "X-CSRF-Token": state["csrf"]})
                 with opener.open(diagnostic_request, timeout=10) as response:
-                    diagnostic = json.load(response)["result"]
+                    diagnostic_export = json.load(response)
+                    diagnostic = diagnostic_export["result"]
                 if diagnostic["schemaVersion"] != 1 or diagnostic["runtime"] != descriptor or diagnostic["liveEnabled"]:
                     raise RuntimeError("Frozen diagnostic export is invalid")
                 if diagnostic.get("bookFreshnessPolicyVersion") != POLICY_VERSION or any(
@@ -135,6 +136,14 @@ def smoke_test(executable, descriptor):
                     raise RuntimeError("Frozen book diagnostic evidence is missing")
                 if {"wallet", "orders", "positions", "credentialStatus", "csrf"} & diagnostic.keys():
                     raise RuntimeError("Frozen diagnostic export includes account material")
+                download = diagnostic_export["download"]
+                with opener.open(address + download["url"], timeout=10) as response:
+                    body = response.read()
+                    if (len(body) < 1000 or len(body) != download["byteLength"]
+                            or len(body) != int(response.headers["Content-Length"])
+                            or hashlib.sha256(body).hexdigest() != download["sha256"]
+                            or json.loads(body) != diagnostic or not response.headers.get("Content-Disposition", "").startswith("attachment;")):
+                        raise RuntimeError("Frozen diagnostic attachment is empty or inconsistent")
                 if attempt == 0:
                     if network["source"] != "default" or network["active"]["proxyUrl"] != "http://127.0.0.1:7890":
                         raise RuntimeError("Unexpected first-run proxy")
@@ -150,6 +159,10 @@ def smoke_test(executable, descriptor):
                     with opener.open(address + resource, timeout=10) as response:
                         if response.status != 200 or not response.read():
                             raise RuntimeError("Missing frozen UI resource")
+                if attempt == 0:
+                    from browser_smoke import verify_browser_download
+
+                    browser_check = verify_browser_download(address, Path(temp), health["version"])
                 process.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
                 if process.wait(timeout=30) != 0:
                     raise RuntimeError("Frozen app did not shut down cleanly")
@@ -165,7 +178,8 @@ def smoke_test(executable, descriptor):
                 process.stdout.close()
     return dict(
         selfCheck=True, localHttp=True, uiResources=True, offline=True, realOrders=0, gracefulExit=True,
-        networkSettings=True, restartPersistence=True, publicDiagnostics=True, bookFreshnessPolicyVersion=POLICY_VERSION
+        networkSettings=True, restartPersistence=True, publicDiagnostics=True, bookFreshnessPolicyVersion=POLICY_VERSION,
+        diagnosticAttachment=True, nativeBrowserDownload=browser_check,
     )
 
 

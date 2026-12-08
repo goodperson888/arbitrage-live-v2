@@ -215,11 +215,36 @@ def test_failed_recheck_does_not_extend_evidence_or_hide_reason(env, monkeypatch
 
     asyncio.run(run())
     check = feed.book_checks["UP"]
-    assert check["status"] == "blocked" and check["lastConfirmedUs"] == NOW
-    assert check["reasonCode"] == {"cached": "cache", "timeout": "request", "version": "version"}[fault]
-    assert "SYNTHETIC_SECRET" not in check["error"]
+    assert check["status"] == ("superseded" if fault == "version" else "blocked") and check["lastConfirmedUs"] == NOW
+    assert check["reasonCode"] == {"cached": "cache", "timeout": "request", "version": "newer_stream"}[fault]
+    assert "SYNTHETIC_SECRET" not in check.get("error", "")
+    if fault == "version":
+        assert check["versionLagUs"] == 1_000_000 and "error" not in check
     value = feed.snapshot(NOW + 2_000_001)["books"]["UP"]
     assert value["verification"]["receivedUs"] == NOW and not fresh(value, NOW + 2_000_001)
+
+
+@pytest.mark.parametrize("fault", ["format", "future"])
+def test_invalid_snapshot_time_is_precise_and_not_misreported_as_proxy(env, monkeypatch, fault):
+    monkeypatch.setattr("arbitrage_live_v2.marketdata.now_us", lambda: NOW)
+    feed = Feed(env.core, env.store)
+    market = feed.market = snapshot()["market"]
+    feed.clock = dict(status="synced", uncertaintyUs=100_000, atUs=NOW)
+    feed.stop_event = asyncio.Event()
+    raw = response_book()
+    raw["timestamp"] = "SYNTHETIC_SECRET" if fault == "format" else str((NOW+2_000_000)//1000)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=raw, headers=headers()))) as feed.http:
+            await feed._refresh_book(market, "UP")
+
+    asyncio.run(run())
+    check = feed.book_checks["UP"]
+    assert check["status"] == "blocked" and check["reasonCode"] == "version_" + fault
+    assert "代理" not in check["error"] and "SYNTHETIC_SECRET" not in json.dumps(check)
+    assert not feed.books
+    if fault == "future":
+        assert check["sourceOffsetUs"] == 2_000_000
 
 
 def test_bid_cannot_rescue_expired_asks_and_tick_invalidates_full_proof(env):

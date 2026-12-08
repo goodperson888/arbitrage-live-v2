@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
+import json
 import platform
+import secrets
+import threading
+import time
 
 from . import __version__
 from .book_freshness import POLICY_VERSION, REASONS as BOOK_REASONS
@@ -12,6 +17,44 @@ from .time_sync import REASONS
 
 SAMPLE_INTS = ("beforeUs", "afterUs", "remoteUs", "precisionUs", "rttUs", "offsetUs",
                "offsetLowerUs", "offsetUpperUs", "uncertaintyUs", "httpStatus")
+DIAGNOSTIC_FILENAME = "arbitrage-live-v2-diagnostics.json"
+
+
+class DiagnosticDownloads:
+    """Bounded, short-lived, read-only download tickets; no files or account access."""
+
+    lifetime = 120
+    capacity = 4
+
+    def __init__(self, *, monotonic=time.monotonic):
+        self._clock, self._items, self._lock = monotonic, {}, threading.Lock()
+
+    def _expire(self, now):
+        for token in [key for key, (expires, _) in self._items.items() if expires <= now]:
+            self._items.pop(token)
+
+    def prepare(self, value):
+        if not isinstance(value, dict) or value.get("application") != "arbitrage-live-v2" or value.get("schemaVersion") != 1:
+            raise ValueError("诊断报告无效，未生成下载文件")
+        body = (json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
+        if not 1 <= len(body) <= 262144:
+            raise ValueError("诊断报告大小无效，未生成下载文件")
+        token, now = secrets.token_urlsafe(32), self._clock()
+        with self._lock:
+            self._expire(now)
+            while len(self._items) >= self.capacity:
+                self._items.pop(next(iter(self._items)))
+            self._items[token] = (now + self.lifetime, body)
+        return dict(url="/api/diagnostics/download/" + token, filename=DIAGNOSTIC_FILENAME,
+                    byteLength=len(body), sha256=hashlib.sha256(body).hexdigest(), expiresInSeconds=self.lifetime)
+
+    def get(self, token):
+        if not isinstance(token, str) or len(token) != 43:
+            return None
+        with self._lock:
+            self._expire(self._clock())
+            value = self._items.get(token)
+            return value[1] if value else None
 
 
 def integer_fields(value, fields):
@@ -59,8 +102,8 @@ def report(engine):
         if "receivedUs" in books[side]:
             books[side]["receiveAgeUs"] = now - books[side]["receivedUs"]
         check = snap["feed"].get("bookVerification", {}).get(side, {})
-        books[side]["lastCheck"] = dict(integer_fields(check, ("atUs", "lastConfirmedUs", "rttUs")),
-            status=check.get("status") if check.get("status") in {"confirmed", "blocked"} else "pending")
+        books[side]["lastCheck"] = dict(integer_fields(check, ("atUs", "lastConfirmedUs", "rttUs", "snapshotSourceUs", "streamSourceUs", "versionLagUs", "sourceOffsetUs")),
+            status=check.get("status") if check.get("status") in {"confirmed", "blocked", "superseded"} else "pending")
         if check.get("reasonCode") in BOOK_REASONS:
             books[side]["lastCheck"].update(reasonCode=check["reasonCode"], reason=BOOK_REASONS[check["reasonCode"]])
     connection = dict(mode="unconfigured")
