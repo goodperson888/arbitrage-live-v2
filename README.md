@@ -4,9 +4,9 @@
 
 Windows免安装包通过仓库 **Actions → Build Windows (manual) → Run workflow** 手动生成，下载产物后完整解压并运行`Start-Observe.cmd`。无需安装Python。推送、PR或标签不会自动打包。具体步骤见[Windows手动打包](docs/windows-build.md)。
 
-当前版本 **0.2.0** 已增加11档资金计划与下一单全损投影。升级请使用0.2.0发行包；旧版v0.1.0 Windows包不含本次改动。详见[11档适配验收](docs/capital-risk-acceptance-2026-12-08.md)及[Windows手动打包说明](docs/windows-build.md)。
+当前版本 **0.2.1** 已增加11档资金计划与下一单全损投影。新增页面代理配置与公开连接诊断；升级请使用0.2.1发行包；旧版v0.1.0 Windows包不含本次改动。详见[11档适配验收](docs/capital-risk-acceptance-2026-12-08.md)及[Windows手动打包说明](docs/windows-build.md)。
 
-[下载Windows 0.2.0发行包](https://github.com/goodperson888/arbitrage-live-v2/releases/tag/v0.2.0)；本次构建、自检和公开下载核对见[Windows发行验收](docs/windows-acceptance-2026-12-08.md)。
+[本地代理配置与排障](docs/network-settings.md)及[0.2.1验收记录](docs/network-acceptance-2026-12-08.md)。Windows下载使用仓库Release中的对应版本；0.2.0构建记录保留在[Windows发行验收](docs/windows-acceptance-2026-12-08.md)。
 
 ## 本地启动
 
@@ -94,7 +94,7 @@ Windows 可使用 `.venv\Scripts\python.exe`。优先端口用 `--port` 设置�
 .venv/bin/python scripts/package.py
 ```
 
-生成 `dist/arbitrage-live-v2-0.2.0.zip` 及同名 `.zip.sha256` 校验文件。包内只有 V2源码、静态页面、文档、依赖锁定文件和共用策略核心的最小命名空间快照；`manifest.json`记录每个文件 SHA-256 及核心 `sourceHash`。不包含研究服务、研究依赖、原账本、缓存、虚拟环境、测试资金或凭据。打包时用 `-I -S` 隔离进程核对复制前后的核心哈希。
+生成 `dist/arbitrage-live-v2-0.2.1.zip` 及同名 `.zip.sha256` 校验文件。包内只有 V2源码、静态页面、文档、依赖锁定文件和共用策略核心的最小命名空间快照；`manifest.json`记录每个文件 SHA-256 及核心 `sourceHash`。不包含研究服务、研究依赖、原账本、缓存、虚拟环境、测试资金或凭据。打包时用 `-I -S` 隔离进程核对复制前后的核心哈希。
 
 发布包解压后，不需要研究目录：
 

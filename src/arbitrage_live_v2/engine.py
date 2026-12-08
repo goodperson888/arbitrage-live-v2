@@ -80,6 +80,7 @@ class Engine:
         self.transport = transport or DisabledTransport()
         self.allow_live, self.clock = allow_live, clock
         self.live_enabled = False  # Never persisted; restart cannot silently re-enable trading.
+        self.network_settings = None
         self.session = uuid4().hex
         self.lock = threading.RLock()
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="v2-orders")
@@ -326,6 +327,8 @@ class Engine:
 
     def _gates(self, state, inst, snap, now, *, budget, order_id=None):
         issues, cfg = [], inst["config"]
+        if self.network_settings and self.network_settings.restart_required:
+            issues.append("本地代理配置已保存，请关闭当前应用后重新启动，使新配置生效")
         if state["halted"]:
             issues.append(state["halted"])
         market = snap.get("market")
@@ -968,7 +971,8 @@ class Engine:
         inst = state["instances"].get(state["active"])
         issues = self._gates(state, inst, snap, now, budget=self._budget(inst)) if inst else ["未激活策略"]
         return dict(
-            version="0.2.0",
+            version="0.2.1",
+            network=self.network_settings.snapshot() if self.network_settings else None,
             session=self.session,
             liveEnabled=self.live_enabled,
             liveAllowed=self.allow_live,
@@ -1006,3 +1010,5 @@ class Engine:
         self.pool.shutdown(wait=True, cancel_futures=True)
         if hasattr(type(self.transport), "close"):
             self.transport.close()
+        if self.network_settings:
+            self.network_settings.close()

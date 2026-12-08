@@ -6,7 +6,8 @@ import json
 import threading
 from copy import deepcopy
 
-from .common import Rejected, dec, now_us, safe_error
+from .common import Rejected, dec, now_us
+from .network import connection_error
 from .pricing import parse_fee
 
 MINUTE = 60000000
@@ -146,7 +147,7 @@ class Feed:
         now = now_us() if now is None else now
         with self.lock:
             clock = dict(self.clock)
-            if not 0 <= now - clock["atUs"] <= 45000000:
+            if clock["atUs"] and not 0 <= now - clock["atUs"] <= 45000000:
                 clock["status"] = "expired"
             return deepcopy(
                 dict(
@@ -229,13 +230,15 @@ class Feed:
         delay = 1
         while not self.stop_event.is_set():
             try:
+                with self.lock:
+                    self.health[name] = dict(status="connecting", atUs=now_us())
                 await job()
                 delay = 1
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 with self.lock:
-                    self.health[name] = dict(status="reconnecting", error=safe_error(exc), atUs=now_us())
+                    self.health[name] = dict(status="reconnecting", error=connection_error(exc, self.proxy), atUs=now_us())
                     if name == "polymarket_book":
                         self.books = {}
                 await asyncio.sleep(delay)
@@ -261,6 +264,8 @@ class Feed:
                 uncertaintyUs=min(uncertainties),
                 atUs=now_us(),
             )
+            self.health["clock_sync"] = dict(status="ready" if self.clock["status"] == "synced" else "blocked",
+                                             atUs=now_us(), error=None if self.clock["status"] == "synced" else "本机时钟偏差过大，请先同步操作系统时间")
         await asyncio.sleep(15)
 
     async def _bootstrap(self):
@@ -400,6 +405,8 @@ class Feed:
                 with self.lock:
                     self.labels[market["marketId"]] = label
                     self.labels = dict(list(self.labels.items())[-100:])
+        with self.lock:
+            self.health["polymarket_settlement"] = dict(status="ready", atUs=now_us())
         await asyncio.sleep(5)
 
     async def run(self):

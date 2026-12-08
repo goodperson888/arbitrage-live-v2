@@ -12,6 +12,7 @@ from .common import now_us, safe_error
 from .core import PortableCore
 from .engine import Engine, UNRESOLVED
 from .marketdata import Feed
+from .network import NetworkSettings, startup
 from .server import make_server
 from .store import Store
 from .transport import VenueTransport
@@ -87,7 +88,7 @@ def main(argv=None):
         "--allow-live", action="store_true", help="allow explicit UI activation of real orders"
     )
     proxy_options = parser.add_mutually_exclusive_group()
-    proxy_options.add_argument("--proxy", default=os.environ.get("ARB_V2_PROXY") or "http://127.0.0.1:7890")
+    proxy_options.add_argument("--proxy", default=None, help="override saved local HTTP(S) proxy")
     proxy_options.add_argument("--no-proxy", action="store_true", help="connect directly")
     args = parser.parse_args(argv)
     if args.self_check:
@@ -96,25 +97,19 @@ def main(argv=None):
 
         print(json.dumps(check(), sort_keys=True), flush=True)
         return
-    if args.no_proxy:
-        args.proxy = None
     if args.allow_live and not args.network:
         parser.error("--allow-live requires --network")
-    if args.proxy:
-        from urllib.parse import urlparse
-
-        parsed = urlparse(args.proxy)
-        if (
-            parsed.scheme not in {"http", "https"}
-            or not parsed.hostname
-            or parsed.username
-            or parsed.password
-        ):
-            parser.error("proxy must be an HTTP(S) URL without embedded credentials")
     store = Store(args.data_dir)
+    try:
+        network_profile, network_source = startup(store, cli_proxy=args.proxy, direct=args.no_proxy, environ=os.environ)
+    except ValueError as exc:
+        store.close()
+        parser.error(str(exc))
+    args.proxy = network_profile["proxyUrl"]
     core = PortableCore(args.core_dir)
     feed = Feed(core, store, proxy=args.proxy)
     engine = Engine(store, core, feed, transport=VenueTransport(proxy=args.proxy), allow_live=args.allow_live)
+    engine.network_settings = NetworkSettings(store, network_profile, network_source, args.network)
     server = make_server(engine, port=args.port)
     worker = Worker(engine, feed, network=args.network)
     stop = threading.Event()

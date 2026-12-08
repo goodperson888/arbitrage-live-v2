@@ -18,7 +18,7 @@ import tempfile
 import threading
 import time
 import tomllib
-from urllib.request import build_opener, ProxyHandler
+from urllib.request import build_opener, ProxyHandler, Request
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -65,73 +65,89 @@ def smoke_test(executable, descriptor):
     if health["runtime"] != descriptor or not health["offline"]:
         raise RuntimeError("Frozen distribution core mismatch")
     with tempfile.TemporaryDirectory(prefix="arb-v2-exe-smoke-") as temp:
-        process = subprocess.Popen(
-            [str(executable), "--port", "0", "--data-dir", temp],
-            env=environ,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
-        )
-        lines, output = queue.Queue(), []
+        for attempt in range(2):
+            process = subprocess.Popen(
+                [str(executable), "--port", "0", "--data-dir", temp],
+                env=environ,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
+            )
+            lines, output = queue.Queue(), []
 
-        def read():
-            for line in process.stdout:
-                lines.put(line.rstrip())
+            def read():
+                for line in process.stdout:
+                    lines.put(line.rstrip())
 
-        reader = threading.Thread(target=read, daemon=True)
-        reader.start()
-        try:
-            deadline, address = time.monotonic() + 60, None
-            while time.monotonic() < deadline:
-                try:
-                    line = lines.get(timeout=0.25)
-                except queue.Empty:
-                    if process.poll() is not None:
+            reader = threading.Thread(target=read, daemon=True)
+            reader.start()
+            try:
+                deadline, address = time.monotonic() + 60, None
+                while time.monotonic() < deadline:
+                    try:
+                        line = lines.get(timeout=0.25)
+                    except queue.Empty:
+                        if process.poll() is not None:
+                            break
+                        continue
+                    output.append(line)
+                    match = re.search(r"V2 console: (http://127\.0\.0\.1:\d+)", line)
+                    if match:
+                        address = match.group(1)
                         break
-                    continue
-                output.append(line)
-                match = re.search(r"V2 console: (http://127\.0\.0\.1:\d+)", line)
-                if match:
-                    address = match.group(1)
-                    break
-            if not address:
-                raise RuntimeError("Frozen app did not start: " + "\n".join(output[-20:]))
-            opener = build_opener(ProxyHandler({}))
-            with opener.open(address + "/api/state", timeout=10) as response:
-                state = json.load(response)
-            if (
-                not state["core"]["ready"]
-                or state["core"]["runtime"] != descriptor
-                or state["liveEnabled"]
-                or state["liveAllowed"]
-                or state["orders"]
-                or state["positions"]
-                or any(state["credentialStatus"].values())
-                or state["feed"]["status"] != "offline"
-            ):
-                raise RuntimeError("Frozen app is not in the expected empty offline state")
-            for resource in ("/", "/app.js", "/style.css"):
-                with opener.open(address + resource, timeout=10) as response:
-                    if response.status != 200 or not response.read():
-                        raise RuntimeError("Missing frozen UI resource")
-            process.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
-            if process.wait(timeout=30) != 0:
-                raise RuntimeError("Frozen app did not shut down cleanly")
-            reader.join(timeout=3)
-        finally:
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=5)
-            process.stdout.close()
+                if not address:
+                    raise RuntimeError("Frozen app did not start: " + "\n".join(output[-20:]))
+                opener = build_opener(ProxyHandler({}))
+                with opener.open(address + "/api/state", timeout=10) as response:
+                    state = json.load(response)
+                if (
+                    not state["core"]["ready"]
+                    or state["core"]["runtime"] != descriptor
+                    or state["liveEnabled"]
+                    or state["liveAllowed"]
+                    or state["orders"]
+                    or state["positions"]
+                    or any(state["credentialStatus"].values())
+                    or state["feed"]["status"] != "offline"
+                ):
+                    raise RuntimeError("Frozen app is not in the expected empty offline state")
+                network = state["network"]
+                if network["publicEnabled"] or network["restartRequired"]:
+                    raise RuntimeError("Unexpected frozen network mode")
+                if attempt == 0:
+                    if network["source"] != "default" or network["active"]["proxyUrl"] != "http://127.0.0.1:7890":
+                        raise RuntimeError("Unexpected first-run proxy")
+                    request = Request(address + "/api/network", data=canonical(dict(mode="direct", proxyUrl=None)),
+                                      headers={"Content-Type": "application/json", "X-CSRF-Token": state["csrf"]})
+                    with opener.open(request, timeout=10) as response:
+                        saved = json.load(response)["result"]
+                    if not saved["restartRequired"] or saved["active"]["mode"] != "proxy" or saved["saved"]["mode"] != "direct":
+                        raise RuntimeError("Frozen proxy save did not preserve the active connection")
+                elif network["source"] != "saved" or network["active"]["mode"] != "direct":
+                    raise RuntimeError("Frozen app did not restore the saved direct connection")
+                for resource in ("/", "/app.js", "/style.css"):
+                    with opener.open(address + resource, timeout=10) as response:
+                        if response.status != 200 or not response.read():
+                            raise RuntimeError("Missing frozen UI resource")
+                process.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
+                if process.wait(timeout=30) != 0:
+                    raise RuntimeError("Frozen app did not shut down cleanly")
+                reader.join(timeout=3)
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=5)
+                process.stdout.close()
     return dict(
-        selfCheck=True, localHttp=True, uiResources=True, offline=True, realOrders=0, gracefulExit=True
+        selfCheck=True, localHttp=True, uiResources=True, offline=True, realOrders=0, gracefulExit=True,
+        networkSettings=True, restartPersistence=True
     )
 
 

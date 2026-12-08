@@ -8,7 +8,7 @@
 <a href="#overview" data-nav="overview"><span>01</span>运行概览</a>
 <a href="#strategy" data-nav="strategy"><span>02</span>策略管理</a>
 <a href="#orders" data-nav="orders"><span>03</span>订单与持仓</a>
-<a href="#settings" data-nav="settings"><span>04</span>资金与风控</a></nav>
+<a href="#settings" data-nav="settings"><span>04</span>设置与风控</a></nav>
 <div class="sidebar-foot"><span class="status-dot"></span>独立账本<small>UTC+08:00 · 北京时间</small><small id="core-short">检查共享核心…</small></div></aside>
 <div class="workspace"><header><div class="breadcrumb">BTC 五分钟 <span>/</span> <b id="page-name">运行概览</b></div><div class="header-actions"><span id="mode" class="badge">观察模式</span><button id="pause" class="button quiet">暂停新增交易</button></div></header>
 <main>
@@ -19,7 +19,7 @@
 <div class="hero-status"><div><div class="eyebrow" id="hero-label">OBSERVE / 观察</div><h2 id="reason">导入策略，开始独立观察</h2><p id="reason-detail">导入纸上端导出的 .strategy.json，校验通过后选择激活。</p></div><button id="open-live" class="button primary">开启实盘…</button></div>
 <div class="metrics"><article><span>平台余额/授权扣冻结后</span><strong id="balance">—</strong><small id="wallet-age">尚未连接账户</small></article><article><span>订单冻结</span><strong id="reserved">0.00 <em>U</em></strong><small>未知订单持续占用预算</small></article><article><span>当前风险敞口</span><strong id="exposure">0.00 <em>U</em></strong><small>未决预算 + 未结算持仓成本</small></article><article><span>已实现损益</span><strong id="pnl">0.00 <em>U</em></strong><small>仅计真实成交的官方结算</small></article></div>
 <div class="two-columns"><article class="panel"><div class="panel-heading"><h2>当前策略</h2><a href="#strategy">管理策略 ↗</a></div><div id="active-summary" class="empty">尚未激活策略</div></article>
-<article class="panel"><div class="panel-heading"><h2>行情与执行条件</h2><span class="badge subtle">只读行情独立连接</span></div><div id="feed-status"></div><details><summary>查看阻止实盘的原因</summary><ul id="gates"></ul></details></article></div>
+<article class="panel"><div class="panel-heading"><h2>行情与执行条件</h2><a href="#settings" id="network-shortcut" class="button quiet">配置代理 / 连接诊断</a></div><div id="feed-status"></div><div id="feed-health"></div><details><summary>查看阻止实盘的原因</summary><ul id="gates"></ul></details></article></div>
 <article class="panel"><div class="panel-heading"><h2>当前市场</h2><span id="remaining" class="time">—</span></div><div id="market" class="market-grid"><p class="empty">等待 Polymarket 当前场次</p></div></article>
 <article class="panel"><h2>资金分别核对</h2><div id="money-breakdown" class="rules"></div><p class="muted">实例账面金额用于本地策略核算。待核验赢单应收不作可用现金；平台余额与授权需重新只读核对。所有实例共用账户损失与风险占用。</p></article>
 <article class="panel"><h2>轮次收益与赢后仍净亏记录</h2><div id="cycle-summary" class="rules"></div><div id="negative-cycles" class="table-wrap"></div><p class="muted">列表展示最近100个已结束轮次中的负收益赢轮；完整轮次记录保存在本机账本。旧版无证据的投入或费用标为未知。</p></article>
@@ -37,7 +37,8 @@
 <article class="panel"><div class="panel-heading"><h2>持仓与官方结算</h2><span class="muted">赢单兑付与可用余额独立核对</span></div><div id="positions" class="table-wrap"></div></article>
 <article class="panel"><h2>关联超时订单</h2><p class="muted">仅在平台核验过具体订单ID后关联；没有查到订单不会自动释放资金。关联操作保留审计记录。</p><form id="bind-form" class="inline-form"><label>本地订单<select name="orderId" id="unknown-select" required><option value="">没有待关联订单</option></select></label><label>已核验的远端订单ID<input name="remoteId" placeholder="0x…" required minlength="66" maxlength="66" autocomplete="off"></label><button class="button quiet" type="submit">关联并核对</button></form></article></section>
 
-<section data-page="settings" hidden><div class="page-heading"><div><p class="eyebrow">CAPITAL & RISK CONTROLS</p><h1>资金与风控</h1><p class="muted">运行覆盖单独记录哈希，导入策略包保持原始定义。</p></div></div>
+<section data-page="settings" hidden><div class="page-heading"><div><p class="eyebrow">CAPITAL & RISK CONTROLS</p><h1>设置与风控</h1><p class="muted">运行覆盖单独记录哈希，导入策略包保持原始定义。</p></div></div>
+<article class="panel" id="network-panel"><div class="panel-heading"><h2>本地代理与连接诊断</h2><span class="badge subtle">仅影响本应用</span></div><p class="muted">填写这台电脑代理软件的HTTP端口。例如本机端口7890，填写 http://127.0.0.1:7890。代理软件需保持运行；不使用代理时选择直连。</p><div id="network-current"></div><form id="network-form" class="config-grid"><label>连接方式<select name="mode" id="proxy-mode"><option value="proxy">HTTP / HTTPS代理</option><option value="direct">直连（不使用代理）</option></select></label><label>本机代理地址<input name="proxyUrl" id="proxy-url" type="url" placeholder="http://127.0.0.1:7890" maxlength="512" autocomplete="off" spellcheck="false" aria-describedby="proxy-help"><small id="proxy-help">填写HTTP(S)代理地址，不填写账号密码；当前不支持SOCKS端口。</small></label><div class="config-actions"><button type="button" class="button quiet" id="test-network">测试所填连接</button><button type="submit" class="button primary" id="save-network">保存代理（重启生效）</button></div><p id="network-form-status" role="status" aria-live="polite" class="muted">测试不保存配置，也不核对账户。</p></form><div id="network-restart" class="notice" role="status" hidden></div><p class="muted">保存后回到观察模式。关闭本应用控制台再重新运行原启动入口，新代理同时用于公共行情和账户请求；保留原档位与未决订单。不会修改操作系统或浏览器代理。完全离线入口不启动持续行情；诊断仅在点击时访问公开接口。</p><div id="network-diagnostic" aria-live="polite"></div></article>
 <article class="panel"><h2>当前资金计划与停档原因</h2><p class="muted">日亏以官方结果本地入账的UTC日累计，对应北京时间当日08:00至次日08:00；跨日只更换日亏窗口，不重置倍投。赢后按原规则回首档，不保证整轮回本。</p><div id="capital-plan"></div></article>
 <div class="two-columns"><article class="panel"><h2>运行金额与上限</h2><p class="muted">所有预算含费用。暂停且无未结交易时可修改；未完成轮次不能改变首档。日亏与回撤检查“全部未结风险 + 下一单全损”，超过硬上限即拒绝。</p><form id="config-form" class="config-grid">
 <label>资金运行方案<select name="capitalMode"><option value="custom">自定义硬限额（允许提前停档）</option><option value="full">完整资金计划（保存时检查限额兼容）</option></select><small>完整计划不保证余额、流动性或网络可走完。</small></label>
@@ -57,6 +58,6 @@
 <label>API Passphrase<input name="API_PASSPHRASE" type="password" autocomplete="new-password" spellcheck="false" maxlength="4096"></label>
 <button type="submit" class="button primary">保存到本次进程</button></form><button id="clear-credentials" type="button" class="button quiet danger">清除本次凭据</button><p id="credential-result" role="status" aria-live="polite" class="muted"></p></details>
 <div id="account-status"></div><details><summary>部署与运行信息</summary><pre id="runtime-info"></pre></details><div class="notice">启动默认观察模式。重启、切换策略、超时未知或11档失败后，真实下单需要重新明确开启。</div></article></div></section>
-</main><footer><span>LIVE V2 <b>0.2.0</b> · 独立运行</span><span id="last-update">连接中…</span></footer></div>
+</main><footer><span>LIVE V2 <b>0.2.1</b> · 独立运行</span><span id="last-update">连接中…</span></footer></div>
 <dialog id="live-dialog"><form id="live-form"><div class="eyebrow">LIVE EXECUTION</div><h2>开启真实交易</h2><p>开启后，当前策略的有效信号将通过真实账户提交订单。请核对策略、金额与执行条件。</p><div id="live-review"></div><label>输入“开启真实交易”<input name="confirmation" autocomplete="off" required placeholder="开启真实交易"></label><p id="live-error" role="alert" class="error-text"></p><div class="dialog-actions"><button type="button" class="button quiet" id="close-live">取消</button><button type="submit" class="button primary">确认开启</button></div></form></dialog>
 </body></html>

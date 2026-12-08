@@ -123,6 +123,18 @@ def make_server(engine, *, host="127.0.0.1", port=8782):
                     result = engine.configure(data)
                 elif path == "/api/credentials":
                     result = engine.configure_credentials(data)
+                elif path in {"/api/network", "/api/network/test"}:
+                    from .network import normalize
+
+                    value = normalize(data)
+                    if not engine.network_settings:
+                        raise Rejected("当前宿主未配置网络设置接口")
+                    if path == "/api/network/test":
+                        result = engine.network_settings.test(value)
+                    else:
+                        with engine.lock:
+                            engine.pause("本地网络配置已保存，回到观察模式；连接变更在重启后生效")
+                            result = engine.network_settings.save(value)
                 elif path == "/api/live/enable":
                     engine.enable(data.get("confirmation"))
                     result = dict(enabled=True)
