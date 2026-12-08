@@ -6,6 +6,8 @@
 
 2026-12-08 已发布包含11档资金风控适配的 **v0.2.0**，见[新版发行验收记录](windows-acceptance-2026-12-08.md)及[公开下载页](https://github.com/goodperson888/arbitrage-live-v2/releases/tag/v0.2.0)。公开Release附件可在其他电脑直接下载，无需从Actions取得产物。
 
+同日已发布 **v0.2.1**，新增页面本地代理设置与公开连接诊断，Windows EXE保存、退出与重启恢复验收通过。见[0.2.1下载页](https://github.com/goodperson888/arbitrage-live-v2/releases/tag/v0.2.1)及[对应验收记录](network-acceptance-2026-12-08.md)。
+
 ## 在 GitHub 打包和下载
 
 1. 打开仓库的 **Actions**，选择 **Build Windows (manual)**。

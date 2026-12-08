@@ -4,9 +4,9 @@
 
 Windows免安装包通过仓库 **Actions → Build Windows (manual) → Run workflow** 手动生成，下载产物后完整解压并运行`Start-Observe.cmd`。无需安装Python。推送、PR或标签不会自动打包。具体步骤见[Windows手动打包](docs/windows-build.md)。
 
-当前版本 **0.2.1** 已增加11档资金计划与下一单全损投影。新增页面代理配置与公开连接诊断；升级请使用0.2.1发行包；旧版v0.1.0 Windows包不含本次改动。详见[11档适配验收](docs/capital-risk-acceptance-2026-12-08.md)及[Windows手动打包说明](docs/windows-build.md)。
+当前版本 **0.2.1** 新增页面代理配置与公开连接诊断，并保留0.2.0的11档资金计划与下一单全损投影。详见[11档适配验收](docs/capital-risk-acceptance-2026-12-08.md)及[Windows手动打包说明](docs/windows-build.md)。
 
-[本地代理配置与排障](docs/network-settings.md)及[0.2.1验收记录](docs/network-acceptance-2026-12-08.md)。Windows下载使用仓库Release中的对应版本；0.2.0构建记录保留在[Windows发行验收](docs/windows-acceptance-2026-12-08.md)。
+[下载Windows 0.2.1](https://github.com/goodperson888/arbitrage-live-v2/releases/tag/v0.2.1)；[本地代理配置与排障](docs/network-settings.md)及[0.2.1验收记录](docs/network-acceptance-2026-12-08.md)。0.2.0构建记录保留在[Windows发行验收](docs/windows-acceptance-2026-12-08.md)。
 
 ## 本地启动
 

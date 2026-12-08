@@ -29,4 +29,14 @@
 
 ## Windows发行
 
-发行沿用仅`workflow_dispatch`的手动工作流，推送和标签不自动打包。构建提交、运行与公开下载校验在发布后补充于此。
+发行沿用仅`workflow_dispatch`的手动工作流，推送和标签不自动打包。已完成：
+
+- 构建提交与标签`v0.2.1`：`64e601e49e7c9a8ae774dfae8285b2ed836619fc`。
+- [手动构建48029364574](https://github.com/goodperson888/arbitrage-live-v2/actions/runs/48029364574)，事件`workflow_dispatch`，结果`success`；Artifact ID `16153512159`。
+- Windows runner：145 passed, 1 skipped，30.71秒；Ruff通过。跳过项依赖相邻纸上项目，已在开发目录的146项测试中通过。
+- Windows冻结EXE自检通过，含两次离线启动、本机HTTP保存直连、退出和重启恢复；`networkSettings=true`、`restartPersistence=true`、`gracefulExit=true`、真实订单0笔。
+- [公开下载页](https://github.com/goodperson888/arbitrage-live-v2/releases/tag/v0.2.1)，发布时间2026-12-08 17:30:03北京时间。
+- [Windows ZIP直链](https://github.com/goodperson888/arbitrage-live-v2/releases/download/v0.2.1/arbitrage-live-v2-0.2.1-windows-x64.zip)，23,024,193字节，manifest的463个文件全部逐一校验。
+- ZIP SHA-256：`ca75c28eebefe368ab2548cea48f2ca11f598cc50d76570ebb1d015da8ad1e9d`，另附同名`.zip.sha256`文件。构建日志、Actions下载及无GitHub认证的公开下载三次哈希相同；公开ZIP与checksum均HTTP 200。
+
+发行后的本文和下载链接作为文档提交推送；构建提交、标签与ZIP保持上述固定版本，未因文档记录再次打包。ZIP内为构建时的开发验收快照，完整发行记录见仓库中的本文。原交易数据未进入独立克隆或发布附件。
