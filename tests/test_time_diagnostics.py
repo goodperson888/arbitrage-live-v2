@@ -40,9 +40,61 @@ def test_public_millisecond_and_second_precision_intervals(start):
     samples = [clock_sample(source, start=start) for source in ("binance", "clob")]
     result = evaluate(samples, at_us=start + 100_000)
     assert result["status"] == "synced"
-    assert result["uncertaintyUs"] == 50_500
+    assert result["uncertaintyUs"] == 51_000
     assert samples[1]["precisionUs"] == 1_000_000
     assert samples[1]["offsetLowerUs"] <= 0 <= samples[1]["offsetUpperUs"]
+
+
+def interval(source, lower, upper):
+    return dict(source=source, status="ok", offsetLowerUs=lower, offsetUpperUs=upper,
+                offsetUs=(lower+upper)//2, uncertaintyUs=(upper-lower+1)//2)
+
+
+@pytest.mark.parametrize("sign", [1, -1])
+def test_measured_clock_offset_is_included_in_local_error_bound(sign):
+    fine = interval("binance", min(sign*378853, sign*478364), max(sign*378853, sign*478364))
+    coarse = interval("clob", -819840, 819840)
+    result = evaluate([fine, coarse], at_us=NOW)
+    assert result["status"] == "synced" and result["uncertaintyUs"] == 478364
+    assert result["measurementUncertaintyUs"] == 49756
+    assert result["estimatedOffsetUs"] == (428608 if sign == 1 else -428609)
+
+
+@pytest.mark.parametrize("bounds,expected", [
+    ((378454, 576027, 132262, 1485026), "unreliable"),
+    ((380427, 591421, 82862, 1321424), "unreliable"),
+    ((373045, 581004, -177404, 1061972), "unreliable"),
+    ((378853, 478364, -426231, 819840), "synced"),
+    ((376687, 623240, -684313, 561648), "unreliable"),
+])
+def test_user_timing_intervals_replay_without_raising_500ms_ceiling(bounds, expected):
+    a,b,c,d = bounds
+    result = evaluate([interval("binance", a,b), interval("clob", c,d)], at_us=NOW)
+    assert result["status"] == expected
+    assert result["uncertaintyUs"] == max(abs(max(a,c)), abs(min(b,d)))
+    assert result["toleranceUs"] == 500000
+    assert result["reason"] == ("ok" if expected == "synced" else "uncertain")
+
+
+def test_disagreeing_sources_fail_closed():
+    result = evaluate([interval("binance", 100000, 200000), interval("clob", -200000, -100000)], at_us=NOW)
+    assert result["status"] == "unreliable" and result["reason"] == "disagree"
+
+
+def test_current_clock_bound_applies_to_books_and_spot_without_changing_times(env):
+    from arbitrage_live_v2.pricing import fresh
+    feed = Feed(env.core, env.store)
+    feed.clock = evaluate([interval("binance", 378853, 478364), interval("clob", -426231, 819840)], at_us=NOW)
+    raw = dict(sourceUs=NOW+300000, receivedUs=NOW, clockUncertaintyUs=49756, asks=[[".4", "100"]])
+    feed.books, feed.spot = {"UP":dict(raw)}, dict(raw, price=102)
+    snap = feed.snapshot(NOW)
+    for book in [snap["books"]["UP"],snap["feed"]["spot"]]:
+        assert book["sourceUs"] == NOW+300000 and book["receivedUs"] == NOW
+        assert book["clockUncertaintyUs"] == 478364 and fresh(book, NOW)
+        assert not fresh(book, NOW+2000001)  # Actual receipt still expires at 2s.
+        assert not fresh(dict(book,sourceUs=NOW+500001), NOW)
+    assert feed.books["UP"] == raw
+    assert env.core.runtime.book_allowed(__import__('conftest').spec_for(),snap["books"]["UP"], NOW)
 
 
 @pytest.mark.parametrize("offset", [-3_000_000, 3_000_000])

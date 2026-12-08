@@ -159,10 +159,10 @@ class Feed:
             return deepcopy(
                 dict(
                     market=self.market,
-                    books={side: decision_book(book) for side, book in self.books.items()},
+                    books={side: decision_book(dict(book, clockUncertaintyUs=clock["uncertaintyUs"])) for side, book in self.books.items()},
                     feed=dict(
                         timeSync=clock,
-                        spot=self.spot,
+                        spot=dict(self.spot, clockUncertaintyUs=clock["uncertaintyUs"]) if self.spot else None,
                         opens=self.opens,
                         status="network" if self.running else "offline",
                         bookVerification=self.book_checks,

@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlparse
 
 from .common import Rejected, canonical, safe_error, strict_json
 from .diagnostics import DIAGNOSTIC_FILENAME, DiagnosticDownloads
+from .diagnostic_files import DiagnosticFile
 
 
 class LocalHTTPServer(ThreadingHTTPServer):
@@ -28,6 +29,7 @@ def make_server(engine, *, host="127.0.0.1", port=8782):
         raise Rejected("本地端口无效")
     csrf = secrets.token_urlsafe(32)
     diagnostic_downloads = DiagnosticDownloads()
+    diagnostic_file = DiagnosticFile(engine.store.directory)
     static = Path(__file__).with_name("static")
 
     class Handler(BaseHTTPRequestHandler):
@@ -126,7 +128,16 @@ def make_server(engine, *, host="127.0.0.1", port=8782):
 
                     result = report(engine)
                     download = diagnostic_downloads.prepare(result)
-                    return self.send(200, dict(ok=True, result=result, download=download))
+                    try:
+                        local_file = diagnostic_file.save(result)
+                    except (OSError, Rejected, ValueError):
+                        local_file = dict(saved=False, error="无法写入V2数据目录；可复制报告文本或尝试浏览器下载")
+                    return self.send(200, dict(ok=True, result=result, download=download, localFile=local_file))
+                elif path == "/api/diagnostics/open":
+                    try:
+                        result = diagnostic_file.open()
+                    except OSError:
+                        raise Rejected("未能启动文本编辑器，请按页面显示的路径手动打开报告") from None
                 elif path == "/api/activate":
                     if type(data.get("newInstance", False)) is not bool:
                         raise Rejected("newInstance必须为布尔值")

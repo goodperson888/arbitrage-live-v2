@@ -12,3 +12,5 @@
 .network-channel{padding:10px 0;border-bottom:1px solid var(--line);min-width:0}.network-channel p{margin:4px 0;font-size:12px;overflow-wrap:anywhere}.network-error{color:var(--amber);overflow-wrap:anywhere}#feed-status .kv>span:last-child,#network-current .kv>span:last-child{overflow-wrap:anywhere}#network-form-status{grid-column:1/-1}#network-diagnostic:not(:empty){border-top:1px solid var(--line);margin-top:20px;padding-top:12px}#network-panel{scroll-margin-top:24px}#network-form .config-actions .button{grid-column:auto}#network-shortcut{font-size:12px;text-align:center;white-space:normal}
 
 #diagnostics-text{display:block;width:100%;max-width:100%;min-height:180px;margin:10px 0 12px;padding:12px;border:1px solid var(--line);border-radius:7px;background:#0e1621;color:var(--text);font:12px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace;resize:vertical}#diagnostics-text:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+
+#diagnostics-local{overflow-wrap:anywhere;white-space:normal}

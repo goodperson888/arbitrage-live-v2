@@ -247,6 +247,22 @@ def test_invalid_snapshot_time_is_precise_and_not_misreported_as_proxy(env, monk
         assert check["sourceOffsetUs"] == 2_000_000
 
 
+def test_measured_local_clock_error_allows_293ms_offset_but_never_over_500ms():
+    from arbitrage_live_v2.time_sync import evaluate
+    samples = [dict(source="binance",status="ok",offsetLowerUs=378853,offsetUpperUs=478364),
+               dict(source="clob",status="ok",offsetLowerUs=-426231,offsetUpperUs=819840)]
+    clock = evaluate(samples,at_us=NOW)
+    raw = response_book()
+    raw["timestamp"] = str((NOW+293000)//1000)
+    options = dict(market=snapshot()["market"],token="10001",before_us=NOW-100000,
+                   after_us=NOW,elapsed_us=100000,clock=clock)
+    proof = snapshot_proof(raw,headers(),**options)
+    assert proof["rawSourceUs"] == NOW+293000
+    raw["timestamp"] = str((NOW+501000)//1000)
+    with pytest.raises(Rejected):
+        snapshot_proof(raw,headers(),**options)
+
+
 def test_bid_cannot_rescue_expired_asks_and_tick_invalidates_full_proof(env):
     feed = Feed(env.core, env.store)
     feed.market = snapshot()["market"]

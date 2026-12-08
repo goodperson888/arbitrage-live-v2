@@ -33,16 +33,19 @@ function renderStrategy(active){
 function connectionText(p){return p?.mode==='direct'?'直连（不使用代理）':p?.proxyUrl||'未配置';}
 function renderFeed(){
   const p=$('#feed-status');p.replaceChildren();const sync=state.feed.timeSync;
-  kv(p,'时钟同步',({synced:'已同步',expired:'已过期',unsynced:'未就绪',skewed:'时钟偏差',unreliable:'校时证据不可靠'})[sync.status]||'未就绪',sync.status==='synced'?'positive':'warning');
-  kv(p,'时钟不确定度',sync.atUs?`${Math.round((sync.uncertaintyUs||0)/1000)} ms`:'尚未取得有效校时');
+  kv(p,'时钟校验（不修改系统时间）',({synced:'误差在上限内',expired:'已过期',unsynced:'未就绪',skewed:'时钟偏差',unreliable:'校时证据不可靠'})[sync.status]||'未就绪',sync.status==='synced'?'positive':'warning');
+  kv(p,'本机时间误差上界',sync.atUs?`${Math.ceil((sync.uncertaintyUs||0)/1000)} ms / 上限 500 ms`:'尚未取得有效校时');
+  if(Number.isFinite(sync.estimatedOffsetUs))kv(p,'测得本机偏差',`约${sync.estimatedOffsetUs>=0?'慢':'快'} ${Math.round(Math.abs(sync.estimatedOffsetUs)/1000)} ms（区间 ${Math.floor(sync.offsetLowerUs/1000)} 至 ${Math.ceil(sync.offsetUpperUs/1000)} ms）`);
+  const guidance=$('#clock-guidance');guidance.hidden=state.feed.status==='offline'||(sync.status==='synced'&&Math.abs(sync.estimatedOffsetUs||0)<100000);$('#clock-guidance-reason').textContent=sync.status==='synced'?'检测到本机时间有偏差，建议同步系统时间。':sync.detail||'等待可靠的公开校时；未通过前禁止新增交易。';
   ['UP','DOWN'].forEach(side=>{
-    const b=state.books[side],eventAge=b?(state.atUs-(b.rawSourceUs??b.sourceUs))/1000:null;
-    kv(p,`${side} 盘口事件年龄（非网速）`,eventAge===null?'等待行情':eventAge<0?`领先本机 ${Math.ceil(-eventAge)} ms`:`距上次事件 ${Math.round(eventAge)} ms`,eventAge!==null&&eventAge<0?'warning':'muted');
+    const b=state.books[side],eventAge=b?(state.atUs-(b.rawSourceUs??b.sourceUs))/1000:null,eventTolerance=Math.min(500,(b?.clockUncertaintyUs||0)/1000),withinClock=eventAge!==null&&eventAge<0&&-eventAge<=eventTolerance&&sync.status==='synced';
+    kv(p,`${side} 盘口事件年龄（非网速）`,eventAge===null?'等待行情':eventAge<0?`领先本机 ${Math.ceil(-eventAge)} ms${withinClock?'（已计入校时误差）':''}`:`距上次事件 ${Math.round(eventAge)} ms`,eventAge!==null&&eventAge<0&&!withinClock?'warning':'muted');
     const check=state.feed.bookVerification?.[side];if(check?.status==='blocked')p.append(el('p',`${side} 最近完整核验未通过：${check.error||'等待重试'}${check.sourceOffsetUs>0?`（领先 ${Math.ceil(check.sourceOffsetUs/1000)} ms）`:''}`,'network-error'));
     if(check?.status==='superseded')kv(p,`${side} 完整快照核验`,'已保留较新盘口；该次快照未采纳','muted');
     if(!b){kv(p,`${side} 当前盘口有效性`,'等待完整盘口','warning');return;}
-    const sourceAge=(state.atUs-b.sourceUs)/1000,received=(state.atUs-b.receivedUs)/1000,maxAge=Math.min(2000,(state.config.maxBookAgeUs||2000000)/1000),tolerance=Math.min(500,(b.clockUncertaintyUs||0)/1000),valid=sourceAge>=-tolerance&&sourceAge<=maxAge&&received>=0&&received<=maxAge,verified=b.freshnessSource==='clob_rest_snapshot';
-    kv(p,`${side} 当前盘口有效性`,valid?(verified?'完整快照已核验':'近期推送可用'):'有效证据已过期，等待核验',valid?'positive':'warning');
+    const sourceAge=(state.atUs-b.sourceUs)/1000,received=(state.atUs-b.receivedUs)/1000,maxAge=Math.min(2000,(state.config.maxBookAgeUs||2000000)/1000),tolerance=Math.min(500,(b.clockUncertaintyUs||0)/1000),valid=sync.status==='synced'&&sourceAge>=-tolerance&&sourceAge<=maxAge&&received>=0&&received<=maxAge,verified=b.freshnessSource==='clob_rest_snapshot';
+    const unavailable=sync.status!=='synced'?'等待可靠校时，当前盘口不可用于交易':sourceAge < -tolerance?'来源时间领先超限，等待核验':received<0?'本机时间跳变，等待新盘口':'有效证据已过期，等待核验';
+    kv(p,`${side} 当前盘口有效性`,valid?(verified?'完整快照已核验':'近期推送可用'):unavailable,valid?'positive':'warning');
     kv(p,`${side} 最近采纳 / 完整核验`,received<0?`本机时间跳变 ${Math.ceil(-received)} ms`:`${Math.round(received)} ms前${verified?` · 核验往返 ${Math.round(b.verification.rttUs/1000)} ms`:''}`,valid?'positive':'warning');
   });
   const samples=$('#clock-samples');samples.replaceChildren();if(!sync.samples?.length)empty(samples,'尚无校时样本，请开启公共行情后等待。');
@@ -132,15 +135,18 @@ refresh();setInterval(refresh,2000);setInterval(()=>{if(!document.hidden)loadEve
 
 async function exportDiagnostics(){
   const b=$('#export-diagnostics'),status=$('#diagnostics-status'),link=$('#diagnostics-download');if(b.disabled)return;
-  b.disabled=true;link.hidden=true;status.textContent='正在生成公开行情脱敏诊断文件…';
+  b.disabled=true;link.hidden=true;$('#open-diagnostics-file').hidden=true;status.textContent='正在生成并保存公开行情脱敏诊断文件…';
   try{
     const response=await api('/api/diagnostics/export',{}),result=response.result,download=response.download;
     if(!result||result.application!=='arbitrage-live-v2'||result.schemaVersion!==1||!download||!Number.isInteger(download.byteLength)||download.byteLength<=0||!(download.expiresInSeconds>0&&download.expiresInSeconds<=3600)||!/^\/api\/diagnostics\/download\/[A-Za-z0-9_-]{43}$/.test(download.url))throw Error('报告响应不完整，未开始下载；请重新生成');
     const text=JSON.stringify(result,null,2);$('#diagnostics-text').value=text;$('#diagnostics-preview').hidden=false;
+    const saved=response.localFile,local=$('#diagnostics-local');local.hidden=false;
+    if(saved?.saved&&Number.isInteger(saved.byteLength)&&saved.byteLength>0&&typeof saved.path==='string'){local.textContent=`程序已直接保存并回读校验：${saved.path}（${saved.byteLength.toLocaleString('zh-CN')} 字节，UTF-8 BOM文本）。无需浏览器下载；点击“打开本机报告”。再次生成会覆盖这份报告。`;$('#open-diagnostics-file').hidden=false;}else local.textContent=saved?.error||'当前版本未返回本机文件，请复制下方报告文本。';
     link.href=download.url;link.download=download.filename;link.hidden=false;diagnosticsExpiresAt=Date.now()+download.expiresInSeconds*1000;
-    link.click();status.textContent=`报告已生成（${download.byteLength.toLocaleString('zh-CN')} 字节），已请求浏览器下载。若未收到文件，点“重新下载”或展开复制报告。包含本机代理地址，不含账户与交易数据。`;
+    status.textContent=`报告已生成（JSON ${download.byteLength.toLocaleString('zh-CN')} 字节）。${saved?.saved?'请点击“打开本机报告”，无需浏览器下载。':'可点击“浏览器下载JSON”或展开复制文本。'}包含本机代理地址，不含账户与交易数据。`;
   }catch(e){status.textContent=`报告未能下载：${e.message}。若已有报告文本，可展开复制。`;}finally{b.disabled=false;}
 }
 $('#export-diagnostics').addEventListener('click',exportDiagnostics);
+$('#open-diagnostics-file').addEventListener('click',async()=>{const b=$('#open-diagnostics-file');b.disabled=true;try{await api('/api/diagnostics/open',{});$('#diagnostics-status').textContent='已请求在本机文本编辑器打开报告；Windows使用记事本。也可按上方路径手动打开。';}catch(e){$('#diagnostics-status').textContent=`打开报告失败：${e.message}。可按上方路径手动打开或复制报告文本。`;}finally{b.disabled=false;}});
 $('#diagnostics-download').addEventListener('click',e=>{if(Date.now()>=diagnosticsExpiresAt){e.preventDefault();exportDiagnostics();}});
 $('#copy-diagnostics').addEventListener('click',async()=>{const text=$('#diagnostics-text');try{await navigator.clipboard.writeText(text.value);$('#diagnostics-status').textContent='报告文本已复制，可粘贴给开发者分析。';}catch{ text.focus();text.select();$('#diagnostics-status').textContent='浏览器未允许自动复制，已选中报告，请按 Ctrl+C（Mac为⌘C）复制。';}});

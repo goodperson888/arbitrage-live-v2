@@ -18,6 +18,8 @@ REASONS = {
     "clock_changed": "采样期间系统时间发生跳变，等待下一次校时",
     "unavailable": "公开校时请求失败，等待重试；持续失败请下载诊断文件",
     "invalid": "公开校时响应格式无效，等待重试",
+    "uncertain": "本机时间误差的可确认上界超过500ms；请在Windows时间设置中立即同步，再等待下一次校时",
+    "disagree": "两个公开时钟的测量区间不相容，等待重新采样；禁止新增交易",
 }
 
 
@@ -88,8 +90,22 @@ def evaluate(samples, *, at_us):
     reason = next((v for v in ("unavailable", "invalid", "clock_changed", "cached", "slow", "skewed") if v in statuses), "ok")
     if len(samples) != 2 or {s["source"] for s in samples} != {"binance", "clob"}:
         reason = "unavailable"
+    # Each interval measures remote-minus-local, rather than an error around zero.
+    # The RTT half-width alone omits a measured 400ms local clock offset. Use the
+    # compatible interval from both independent sources, anchored at local zero.
+    bounds = {}
+    if len(samples) == 2 and all(s["status"] in {"ok", "skewed"} for s in samples):
+        lower = max(s["offsetLowerUs"] for s in samples)
+        upper = min(s["offsetUpperUs"] for s in samples)
+        bounds = dict(offsetLowerUs=lower, offsetUpperUs=upper, estimatedOffsetUs=(lower+upper)//2,
+                      measurementUncertaintyUs=max(0, (upper-lower+1)//2))
+        if lower > upper and reason == "ok":
+            reason = "disagree"
+        elif max(abs(lower), abs(upper)) > TOLERANCE_US and reason == "ok":
+            reason = "uncertain"
+    error_bound = max(abs(bounds["offsetLowerUs"]), abs(bounds["offsetUpperUs"])) if bounds else 1_000_000
     return dict(status="synced" if reason == "ok" else "skewed" if reason == "skewed" else "unreliable",
                 reason=reason, detail=REASONS[reason], atUs=at_us,
                 offsetConvention="remote-minus-local", toleranceUs=TOLERANCE_US,
                 offsetsUs=[s.get("offsetUs") for s in samples], samples=samples,
-                uncertaintyUs=min((s.get("uncertaintyUs", 1_000_000) for s in samples), default=1_000_000))
+                uncertaintyUs=error_bound, **bounds)

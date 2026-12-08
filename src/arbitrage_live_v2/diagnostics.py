@@ -20,6 +20,15 @@ SAMPLE_INTS = ("beforeUs", "afterUs", "remoteUs", "precisionUs", "rttUs", "offse
 DIAGNOSTIC_FILENAME = "arbitrage-live-v2-diagnostics.json"
 
 
+def encode_report(value):
+    if not isinstance(value, dict) or value.get("application") != "arbitrage-live-v2" or value.get("schemaVersion") != 1:
+        raise ValueError("诊断报告无效，未生成下载文件")
+    body = (json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
+    if not 1 <= len(body) <= 262144:
+        raise ValueError("诊断报告大小无效，未生成下载文件")
+    return body
+
+
 class DiagnosticDownloads:
     """Bounded, short-lived, read-only download tickets; no files or account access."""
 
@@ -34,11 +43,7 @@ class DiagnosticDownloads:
             self._items.pop(token)
 
     def prepare(self, value):
-        if not isinstance(value, dict) or value.get("application") != "arbitrage-live-v2" or value.get("schemaVersion") != 1:
-            raise ValueError("诊断报告无效，未生成下载文件")
-        body = (json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
-        if not 1 <= len(body) <= 262144:
-            raise ValueError("诊断报告大小无效，未生成下载文件")
+        body = encode_report(value)
         token, now = secrets.token_urlsafe(32), self._clock()
         with self._lock:
             self._expire(now)
@@ -62,7 +67,8 @@ def integer_fields(value, fields):
 
 
 def clock_view(value):
-    result = integer_fields(value, ("atUs", "uncertaintyUs", "toleranceUs"))
+    result = integer_fields(value, ("atUs", "uncertaintyUs", "toleranceUs", "offsetLowerUs", "offsetUpperUs",
+                                    "estimatedOffsetUs", "measurementUncertaintyUs"))
     result["status"] = value.get("status") if value.get("status") in {"synced", "skewed", "unreliable", "unsynced", "expired"} else "unsynced"
     result["reason"] = value.get("reason") if value.get("reason") in REASONS else "unavailable"
     result["samples"] = []

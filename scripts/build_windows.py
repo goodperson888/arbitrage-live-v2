@@ -137,6 +137,13 @@ def smoke_test(executable, descriptor):
                 if {"wallet", "orders", "positions", "credentialStatus", "csrf"} & diagnostic.keys():
                     raise RuntimeError("Frozen diagnostic export includes account material")
                 download = diagnostic_export["download"]
+                saved_report = diagnostic_export["localFile"]
+                saved_body = Path(saved_report["path"]).read_bytes()
+                if (not saved_report["saved"] or len(saved_body) != saved_report["byteLength"] or len(saved_body) < 1000
+                        or not saved_body.startswith(b"\xef\xbb\xbf") or b"\r\n" not in saved_body
+                        or json.loads(saved_body.decode("utf-8-sig")) != diagnostic
+                        or hashlib.sha256(saved_body).hexdigest() != saved_report["sha256"]):
+                    raise RuntimeError("Frozen local text report is empty or not Notepad-compatible")
                 with opener.open(address + download["url"], timeout=10) as response:
                     body = response.read()
                     if (len(body) < 1000 or len(body) != download["byteLength"]
@@ -179,7 +186,7 @@ def smoke_test(executable, descriptor):
     return dict(
         selfCheck=True, localHttp=True, uiResources=True, offline=True, realOrders=0, gracefulExit=True,
         networkSettings=True, restartPersistence=True, publicDiagnostics=True, bookFreshnessPolicyVersion=POLICY_VERSION,
-        diagnosticAttachment=True, nativeBrowserDownload=browser_check,
+        diagnosticAttachment=True, localDiagnosticFile=True, notepadTextEncoding="UTF-8 BOM CRLF", nativeBrowserDownload=browser_check,
     )
 
 

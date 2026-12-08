@@ -63,6 +63,11 @@ async def _check(address, websocket_url, downloads, version):
                     raise RuntimeError("Browser did not load the diagnostic export UI: " + str(location))
                 await asyncio.sleep(.1)
             await evaluate("document.getElementById('export-diagnostics').click(); true")
+            while not await evaluate("!document.getElementById('diagnostics-download').hidden"):
+                if time.monotonic() > deadline:
+                    raise RuntimeError("Browser did not generate the local report and download link")
+                await asyncio.sleep(.1)
+            await evaluate("document.getElementById('diagnostics-download').click(); true")
             while not any(e.get("params", {}).get("state") == "completed" for e in events):
                 if time.monotonic() > deadline:
                     raise RuntimeError("Browser did not finish the diagnostic attachment download")
