@@ -123,6 +123,7 @@ def test_slow_requests_and_wall_clock_adjustment_fail_closed():
     assert clock_sample(elapsed=2_000_000)["status"] == "slow"
     assert clock_sample(wall_jump=-2_000_000)["status"] == "clock_changed"
     assert clock_sample(wall_jump=2_000_000)["status"] == "clock_changed"
+    assert clock_sample(elapsed=-1000)["status"] == "clock_changed"
     assert evaluate([clock_sample()], at_us=NOW)["reason"] == "unavailable"
 
 

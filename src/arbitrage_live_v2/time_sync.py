@@ -17,7 +17,7 @@ REASONS = {
     "skewed": "公开时间与本机不一致；请先同步系统时间，若仍失败请下载诊断文件",
     "cached": "校时响应带有缓存命中或过期迹象，请更换代理节点后重试并下载诊断文件",
     "slow": "校时请求耗时过长，无法可靠确认时钟，请检查网络或代理节点",
-    "clock_changed": "采样期间系统时间发生跳变，等待下一次校时",
+    "clock_changed": "本机时间基准发生跳变，等待下一次自动校时；禁止新增交易",
     "unavailable": "公开校时请求失败，等待重试；持续失败请下载诊断文件",
     "invalid": "公开校时响应格式无效，等待重试",
     "uncertain": "补偿后时间误差超过500ms，等待更可靠的公开校时；请检查网络或代理连接",
@@ -68,7 +68,7 @@ async def sample(http, source, url, *, wall=now_us, monotonic_ns=time.monotonic_
         offset = (lower + upper) // 2
         evidence = cache_evidence(response.headers)
         reason = (
-            "clock_changed" if abs((after - before) - elapsed) > 50_000 else
+            "clock_changed" if after_mono < mono or abs((after - before) - elapsed) > 50_000 else
             "cached" if evidence.get("ageSeconds", 0) > 0 or evidence.get("cacheStatus") in {"HIT", "STALE", "UPDATING"} else
             "slow" if elapsed > MAX_RTT_US else
             "skewed" if lower > TOLERANCE_US or upper < -TOLERANCE_US else "ok"
@@ -102,7 +102,8 @@ def evaluate(samples, *, at_us):
     # Keep raw local skew separate from residual uncertainty after compensation.
     # Neither a lone public clock nor disagreeing/cached/slow samples qualify.
     bounds = {}
-    if len(samples) == 2 and all(s["status"] in {"ok", "skewed"} for s in samples):
+    if (len(samples) == 2 and {s["source"] for s in samples} == {"binance", "clob"}
+            and all(s["status"] in {"ok", "skewed"} for s in samples)):
         lower = max(s["offsetLowerUs"] for s in samples)
         upper = min(s["offsetUpperUs"] for s in samples)
         bounds = dict(offsetLowerUs=lower, offsetUpperUs=upper, estimatedOffsetUs=(lower+upper)//2,

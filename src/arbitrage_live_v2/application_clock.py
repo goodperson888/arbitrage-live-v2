@@ -74,6 +74,12 @@ class ApplicationClock:
                     value.update(status="unreliable", reason="clock_changed", detail=REASONS["clock_changed"])
                 elif age > MAX_AGE_US:
                     value.update(status="expired", detail="应用校时证据已过期，等待重新采样；禁止新增交易")
+                elif value.get("status") == "synced" and abs(self.wall()-value["localAtUs"]-age) > 50_000:
+                    # Some platforms do not advance a monotonic counter through
+                    # suspend. A wall/counter discontinuity must revoke readiness
+                    # before old evidence can look fresh on resume. Recalibrate
+                    # automatically; this does not require the user to set time.
+                    value.update(status="unreliable", reason="clock_changed", detail=REASONS["clock_changed"])
                 elif value.get("status") == "synced":
                     value["uncertaintyUs"] += (age*DRIFT_PPM+999_999)//1_000_000
                     if value["uncertaintyUs"] > TOLERANCE_US:

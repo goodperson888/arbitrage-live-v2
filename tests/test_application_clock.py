@@ -133,6 +133,27 @@ def test_monotonic_reversal_revokes_ready_state():
     assert time.clock.view(value)["status"] == "unreliable"
 
 
+@pytest.mark.parametrize("sources", [("binance","binance"),("clob","clob"),("binance","other")])
+def test_two_distinct_supported_clock_sources_are_required(sources):
+    time = Time()
+    value = time.measure()
+    for sample,source in zip(value["samples"],sources):
+        sample["source"] = source
+    result = evaluate(value["samples"],at_us=time.wall)
+    assert result["status"] == "unreliable" and result["reason"] == "unavailable"
+
+
+def test_suspend_without_monotonic_progress_blocks_old_evidence_until_auto_calibration():
+    time = Time()
+    value = time.clock.calibrate(time.measure())
+    time.wall += 20_000_000
+    assert time.clock.view(value)["reason"] == "clock_changed"
+    assert time.clock.view(value)["status"] == "unreliable"
+    renewed = time.clock.calibrate(time.measure())
+    assert renewed["status"] == "synced" and renewed["generation"] == 2
+    assert time.clock.now_us() == NOW+20_000_000
+
+
 def calibrated_feed(env, time):
     feed = Feed(env.core,env.store,time_basis=time.clock)
     feed.clock = time.clock.calibrate(time.measure(NOW-time.wall))
