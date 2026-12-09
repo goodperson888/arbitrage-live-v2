@@ -181,7 +181,8 @@ def test_calibration_change_during_signing_rejects_before_mock_post(env):
     assert order["status"] == "REJECTED" and "时间基准" in order["reason"]
 
 
-def test_reanchor_pauses_and_preserves_step_unfinished_cycle_and_attempted(env):
+@pytest.mark.parametrize("new_offset", [2_000_000,20_629_000,-19_371_000])
+def test_reanchor_pauses_and_preserves_step_unfinished_cycle_and_attempted(env,new_offset):
     time = Time()
     feed = calibrated_feed(env,time)
     key = activate(env)
@@ -191,7 +192,7 @@ def test_reanchor_pauses_and_preserves_step_unfinished_cycle_and_attempted(env):
         a.update(step=4,cyclePnl="-15",cycleTrades=4,attempted=["previous"])
         before = deepcopy(a)
     env.engine.live_enabled = True
-    feed.clock = time.clock.calibrate(time.measure(offset=2_000_000))
+    feed.clock = time.clock.calibrate(time.measure(offset=new_offset))
     env.engine.tick()
     assert not env.engine.live_enabled
     after = env.store.read()["instances"][key]["account"]

@@ -400,6 +400,10 @@ class Engine:
                 self._clock_generation = generation
                 state["probes"], state["trail"] = {}, []
                 state["grid"] = None
+                # A different UTC anchor is not an elapsed market/data gap.
+                # Do not let the numerical clock correction reset a money cycle.
+                state["lastTickUs"] = now
+                state.pop("staleSinceUs", None)
                 if previous is not None:
                     self.live_enabled = False
                 self.store.event("APPLICATION_CLOCK_ANCHORED", at_us=now, generation=generation,
