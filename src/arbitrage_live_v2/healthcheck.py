@@ -5,6 +5,8 @@ from pathlib import Path
 
 from .core import PortableCore
 from .book_freshness import POLICY_VERSION
+from .application_clock import ApplicationClock
+from .time_sync import POLICY_VERSION as CLOCK_POLICY_VERSION, evaluate
 
 
 def check():
@@ -19,12 +21,20 @@ def check():
     from websockets.asyncio.client import connect  # noqa: F401
     from eth_hash.backends.pycryptodome import keccak256
     import httpx  # noqa: F401
+    from .sdk_clock import install  # noqa: F401
 
     assert len(keccak256(b"V2 offline build check")) == 32
     sdk = version("polymarket-client")
     if sdk != "0.21.0":
         raise RuntimeError("Unexpected SDK version")
+    clock = ApplicationClock(wall=lambda: 1_000_000_000, monotonic_ns=lambda: 0)
+    samples = [dict(source=s,status="ok",offsetLowerUs=a,offsetUpperUs=b)
+               for s,a,b in (("binance",527000,731000),("clob",200000,1200000))]
+    calibrated = clock.calibrate(evaluate(samples,at_us=1_000_000_000))
+    if calibrated["status"] != "synced" or clock.now_us() != 1_000_629_000 or calibrated["uncertaintyUs"] != 102000:
+        raise RuntimeError("Automatic application clock self-check failed")
     return dict(
-        application="arbitrage-live-v2", version="0.2.5", runtime=core.descriptor, sdk=sdk, offline=True,
+        application="arbitrage-live-v2", version="0.2.6", runtime=core.descriptor, sdk=sdk, offline=True,
         bookFreshnessPolicyVersion=POLICY_VERSION,
+        clockPolicyVersion=CLOCK_POLICY_VERSION, automaticClockSelfCheck=True,
     )

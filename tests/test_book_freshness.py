@@ -114,7 +114,7 @@ def test_confirmation_is_bound_to_exact_depth_token_and_order_metadata():
 
 
 def test_real_feed_accepts_offline_full_snapshot_and_new_sell_invalidates_proof(env, monkeypatch):
-    monkeypatch.setattr("arbitrage_live_v2.marketdata.now_us", lambda: NOW)
+    monkeypatch.setattr("arbitrage_live_v2.marketdata.Feed.now_us", lambda self: NOW)
     feed = Feed(env.core, env.store)
     market = feed.market = snapshot()["market"]
     feed.clock = dict(status="synced", uncertaintyUs=100_000, atUs=NOW)
@@ -143,7 +143,7 @@ def test_real_feed_accepts_offline_full_snapshot_and_new_sell_invalidates_proof(
 
 @pytest.mark.parametrize("race", ["new-sell", "same-ms-sell", "new-tick", "new-market", "stop"])
 def test_late_rest_response_cannot_overwrite_newer_stream_or_next_market(env, monkeypatch, race):
-    monkeypatch.setattr("arbitrage_live_v2.marketdata.now_us", lambda: NOW)
+    monkeypatch.setattr("arbitrage_live_v2.marketdata.Feed.now_us", lambda self: NOW)
     feed = Feed(env.core, env.store)
     market = feed.market = snapshot()["market"]
     feed.clock = dict(status="synced", uncertaintyUs=100_000, atUs=NOW)
@@ -192,7 +192,7 @@ def test_http_date_retains_second_precision_and_never_uses_local_now():
 
 @pytest.mark.parametrize("fault", ["cached", "timeout", "version"])
 def test_failed_recheck_does_not_extend_evidence_or_hide_reason(env, monkeypatch, fault):
-    monkeypatch.setattr("arbitrage_live_v2.marketdata.now_us", lambda: NOW + 500_000)
+    monkeypatch.setattr("arbitrage_live_v2.marketdata.Feed.now_us", lambda self: NOW + 500_000)
     feed = Feed(env.core, env.store)
     market = feed.market = snapshot()["market"]
     feed.clock = dict(status="synced", uncertaintyUs=100_000, atUs=NOW)
@@ -226,7 +226,7 @@ def test_failed_recheck_does_not_extend_evidence_or_hide_reason(env, monkeypatch
 
 @pytest.mark.parametrize("fault", ["format", "future"])
 def test_invalid_snapshot_time_is_precise_and_not_misreported_as_proxy(env, monkeypatch, fault):
-    monkeypatch.setattr("arbitrage_live_v2.marketdata.now_us", lambda: NOW)
+    monkeypatch.setattr("arbitrage_live_v2.marketdata.Feed.now_us", lambda self: NOW)
     feed = Feed(env.core, env.store)
     market = feed.market = snapshot()["market"]
     feed.clock = dict(status="synced", uncertaintyUs=100_000, atUs=NOW)
@@ -247,20 +247,21 @@ def test_invalid_snapshot_time_is_precise_and_not_misreported_as_proxy(env, monk
         assert check["sourceOffsetUs"] == 2_000_000
 
 
-def test_measured_local_clock_error_allows_293ms_offset_but_never_over_500ms():
+def test_compensated_book_time_uses_residual_error_instead_of_raw_local_skew():
     from arbitrage_live_v2.time_sync import evaluate
     samples = [dict(source="binance",status="ok",offsetLowerUs=378853,offsetUpperUs=478364),
                dict(source="clob",status="ok",offsetLowerUs=-426231,offsetUpperUs=819840)]
     clock = evaluate(samples,at_us=NOW)
+    corrected = NOW + clock["estimatedOffsetUs"]
     raw = response_book()
     raw["timestamp"] = str((NOW+293000)//1000)
-    options = dict(market=snapshot()["market"],token="10001",before_us=NOW-100000,
-                   after_us=NOW,elapsed_us=100000,clock=clock)
-    proof = snapshot_proof(raw,headers(),**options)
+    options = dict(market=snapshot()["market"],token="10001",before_us=corrected-100000,
+                   after_us=corrected,elapsed_us=100000,clock=clock)
+    proof = snapshot_proof(raw,headers(corrected),**options)
     assert proof["rawSourceUs"] == NOW+293000
-    raw["timestamp"] = str((NOW+501000)//1000)
+    raw["timestamp"] = str((corrected+clock["uncertaintyUs"]+1000)//1000)
     with pytest.raises(Rejected):
-        snapshot_proof(raw,headers(),**options)
+        snapshot_proof(raw,headers(corrected),**options)
 
 
 def test_bid_cannot_rescue_expired_asks_and_tick_invalidates_full_proof(env):
@@ -313,7 +314,7 @@ def test_expired_confirmation_after_signing_is_blocked_before_mock_send(env):
 def test_rest_and_fee_workers_do_not_block_ws_and_pong_does_not_refresh_asks(env, monkeypatch):
     import websockets.asyncio.client
 
-    monkeypatch.setattr("arbitrage_live_v2.marketdata.now_us", lambda: NOW)
+    monkeypatch.setattr("arbitrage_live_v2.marketdata.Feed.now_us", lambda self: NOW)
     market = snapshot()["market"]
     monkeypatch.setattr("arbitrage_live_v2.marketdata.normalize_market", lambda *_: market)
     feed = Feed(env.core, env.store)

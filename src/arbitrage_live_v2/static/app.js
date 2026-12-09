@@ -33,13 +33,14 @@ function renderStrategy(active){
 function connectionText(p){return p?.mode==='direct'?'直连（不使用代理）':p?.proxyUrl||'未配置';}
 function renderFeed(){
   const p=$('#feed-status');p.replaceChildren();const sync=state.feed.timeSync;
-  kv(p,'时钟校验（不修改系统时间）',({synced:'误差在上限内',expired:'已过期',unsynced:'未就绪',skewed:'时钟偏差',unreliable:'校时证据不可靠'})[sync.status]||'未就绪',sync.status==='synced'?'positive':'warning');
-  kv(p,'本机时间误差上界',sync.atUs?`${Math.ceil((sync.uncertaintyUs||0)/1000)} ms / 上限 500 ms`:'尚未取得有效校时');
+  kv(p,'应用自动校时（不修改系统时间）',({synced:sync.applied?'已自动补偿':'误差在上限内',expired:'已过期',unsynced:'未就绪',skewed:'时钟偏差',unreliable:'校时证据不可靠'})[sync.status]||'未就绪',sync.status==='synced'?'positive':'warning');
+  kv(p,'补偿后时间误差上界',sync.status==='synced'?`${Math.ceil((sync.uncertaintyUs||0)/1000)} ms / 上限 500 ms`:'未取得可靠测量，暂停新增订单');
   if(Number.isFinite(sync.estimatedOffsetUs))kv(p,'测得本机偏差',`约${sync.estimatedOffsetUs>=0?'慢':'快'} ${Math.round(Math.abs(sync.estimatedOffsetUs)/1000)} ms（区间 ${Math.floor(sync.offsetLowerUs/1000)} 至 ${Math.ceil(sync.offsetUpperUs/1000)} ms）`);
-  const guidance=$('#clock-guidance');guidance.hidden=state.feed.status==='offline'||(sync.status==='synced'&&Math.abs(sync.estimatedOffsetUs||0)<100000);$('#clock-guidance-reason').textContent=sync.status==='synced'?'检测到本机时间有偏差，建议同步系统时间。':sync.detail||'等待可靠的公开校时；未通过前禁止新增交易。';
+  if(sync.applied)kv(p,'应用内时间补偿',`${sync.compensationUs>=0?'+':''}${Math.round(sync.compensationUs/1000)} ms · ${sync.status==='synced'?'无需手动同步Windows':'沿用上次基准推进，当前校时未通过'}`);
+  const guidance=$('#clock-guidance');guidance.hidden=state.feed.status==='offline'||sync.status==='synced';$('#clock-guidance-reason').textContent=sync.detail||'等待可靠的公开校时；未通过前禁止新增交易。';$('#clock-system-help').hidden=sync.reason!=='offset_limit';
   ['UP','DOWN'].forEach(side=>{
     const b=state.books[side],eventAge=b?(state.atUs-(b.rawSourceUs??b.sourceUs))/1000:null,eventTolerance=Math.min(500,(b?.clockUncertaintyUs||0)/1000),withinClock=eventAge!==null&&eventAge<0&&-eventAge<=eventTolerance&&sync.status==='synced';
-    kv(p,`${side} 盘口事件年龄（非网速）`,eventAge===null?'等待行情':eventAge<0?`领先本机 ${Math.ceil(-eventAge)} ms${withinClock?'（已计入校时误差）':''}`:`距上次事件 ${Math.round(eventAge)} ms`,eventAge!==null&&eventAge<0&&!withinClock?'warning':'muted');
+    kv(p,`${side} 盘口事件年龄（非网速）`,eventAge===null?'等待行情':eventAge<0?`领先应用时钟 ${Math.ceil(-eventAge)} ms${withinClock?'（已计入校时误差）':''}`:`距上次事件 ${Math.round(eventAge)} ms`,eventAge!==null&&eventAge<0&&!withinClock?'warning':'muted');
     const check=state.feed.bookVerification?.[side];if(check?.status==='blocked')p.append(el('p',`${side} 最近完整核验未通过：${check.error||'等待重试'}${check.sourceOffsetUs>0?`（领先 ${Math.ceil(check.sourceOffsetUs/1000)} ms）`:''}`,'network-error'));
     if(check?.status==='superseded')kv(p,`${side} 完整快照核验`,'已保留较新盘口；该次快照未采纳','muted');
     if(!b){kv(p,`${side} 当前盘口有效性`,'等待完整盘口','warning');return;}
@@ -49,7 +50,7 @@ function renderFeed(){
     kv(p,`${side} 最近采纳 / 完整核验`,received<0?`本机时间跳变 ${Math.ceil(-received)} ms`:`${Math.round(received)} ms前${verified?` · 核验往返 ${Math.round(b.verification.rttUs/1000)} ms`:''}`,valid?'positive':'warning');
   });
   const samples=$('#clock-samples');samples.replaceChildren();if(!sync.samples?.length)empty(samples,'尚无校时样本，请开启公共行情后等待。');
-  for(const sample of sync.samples||[]){const box=el('div',undefined,'network-channel'),label=sample.source==='binance'?'Binance':'Polymarket';kv(box,label,({ok:'通过',skewed:'偏差过大',cached:'疑似缓存',slow:'请求过慢',clock_changed:'本机时间跳变',unavailable:'请求失败',invalid:'响应无效'})[sample.status]||'等待采样',sample.status==='ok'?'positive':'warning');if(sample.offsetUs!==undefined){const offset=sample.offsetUs/1000;kv(box,'服务端 − 本机',`${offset>=0?'+':''}${Math.round(offset)} ms（误差范围 ±${Math.ceil(sample.uncertaintyUs/1000)} ms）`);kv(box,'往返耗时 / 服务端精度',`${Math.round(sample.rttUs/1000)} ms / ${sample.precisionUs===1000000?'1秒':'1毫秒'}`);}if(sample.afterUs)kv(box,'本机采样时间',time(sample.afterUs));if(sample.cache?.ageSeconds!==undefined||sample.cache?.cacheStatus)kv(box,'响应缓存证据',`Age=${sample.cache.ageSeconds??'未提供'} / ${sample.cache.cacheStatus||'未提供'}`);samples.append(box);}
+  for(const sample of sync.samples||[]){const box=el('div',undefined,'network-channel'),label=sample.source==='binance'?'Binance':'Polymarket';kv(box,label,({ok:'通过',skewed:'测得原始偏差，等待合并校准',cached:'疑似缓存',slow:'请求过慢',clock_changed:'本机时间跳变',unavailable:'请求失败',invalid:'响应无效'})[sample.status]||'等待采样',sample.status==='ok'?'positive':'warning');if(sample.offsetUs!==undefined){const offset=sample.offsetUs/1000;kv(box,'服务端 − 本机',`${offset>=0?'+':''}${Math.round(offset)} ms（误差范围 ±${Math.ceil(sample.uncertaintyUs/1000)} ms）`);kv(box,'往返耗时 / 服务端精度',`${Math.round(sample.rttUs/1000)} ms / ${sample.precisionUs===1000000?'1秒':'1毫秒'}`);}if(sample.failureCode)kv(box,'请求失败类别',({timeout:'超时',proxy:'代理连接失败',connect:'无法连接',http:`HTTP ${sample.httpStatus||'错误'}`,format:'响应格式错误',unknown:'未分类网络错误'})[sample.failureCode]);if(sample.afterUs)kv(box,'本机采样时间',time(sample.afterUs));if(sample.cache?.ageSeconds!==undefined||sample.cache?.cacheStatus)kv(box,'响应缓存证据',`Age=${sample.cache.ageSeconds??'未提供'} / ${sample.cache.cacheStatus||'未提供'}`);samples.append(box);}
 
   kv(p,'真实费用参数',state.fee?`${state.fee.rate} × [p(1−p)]^${state.fee.exponent}`:'等待平台数据');
   const h=state.health||{},connected=h.binance?.status==='connected'&&h.polymarket_book?.status==='connected',failed=Object.values(h).some(v=>v.status==='reconnecting'||v.status==='blocked');

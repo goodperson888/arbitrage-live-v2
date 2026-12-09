@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "arbitrage-live-v2"
-version = "0.2.5"
+version = "0.2.6"
 description = "Independent strategy bundle execution host"
 requires-python = ">=3.11"
 dependencies = ["websockets>=15,<16", "httpx>=0.28,<0.29"]

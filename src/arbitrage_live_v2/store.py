@@ -55,6 +55,7 @@ class Store:
     """One writer per data directory; every state transition and event commits together."""
 
     def __init__(self, directory: Path):
+        self.clock = now_us
         self.directory = Path(directory).resolve()
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.lock = threading.RLock()
@@ -210,7 +211,7 @@ class Store:
         # Called inside a state transaction so a crash cannot separate money and evidence.
         row = self.db.execute("SELECT seq, hash FROM events ORDER BY seq DESC LIMIT 1").fetchone()
         seq, previous = (row[0] + 1, row[1]) if row else (1, "0" * 64)
-        at = now_us() if at_us is None else at_us
+        at = self.clock() if at_us is None else at_us
         body = canonical(details).decode()
         hashed = digest(dict(seq=seq, atUs=at, type=kind, details=details, previousHash=previous))
         self.db.execute("INSERT INTO events VALUES(?,?,?,?,?,?)", (seq, at, kind, body, previous, hashed))

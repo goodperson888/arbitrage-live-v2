@@ -28,6 +28,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from arbitrage_live_v2.common import canonical  # noqa: E402
 from arbitrage_live_v2.core import PortableCore  # noqa: E402
 from arbitrage_live_v2.book_freshness import POLICY_VERSION  # noqa: E402
+from arbitrage_live_v2.time_sync import POLICY_VERSION as CLOCK_POLICY_VERSION  # noqa: E402
 
 
 def archive_release(folder, output):
@@ -70,6 +71,8 @@ def smoke_test(executable, descriptor):
         raise RuntimeError("Frozen distribution core mismatch")
     if health.get("bookFreshnessPolicyVersion") != POLICY_VERSION:
         raise RuntimeError("Frozen distribution is missing the current book evidence policy")
+    if health.get("clockPolicyVersion") != CLOCK_POLICY_VERSION or health.get("automaticClockSelfCheck") is not True:
+        raise RuntimeError("Frozen distribution is missing automatic clock compensation")
     with tempfile.TemporaryDirectory(prefix="arb-v2-exe-smoke-") as temp:
         for attempt in range(2):
             process = subprocess.Popen(
@@ -187,6 +190,7 @@ def smoke_test(executable, descriptor):
         selfCheck=True, localHttp=True, uiResources=True, offline=True, realOrders=0, gracefulExit=True,
         networkSettings=True, restartPersistence=True, publicDiagnostics=True, bookFreshnessPolicyVersion=POLICY_VERSION,
         diagnosticAttachment=True, localDiagnosticFile=True, notepadTextEncoding="UTF-8 BOM CRLF", nativeBrowserDownload=browser_check,
+        clockPolicyVersion=CLOCK_POLICY_VERSION, automaticClockSelfCheck=health["automaticClockSelfCheck"],
     )
 
 

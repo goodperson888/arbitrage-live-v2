@@ -12,7 +12,6 @@ import time
 
 from . import __version__
 from .book_freshness import POLICY_VERSION, REASONS as BOOK_REASONS
-from .common import now_us
 from .time_sync import REASONS
 
 SAMPLE_INTS = ("beforeUs", "afterUs", "remoteUs", "precisionUs", "rttUs", "offsetUs",
@@ -68,15 +67,20 @@ def integer_fields(value, fields):
 
 def clock_view(value):
     result = integer_fields(value, ("atUs", "uncertaintyUs", "toleranceUs", "offsetLowerUs", "offsetUpperUs",
-                                    "estimatedOffsetUs", "measurementUncertaintyUs"))
+                                    "estimatedOffsetUs", "measurementUncertaintyUs", "policyVersion", "generation",
+                                    "localAtUs", "localErrorBoundUs", "compensationUs"))
     result["status"] = value.get("status") if value.get("status") in {"synced", "skewed", "unreliable", "unsynced", "expired"} else "unsynced"
     result["reason"] = value.get("reason") if value.get("reason") in REASONS else "unavailable"
+    result["applied"] = value.get("applied") is True
+    result["clockBasis"] = value.get("clockBasis") if value.get("clockBasis") in {"calibrated-utc", "local-unverified"} else "local-unverified"
     result["samples"] = []
     for raw in value.get("samples", [])[:2]:
         if raw.get("source") not in {"binance", "clob"}:
             continue
         item = dict(integer_fields(raw, SAMPLE_INTS), source=raw["source"],
                     status=raw.get("status") if raw.get("status") in REASONS else "invalid")
+        if raw.get("failureCode") in {"http", "timeout", "proxy", "connect", "format", "unknown"}:
+            item["failureCode"] = raw["failureCode"]
         cache = raw.get("cache", {})
         item["cache"] = integer_fields(cache, ("dateUs", "ageSeconds"))
         if cache.get("cacheStatus") in {"HIT", "MISS", "DYNAMIC", "BYPASS", "EXPIRED", "REVALIDATED", "STALE", "UPDATING"}:
@@ -88,7 +92,7 @@ def clock_view(value):
 
 def report(engine):
     # Do not call engine.state(), any account transport, or export audit events.
-    snap, now = engine.feed.snapshot(), now_us()
+    snap, now = engine.feed.snapshot(), engine.clock()
     clock = snap["feed"].get("timeSync", {})
     channels = {}
     for key in ("clock_sync", "binance", "polymarket_book", "polymarket_settlement", "polymarket_fee"):
@@ -98,7 +102,7 @@ def report(engine):
     books = {}
     for side in ("UP", "DOWN"):
         raw = snap.get("books", {}).get(side, {})
-        books[side] = integer_fields(raw, ("sourceUs", "receivedUs", "clockUncertaintyUs", "rawSourceUs", "rawReceivedUs"))
+        books[side] = integer_fields(raw, ("sourceUs", "receivedUs", "clockUncertaintyUs", "rawSourceUs", "rawReceivedUs", "localReceivedUs", "clockGeneration"))
         books[side]["freshnessSource"] = "clob_rest_snapshot" if raw.get("freshnessSource") == "clob_rest_snapshot" else "market_stream"
         proof = raw.get("verification")
         if isinstance(proof, dict):

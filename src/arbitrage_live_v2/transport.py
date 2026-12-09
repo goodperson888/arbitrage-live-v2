@@ -31,10 +31,11 @@ class VenueTransport:
 
     CREDENTIALS = ("PRIVATE_KEY", "API_KEY", "API_SECRET", "API_PASSPHRASE", "WALLET")
 
-    def __init__(self, environ=None, client=None, *, proxy=None):
+    def __init__(self, environ=None, client=None, *, proxy=None, clock=None):
         source = os.environ if environ is None else environ
         self.environ = {"ARB_V2_" + k: source.get("ARB_V2_" + k, "") for k in self.CREDENTIALS}
         self.proxy = proxy
+        self.clock, self._clock_injected = clock or now_us, clock is not None
         self.client = client
         self.connected = client is not None
         self.prepared = {}
@@ -104,6 +105,10 @@ class VenueTransport:
             )
             transport._client = replacement
             previous.close()
+        if self._clock_injected:
+            from .sdk_clock import install
+
+            install(client, self.clock)
 
     def connect(self):
         if self.connected:
@@ -145,7 +150,7 @@ class VenueTransport:
         return dict(
             balance=str(D(balance.balance) / 1000000),
             allowance=str(D(allowance) / 1000000),
-            atUs=now_us(),
+            atUs=self.clock(),
             status="已核对",
         )
 
@@ -188,7 +193,7 @@ class VenueTransport:
             signer=str(signed.signer),
             makerAmount=str(signed.maker_amount),
             takerAmount=str(signed.taker_amount),
-            createdUs=now_us(),
+            createdUs=self.clock(),
         )
 
     def submit(self, order):

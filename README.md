@@ -4,7 +4,7 @@
 
 Windows免安装包通过仓库 **Actions → Build Windows (manual) → Run workflow** 手动生成，下载产物后完整解压并运行`Start-Observe.cmd`。无需安装Python。推送、PR或标签不会自动打包。具体步骤见[Windows手动打包](docs/windows-build.md)。
 
-当前版本 **0.2.5** 修正校时计算遗漏已测偏差的问题：本机时间误差上界同时计入偏差和测量误差，仍限制在500ms以内，保留原2秒新鲜度规则。页面直接显示偏差和Windows时间设置入口。诊断改为程序直接保存UTF-8 BOM文本、回读校验并可用记事本打开；浏览器JSON下载和复制文本保留为备用。详见[校时与本机报告验收](docs/clock-offset-local-report-acceptance-2026-12-08.md)、[盘口核验规则](docs/book-freshness.md)及[Windows手动打包](docs/windows-build.md)。
+当前版本 **0.2.6** 新增应用内部自动时间补偿：双源时间证据一致时，补偿本机稳定偏差并用单调时钟推进，不修改Windows时间，正常情况下无需反复手动同步。盘口、K线、市场切换、风控和固定SDK认证/签名使用同一时间基准；补偿后误差仍限制500ms，校时失败、证据过期和原2秒新鲜度规则继续拦截。诊断直接保存本机文本并可用记事本打开。详见[自动时间补偿验收](docs/automatic-clock-acceptance-2026-12-09.md)、[盘口核验规则](docs/book-freshness.md)及[Windows手动打包](docs/windows-build.md)。
 
 [下载Windows最新版（固定链接）](https://github.com/goodperson888/arbitrage-live-v2/releases/latest/download/arbitrage-live-v2-windows-x64.zip)；[本地代理配置与排障](docs/network-settings.md)、[0.2.3静止盘口发行验收](docs/book-release-acceptance-2026-12-08.md)及[0.2.2校时与固定下载验收](docs/clock-release-acceptance-2026-12-08.md)。0.2.0构建记录保留在[Windows发行验收](docs/windows-acceptance-2026-12-08.md)。
 

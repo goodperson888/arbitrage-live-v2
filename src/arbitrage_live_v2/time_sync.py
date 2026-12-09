@@ -10,16 +10,19 @@ from .common import now_us
 
 TOLERANCE_US = 500_000
 MAX_RTT_US = 1_000_000
+POLICY_VERSION = 2
+MAX_OFFSET_US = 300_000_000
 REASONS = {
-    "ok": "公开校时通过",
+    "ok": "应用自动校时通过；已在应用内补偿偏差，无需手动同步Windows",
     "skewed": "公开时间与本机不一致；请先同步系统时间，若仍失败请下载诊断文件",
     "cached": "校时响应带有缓存命中或过期迹象，请更换代理节点后重试并下载诊断文件",
     "slow": "校时请求耗时过长，无法可靠确认时钟，请检查网络或代理节点",
     "clock_changed": "采样期间系统时间发生跳变，等待下一次校时",
     "unavailable": "公开校时请求失败，等待重试；持续失败请下载诊断文件",
     "invalid": "公开校时响应格式无效，等待重试",
-    "uncertain": "本机时间误差的可确认上界超过500ms；请在Windows时间设置中立即同步，再等待下一次校时",
+    "uncertain": "补偿后时间误差超过500ms，等待更可靠的公开校时；请检查网络或代理连接",
     "disagree": "两个公开时钟的测量区间不相容，等待重新采样；禁止新增交易",
+    "offset_limit": "本机偏差超过自动补偿的5分钟范围；请先在Windows时间设置中同步一次",
 }
 
 
@@ -49,7 +52,8 @@ async def sample(http, source, url, *, wall=now_us, monotonic_ns=time.monotonic_
         # not a cache-busting query string. Neither endpoint needs authentication.
         response = await http.get(url, headers={"Cache-Control": "no-cache, no-store", "Pragma": "no-cache"})
         after = wall()
-        elapsed = max(0, (monotonic_ns() - mono) // 1000)
+        after_mono = monotonic_ns()
+        elapsed = max(0, (after_mono - mono) // 1000)
         response.raise_for_status()
         raw = response.json()
         remote = raw["serverTime"] if source == "binance" else raw
@@ -72,7 +76,8 @@ async def sample(http, source, url, *, wall=now_us, monotonic_ns=time.monotonic_
         return dict(source=source, status=reason, beforeUs=before, afterUs=after,
                     remoteUs=remote, precisionUs=unit, rttUs=elapsed, offsetUs=offset,
                     offsetLowerUs=lower, offsetUpperUs=upper,
-                    uncertaintyUs=max(0, (upper - lower + 1) // 2), cache=evidence)
+                    uncertaintyUs=max(0, (upper - lower + 1) // 2), cache=evidence,
+                    _afterMonoNs=after_mono)
     except asyncio.CancelledError:
         raise
     except Exception as exc:
@@ -82,6 +87,10 @@ async def sample(http, source, url, *, wall=now_us, monotonic_ns=time.monotonic_
         status = getattr(getattr(exc, "response", None), "status_code", None)
         if type(status) is int:
             value["httpStatus"] = status
+        name = type(exc).__name__
+        value["failureCode"] = ("http" if type(status) is int else "timeout" if isinstance(exc, TimeoutError) or "Timeout" in name
+                                else "proxy" if name == "ProxyError" else "connect" if name == "ConnectError" or isinstance(exc, OSError)
+                                else "format" if value["status"] == "invalid" else "unknown")
         return value
 
 
@@ -90,22 +99,26 @@ def evaluate(samples, *, at_us):
     reason = next((v for v in ("unavailable", "invalid", "clock_changed", "cached", "slow", "skewed") if v in statuses), "ok")
     if len(samples) != 2 or {s["source"] for s in samples} != {"binance", "clob"}:
         reason = "unavailable"
-    # Each interval measures remote-minus-local, rather than an error around zero.
-    # The RTT half-width alone omits a measured 400ms local clock offset. Use the
-    # compatible interval from both independent sources, anchored at local zero.
+    # Keep raw local skew separate from residual uncertainty after compensation.
+    # Neither a lone public clock nor disagreeing/cached/slow samples qualify.
     bounds = {}
     if len(samples) == 2 and all(s["status"] in {"ok", "skewed"} for s in samples):
         lower = max(s["offsetLowerUs"] for s in samples)
         upper = min(s["offsetUpperUs"] for s in samples)
         bounds = dict(offsetLowerUs=lower, offsetUpperUs=upper, estimatedOffsetUs=(lower+upper)//2,
                       measurementUncertaintyUs=max(0, (upper-lower+1)//2))
-        if lower > upper and reason == "ok":
+        if lower > upper:
             reason = "disagree"
-        elif max(abs(lower), abs(upper)) > TOLERANCE_US and reason == "ok":
+        elif max(abs(lower), abs(upper)) > MAX_OFFSET_US:
+            reason = "offset_limit"
+        elif bounds["measurementUncertaintyUs"] > TOLERANCE_US:
             reason = "uncertain"
-    error_bound = max(abs(bounds["offsetLowerUs"]), abs(bounds["offsetUpperUs"])) if bounds else 1_000_000
-    return dict(status="synced" if reason == "ok" else "skewed" if reason == "skewed" else "unreliable",
+        else:
+            reason = "ok"
+    local_bound = max(abs(bounds["offsetLowerUs"]), abs(bounds["offsetUpperUs"])) if bounds else 1_000_000
+    error_bound = bounds["measurementUncertaintyUs"] if bounds and reason == "ok" else 1_000_000
+    return dict(status="synced" if reason == "ok" else "unreliable",
                 reason=reason, detail=REASONS[reason], atUs=at_us,
-                offsetConvention="remote-minus-local", toleranceUs=TOLERANCE_US,
+                policyVersion=POLICY_VERSION, offsetConvention="remote-minus-local", toleranceUs=TOLERANCE_US,
                 offsetsUs=[s.get("offsetUs") for s in samples], samples=samples,
-                uncertaintyUs=error_bound, **bounds)
+                localErrorBoundUs=local_bound, uncertaintyUs=error_bound, **bounds)

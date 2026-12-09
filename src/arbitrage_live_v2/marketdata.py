@@ -7,7 +7,8 @@ import threading
 import time
 from copy import deepcopy
 
-from .common import Rejected, dec, now_us
+from .common import Rejected, dec
+from .application_clock import ApplicationClock
 from .book_freshness import REASONS as BOOK_REASONS, VERIFY_INTERVAL_SECONDS, decision_book, snapshot_proof
 from .network import connection_error
 from .pricing import parse_fee
@@ -136,9 +137,10 @@ def official_resolution(raw, market, received):
 
 
 class Feed:
-    def __init__(self, core, store, *, proxy=None):
+    def __init__(self, core, store, *, proxy=None, time_basis=None):
         self.core, self.store, self.proxy = core, store, proxy
         self.lock = threading.RLock()
+        self.time_basis = time_basis or ApplicationClock()
         self.market, self.books, self.spot, self.opens, self.fee = None, {}, None, {}, None
         self.labels, self.health = {}, {}
         self.book_revisions, self.book_checks = {}, {}
@@ -147,15 +149,16 @@ class Feed:
         self.running = False
         self.stop_event = None
 
+    def now_us(self):
+        return self.time_basis.now_us()
+
     def snapshot(self, now=None):
-        now = now_us() if now is None else now
+        now = self.now_us() if now is None else now
         with self.lock:
-            clock = dict(self.clock)
-            if clock["atUs"] and not 0 <= now - clock["atUs"] <= 45000000:
-                clock["status"] = "expired"
+            clock = self.time_basis.view(self.clock, at_us=now)
             health = deepcopy(self.health)
-            if clock["status"] == "expired":
-                health["clock_sync"] = dict(status="blocked", atUs=clock["atUs"], error="校时证据已过期，等待重新采样；禁止新增交易")
+            if clock["status"] not in {"synced", "unsynced"}:
+                health["clock_sync"] = dict(status="blocked", atUs=clock["atUs"], error=clock.get("detail", "等待可靠的应用自动校时"))
             return deepcopy(
                 dict(
                     market=self.market,
@@ -175,7 +178,7 @@ class Feed:
             )
 
     def book_event(self, raw, received=None, *, receipt_kind="market_stream"):
-        received = now_us() if received is None else received
+        received = self.now_us() if received is None else received
         items = raw if isinstance(raw, list) else [raw]
         with self.lock:
             if not self.market:
@@ -218,6 +221,8 @@ class Feed:
                         asks=sorted(asks.items(), key=lambda x: dec(x[0])),
                         sourceUs=source,
                         receivedUs=received,
+                        localReceivedUs=self.time_basis.wall(),
+                        clockGeneration=self.time_basis.generation,
                         clockUncertaintyUs=self.clock["uncertaintyUs"],
                         tokenId=token,
                         minOrderSize=event.get("min_order_size", (old or {}).get("minOrderSize")),
@@ -243,14 +248,14 @@ class Feed:
         while not self.stop_event.is_set():
             try:
                 with self.lock:
-                    self.health[name] = dict(status="connecting", atUs=now_us())
+                    self.health[name] = dict(status="connecting", atUs=self.now_us())
                 await job()
                 delay = 1
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 with self.lock:
-                    self.health[name] = dict(status="reconnecting", error=connection_error(exc, self.proxy), atUs=now_us())
+                    self.health[name] = dict(status="reconnecting", error=connection_error(exc, self.proxy), atUs=self.now_us())
                     if name == "polymarket_book":
                         self.books = {}
                 await asyncio.sleep(delay)
@@ -258,11 +263,17 @@ class Feed:
 
     async def _clock(self):
         samples = await asyncio.gather(
-            sample(self.http, "binance", BINANCE + "/api/v3/time"),
-            sample(self.http, "clob", CLOB + "/time"),
+            sample(self.http, "binance", BINANCE + "/api/v3/time", wall=self.time_basis.wall, monotonic_ns=self.time_basis.monotonic_ns),
+            sample(self.http, "clob", CLOB + "/time", wall=self.time_basis.wall, monotonic_ns=self.time_basis.monotonic_ns),
         )
-        clock = evaluate(samples, at_us=now_us())
+        measurement = evaluate(samples, at_us=self.time_basis.wall())
         with self.lock:
+            previous = self.time_basis.generation
+            clock = self.time_basis.calibrate(measurement)
+            if clock["generation"] != previous:
+                self.market, self.books, self.spot, self.opens, self.fee = None, {}, None, {}, None
+                self.book_revisions, self.book_checks = {}, {}
+                self.features = Features(self.core) if not self.core.error else None
             clock["history"] = (self.clock.get("history", []) + [deepcopy(clock)])[-12:]
             self.clock = clock
             self.health["clock_sync"] = dict(status="ready" if self.clock["status"] == "synced" else "blocked",
@@ -272,13 +283,16 @@ class Feed:
     async def _bootstrap(self):
         if not self.features:
             return
+        generation = self.time_basis.generation
         # Sequential prefix construction avoids concurrent REST / WS seed races.
         for tf, interval in ((1, "1m"), (5, "5m"), (15, "15m"), (60, "1h")):
             rows = await self.get(
                 BINANCE + "/api/v3/klines", dict(symbol="BTCUSDT", interval=interval, limit=500)
             )
-            received = now_us()
+            received = self.now_us()
             with self.lock:
+                if generation != self.time_basis.generation:
+                    return
                 for row in rows:
                     bar = dict(
                         openUs=int(row[0]) * 1000,
@@ -300,15 +314,30 @@ class Feed:
     async def _binance(self):
         from websockets.asyncio.client import connect
 
+        generation = self.time_basis.generation
         await self._bootstrap()
+        if generation != self.time_basis.generation:
+            return
         url = "wss://stream.binance.com:9443/stream?streams=btcusdt@trade/btcusdt@kline_1m"
         async with connect(url, proxy=self.proxy, ping_interval=20, close_timeout=3) as ws:
             with self.lock:
-                self.health["binance"] = dict(status="connected", atUs=now_us())
-            while not self.stop_event.is_set():
+                self.health["binance"] = dict(status="connected", atUs=self.now_us())
+            while not self.stop_event.is_set() and generation == self.time_basis.generation:
                 payload = json.loads(await asyncio.wait_for(ws.recv(), timeout=10))["data"]
-                received = now_us()
+                if payload["e"] == "kline" and payload["k"]["x"] is True:
+                    # A calibrated midpoint can lag real UTC within its error bound.
+                    # Wait for the real application clock; never invent a receipt time
+                    # or admit a candle before this clock reaches its close boundary.
+                    wait = (int(payload["k"]["T"])+1)*1000-self.now_us()
+                    if wait > 0:
+                        evidence = self.time_basis.view(self.clock)
+                        if evidence["status"] != "synced" or wait > evidence["uncertaintyUs"]:
+                            raise Rejected("已收盘K线时间超出应用时钟误差范围，等待重新核验")
+                        await asyncio.sleep(wait/1_000_000+.001)
+                received = self.now_us()
                 with self.lock:
+                    if generation != self.time_basis.generation:
+                        return
                     if payload["e"] == "trade":
                         source = int(payload["T"]) * 1000
                         if self.spot is None or source >= self.spot["sourceUs"]:
@@ -316,6 +345,8 @@ class Feed:
                                 price=float(dec(payload["p"], minimum="0.01")),
                                 sourceUs=source,
                                 receivedUs=received,
+                                localReceivedUs=self.time_basis.wall(),
+                                clockGeneration=self.time_basis.generation,
                                 clockUncertaintyUs=self.clock["uncertaintyUs"],
                             )
                     elif payload["e"] == "kline":
@@ -341,15 +372,18 @@ class Feed:
     async def _polymarket(self):
         from websockets.asyncio.client import connect
 
-        start = now_us() // ROUND * ROUND
+        generation = self.time_basis.generation
+        start = self.now_us() // ROUND * ROUND
         raw = await self.get(GAMMA + "/markets/slug/" + f"btc-updown-5m-{start // 1000000}")
         market = normalize_market(raw, start)
         fee_raw = await self.get(CLOB + "/clob-markets/" + market["conditionId"])
-        fee = parse_fee(fee_raw, received_us=now_us())
+        fee = parse_fee(fee_raw, received_us=self.now_us())
         with self.lock:
+            if generation != self.time_basis.generation:
+                return
             self.market, self.books, self.fee = market, {}, fee
             self.book_revisions, self.book_checks = {}, {}
-            self.health["polymarket_fee"] = dict(status="ready", atUs=now_us())
+            self.health["polymarket_fee"] = dict(status="ready", atUs=self.now_us())
         url = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
         async with connect(url, proxy=self.proxy, ping_interval=None, close_timeout=3) as ws:
             await ws.send(
@@ -362,27 +396,27 @@ class Feed:
                 )
             )
             with self.lock:
-                self.health["polymarket_book"] = dict(status="connected", atUs=now_us())
-            last_ping, last_fee, last_message = now_us(), now_us(), now_us()
+                self.health["polymarket_book"] = dict(status="connected", atUs=self.now_us())
+            last_ping, last_fee, last_message = self.now_us(), self.now_us(), self.now_us()
             workers = [asyncio.create_task(self._verify_books(market)), asyncio.create_task(self._refresh_fees(market, last_fee))]
             try:
-                while now_us() < market["endUs"] and not self.stop_event.is_set():
+                while self.now_us() < market["endUs"] and not self.stop_event.is_set() and self.market is market:
                     try:
                         data = await asyncio.wait_for(ws.recv(), timeout=1)
-                        last_message = now_us()
+                        last_message = self.now_us()
                         with self.lock:
                             self.health["polymarket_book"]["lastMessageUs"] = last_message
                             if data == "PONG":
                                 self.health["polymarket_book"]["lastPongUs"] = last_message
-                        if data not in ("PONG", "PING"):
+                        if data not in ("PONG", "PING") and generation == self.time_basis.generation:
                             self.book_event(json.loads(data))
                     except asyncio.TimeoutError:
                         pass
-                    if now_us() - last_message > 12000000:
+                    if self.now_us() - last_message > 12000000:
                         raise Rejected("盘口流心跳超时，需要重新建立完整盘口")
-                    if now_us() - last_ping >= 5000000:
+                    if self.now_us() - last_ping >= 5000000:
                         await ws.send("PING")
-                        last_ping = now_us()
+                        last_ping = self.now_us()
             finally:
                 for worker in workers:
                     worker.cancel()
@@ -397,19 +431,19 @@ class Feed:
                 return
             old = self.books.get(side)
             confirmed = self.book_checks.get(side, {}).get("lastConfirmedUs", 0)
-            if old and 0 <= now_us() - old["sourceUs"] < 750000 and 0 <= now_us() - old["receivedUs"] < 750000 and now_us() - confirmed < 15000000:
+            if old and 0 <= self.now_us() - old["sourceUs"] < 750000 and 0 <= self.now_us() - old["receivedUs"] < 750000 and self.now_us() - confirmed < 15000000:
                 return  # A genuinely new source event already supplies evidence.
             revision = self.book_revisions.get(side, 0)
-        before, mono = now_us(), time.monotonic_ns()
+        before, mono = self.now_us(), time.monotonic_ns()
         try:
             response = await asyncio.wait_for(self.http.get(CLOB + "/book", params=dict(token_id=token),
                 headers={"Cache-Control": "no-cache, no-store", "Pragma": "no-cache"}), timeout=1.2)
-            after, elapsed = now_us(), (time.monotonic_ns() - mono) // 1000
+            after, elapsed = self.now_us(), (time.monotonic_ns() - mono) // 1000
             response.raise_for_status()
             raw = response.json()
             with self.lock:
                 proof = snapshot_proof(raw, response.headers, market=market, token=token,
-                                       before_us=before, after_us=after, elapsed_us=elapsed, clock=self.clock)
+                                       before_us=before, after_us=after, elapsed_us=elapsed, clock=self.time_basis.view(self.clock, at_us=after))
                 if self.market is not market or self.stop_event.is_set():
                     return
                 current = self.books.get(side)
@@ -435,30 +469,32 @@ class Feed:
                     code = getattr(exc, "reason_code", "shape" if isinstance(exc, (Rejected, ValueError, KeyError, TypeError)) else "request")
                     message = BOOK_REASONS.get(code, BOOK_REASONS["shape"]) if isinstance(exc, (Rejected, ValueError, KeyError, TypeError)) else connection_error(exc, self.proxy)
                     timing = exc.timing if hasattr(exc, "timing") else {}
-                    self.book_checks[side] = dict(status="blocked", atUs=now_us(), lastConfirmedUs=confirmed,
+                    self.book_checks[side] = dict(status="blocked", atUs=self.now_us(), lastConfirmedUs=confirmed,
                                                  reasonCode=code, error=message, **timing)
 
     async def _verify_books(self, market):
-        while now_us() < market["endUs"] and not self.stop_event.is_set():
+        while self.now_us() < market["endUs"] and not self.stop_event.is_set() and self.market is market:
             await asyncio.gather(*(self._refresh_book(market, side) for side in ("UP", "DOWN")))
             await asyncio.sleep(VERIFY_INTERVAL_SECONDS)
 
     async def _refresh_fees(self, market, last):
-        while now_us() < market["endUs"] and not self.stop_event.is_set():
+        while self.now_us() < market["endUs"] and not self.stop_event.is_set() and self.market is market:
             await asyncio.sleep(1)
-            if now_us() - last < 15000000:
+            if self.now_us() - last < 15000000:
                 continue
             try:
                 raw = await self.get(CLOB + "/clob-markets/" + market["conditionId"])
                 with self.lock:
-                    self.fee = parse_fee(raw, received_us=now_us())
-                    self.health["polymarket_fee"] = dict(status="ready", atUs=now_us())
-                last = now_us()
+                    if self.market is not market:
+                        return
+                    self.fee = parse_fee(raw, received_us=self.now_us())
+                    self.health["polymarket_fee"] = dict(status="ready", atUs=self.now_us())
+                last = self.now_us()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 with self.lock:
-                    self.health["polymarket_fee"] = dict(status="blocked", atUs=now_us(), error=connection_error(exc, self.proxy))
+                    self.health["polymarket_fee"] = dict(status="blocked", atUs=self.now_us(), error=connection_error(exc, self.proxy))
                 await asyncio.sleep(2)
 
     async def _settlements(self):
@@ -467,16 +503,16 @@ class Feed:
             p["market"]["marketId"]: p["market"] for p in state["positions"].values() if p["status"] == "OPEN"
         }
         for market in held.values():
-            if now_us() < market["endUs"]:
+            if self.now_us() < market["endUs"]:
                 continue
             raw = await self.get(CLOB + "/markets/" + market["conditionId"])
-            label = official_resolution(raw, market, now_us())
+            label = official_resolution(raw, market, self.now_us())
             if label:
                 with self.lock:
                     self.labels[market["marketId"]] = label
                     self.labels = dict(list(self.labels.items())[-100:])
         with self.lock:
-            self.health["polymarket_settlement"] = dict(status="ready", atUs=now_us())
+            self.health["polymarket_settlement"] = dict(status="ready", atUs=self.now_us())
         await asyncio.sleep(5)
 
     async def run(self):

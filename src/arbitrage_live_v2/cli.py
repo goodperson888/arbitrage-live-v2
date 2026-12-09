@@ -6,9 +6,10 @@ import os
 import signal
 import sys
 import threading
+import time
 from pathlib import Path
 
-from .common import now_us, safe_error
+from .common import safe_error
 from .core import PortableCore
 from .engine import Engine, UNRESOLVED
 from .marketdata import Feed
@@ -40,7 +41,7 @@ class Worker:
                 try:
                     self.engine.tick()
                     self.engine.error = None
-                    now = now_us()
+                    now = time.monotonic_ns() // 1000
                     state = self.engine.store.read()
                     if self.engine.transport.connected and now - last_wallet > 5000000:
                         self.engine.enqueue("wallet")
@@ -108,7 +109,7 @@ def main(argv=None):
     args.proxy = network_profile["proxyUrl"]
     core = PortableCore(args.core_dir)
     feed = Feed(core, store, proxy=args.proxy)
-    engine = Engine(store, core, feed, transport=VenueTransport(proxy=args.proxy), allow_live=args.allow_live)
+    engine = Engine(store, core, feed, transport=VenueTransport(proxy=args.proxy, clock=feed.now_us), allow_live=args.allow_live)
     engine.network_settings = NetworkSettings(store, network_profile, network_source, args.network)
     server = make_server(engine, port=args.port)
     worker = Worker(engine, feed, network=args.network)

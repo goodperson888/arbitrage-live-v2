@@ -75,10 +75,12 @@ def finish_chain(account, reason):
 
 
 class Engine:
-    def __init__(self, store, core, feed, *, transport=None, allow_live=False, clock=now_us):
+    def __init__(self, store, core, feed, *, transport=None, allow_live=False, clock=None):
         self.store, self.core, self.feed = store, core, feed
         self.transport = transport or DisabledTransport()
-        self.allow_live, self.clock = allow_live, clock
+        self.allow_live, self.clock = allow_live, clock or getattr(feed, "now_us", now_us)
+        self.store.clock = lambda: self.clock()
+        self._clock_generation = None
         self.live_enabled = False  # Never persisted; restart cannot silently re-enable trading.
         self.network_settings = None
         self.session = uuid4().hex
@@ -335,6 +337,9 @@ class Engine:
         if not market or not market["startUs"] <= now < market["endUs"]:
             issues.append("没有当前BTC五分钟市场")
         clock = snap["feed"].get("timeSync", {})
+        basis = getattr(self.feed, "time_basis", None)
+        if basis and clock.get("generation", 0) != basis.generation:
+            issues.append("应用时间基准已更新，等待同一基准的新快照")
         if clock.get("status") != "synced" or int(clock.get("uncertaintyUs", 1000001)) > cfg["maxClockUs"]:
             issues.append("校时未就绪或不确定度过大")
         if not all(fresh(snap["books"].get(s), now, cfg["maxBookAgeUs"]) for s in ("UP", "DOWN")):
@@ -389,6 +394,19 @@ class Engine:
         dispatch = []
         with self.lock, self.store.transaction() as state:
             self._settle(state, snap.get("labels", {}), now)
+            generation = snap["feed"].get("timeSync", {}).get("generation", 0)
+            if generation and generation != self._clock_generation:
+                previous = self._clock_generation
+                self._clock_generation = generation
+                state["probes"], state["trail"] = {}, []
+                state["grid"] = None
+                if previous is not None:
+                    self.live_enabled = False
+                self.store.event("APPLICATION_CLOCK_ANCHORED", at_us=now, generation=generation,
+                                 previousGeneration=previous, returnedToObserve=previous is not None,
+                                 clockBasis="calibrated-utc", policyVersion=2,
+                                 compensationUs=snap["feed"]["timeSync"].get("compensationUs"),
+                                 uncertaintyUs=snap["feed"]["timeSync"].get("uncertaintyUs"))
             try:
                 self.core.require()
             except Rejected as exc:
@@ -576,6 +594,7 @@ class Engine:
             confirmedQuantity="0",
             configHash=inst["configHash"],
             session=self.session,
+            clockGeneration=snap["feed"].get("timeSync", {}).get("generation", 0),
         )
         order.update(link(pending))
         if pending.get("comparisonEvidence") is not None:
@@ -625,6 +644,8 @@ class Engine:
         issues = self._gates(state, inst, snap, now, budget=dec(order["budget"]), order_id=order["id"])
         if not self.live_enabled or state["active"] != inst["id"] or order["session"] != self.session:
             issues.append("实盘授权已撤销或策略已切换")
+        if order.get("clockGeneration", 0) != snap["feed"].get("timeSync", {}).get("generation", 0):
+            issues.append("应用时间基准已重新校准；旧订单意图失效，等待新行情与新机会")
         market = snap.get("market")
         if (not market or market["marketId"] != order["market"]["marketId"]
                 or market["conditionId"] != order["market"]["conditionId"]
@@ -971,7 +992,7 @@ class Engine:
         inst = state["instances"].get(state["active"])
         issues = self._gates(state, inst, snap, now, budget=self._budget(inst)) if inst else ["未激活策略"]
         return dict(
-            version="0.2.5",
+            version="0.2.6",
             network=self.network_settings.snapshot() if self.network_settings else None,
             session=self.session,
             liveEnabled=self.live_enabled,
