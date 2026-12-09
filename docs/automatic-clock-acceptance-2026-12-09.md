@@ -40,3 +40,15 @@
 真实Playwright浏览器已验证：629ms偏差显示“已自动补偿”，102ms剩余误差，手动同步提示隐藏；390px页面无横向溢出。诊断预览JSON为2616字节，包含补偿和政策版本字段；本机文本2729字节保存并回读成功，浏览器实际下载JSON为2616字节且字段一致。Windows实际构建结果、提交和校验值以本页后续发行记录、包内manifest验证字段及Release说明为准。包名与固定latest下载链接保留；仅`workflow_dispatch`触发打包。
 
 以上为离线、合成行情、Mock传输和本机HTTP验收。未读取用户密钥、连接用户账户、发真实订单或链上操作；没有证明用户电脑代理稳定、平台实际接受认证/订单、费用账单或真实撮合成功。时间补偿不能修复网络故障；公开时间证据不可靠时继续等待，不能绕过门控。
+
+
+## Windows正式发行结果
+
+v0.2.6于北京时间2026-12-09 22:16:23发布，最终提交及标签为`32255cb12f9d2602056129f7d77fdb4c1e3e3931`。手动Actions运行`48320431272`成功，Artifact ID为`16292648630`。Windows实际日志244项通过、1项邻接纸上端测试跳过，Ruff通过。
+
+下载的真实Windows ZIP共23,084,153字节，469项manifest内容全部逐文件SHA-256核对，提交、0.2.6版本和共享核心哈希均匹配。EXE验证字段确认时间政策2、自动补偿自检、本机HTTP与UI资源、代理保存/重启、观察默认值、UTF-8 BOM CRLF诊断回读、正常停机及Edge实际1657字节下载均通过；`realOrders=0`。
+
+- Windows ZIP SHA-256：`2130c3694fadd25169aacc71b59db516c6f3e88f4df436c4d4adc0c0cc35fbdd`。
+- 源码ZIP共181,280字节、56项内容，SHA-256：`65477684c4798e2ac5f191b276ca7ceb6c819fa0ed3be5b805610f91a3f3191c`。源码隔离构建与stdlib核心验证通过。
+- [固定Windows下载](https://github.com/goodperson888/arbitrage-live-v2/releases/latest/download/arbitrage-live-v2-windows-x64.zip)及其`.sha256`均匿名HTTP 200，重定向确认为v0.2.6，完整公开下载哈希一致。
+- [正式Release](https://github.com/goodperson888/arbitrage-live-v2/releases/tag/v0.2.6)。压缩包与内部目录名保持，覆盖升级保留原data；文档验收补记不重打包、不移动已验证标签。
