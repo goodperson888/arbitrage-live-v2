@@ -73,6 +73,38 @@ class PortableCore:
         self.require()
         return self.runtime.decide(*args, **kwargs)
 
+    def data_status(self, spec, market, feed, data, now, account=None):
+        """Inspect input availability using shared selectors, without judging a signal."""
+        self.require()
+        if not market:
+            return dict(ready=False, message="等待当前市场后核对策略数据")
+        signals = importlib.import_module("arb_research.portable_strategy.signals")
+        if spec["mode"] in {"window", "engulfing"}:
+            count = 2 if spec["mode"] == "engulfing" else spec["threshold"] + 1
+            bars = data.get("five", {})
+            window = (account or {}).get("window")
+            for offset in range(1, count + 1):
+                bar = bars.get(str(market["startUs"] - offset * signals.ROUND))
+                if (not window or now >= window["expiresUs"]) and (not bar or bar["receivedUs"] > now):
+                    return dict(ready=False, message=f"等待策略需要的最近{count}根已收盘五分钟K线")
+        else:
+            row = signals.trend_row(spec, data, now)
+            if row is None:
+                return dict(ready=False, message="等待新鲜已收盘指标；连接成功不代表预热完成")
+            if spec["mode"] == "C" and signals.trend_row(spec, data, now, timeframe=1) is None:
+                return dict(ready=False, message="等待新鲜一分钟已收盘指标")
+            if spec["mode"] not in {"P", "F", "S1", "C"}:
+                anchor = feed.get("opens", {}).get(str(market["startUs"]))
+                if not anchor or anchor["receivedUs"] > now:
+                    return dict(ready=False, message="等待本场精确开盘价；不以启动时价格代替")
+                if not row.get("atr") or row["atr"] <= 0:
+                    return dict(ready=False, message="等待ATR指标预热完成")
+        if spec.get("emaMinutes") and signals.row_at(
+            data.get("ema", {}).get(str(spec["emaMinutes"]), []), now
+        ) is None:
+            return dict(ready=False, message="等待EMA过滤所需的已收盘指标")
+        return dict(ready=True, message="策略需要的已收盘数据已具备；入场方向与信号仍由共享核心判断")
+
     @property
     def status(self):
         error = self.error
@@ -86,7 +118,7 @@ class PortableCore:
             error=error,
             path=str(self.directory) if self.directory else None,
             runtime=self.descriptor,
-            host="0.2.5",
+            host="0.2.8",
             contract="strategy_bundle_v1",
         )
 

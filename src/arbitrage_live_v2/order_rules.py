@@ -1,6 +1,6 @@
 """FAK BUY execution constraints, independent of the core's theoretical probe.
 
-Precision matches polymarket-client==0.21.0. Minimum shares come from the
+Precision matches polymarket-client==0.22.0. Minimum shares come from the
 CLOB book/market metadata, not Gamma's differently documented orderMinSize.
 """
 
@@ -30,7 +30,7 @@ def constraints(fee, book):
         minShares=str(dec(minimum, minimum="0.000001")),
         rate=fee["rate"],
         exponent=fee["exponent"],
-        source="CLOB book/clob-market min size（份额），固定SDK 0.21.0",
+        source="CLOB book/clob-market min size（份额），固定SDK 0.22.0",
     )
 
 

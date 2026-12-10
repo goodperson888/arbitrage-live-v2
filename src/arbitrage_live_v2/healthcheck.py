@@ -7,6 +7,7 @@ from .core import PortableCore
 from .book_freshness import POLICY_VERSION
 from .application_clock import ApplicationClock
 from .time_sync import POLICY_VERSION as CLOCK_POLICY_VERSION, evaluate
+from .readiness import VERSION as READINESS_VERSION
 
 
 def check():
@@ -31,7 +32,7 @@ def check():
 
     assert len(keccak256(b"V2 offline build check")) == 32
     sdk = version("polymarket-client")
-    if sdk != "0.21.0":
+    if sdk != "0.22.0":
         raise RuntimeError("Unexpected SDK version")
     clock = ApplicationClock(wall=lambda: 1_000_000_000, monotonic_ns=lambda: 0)
     samples = [dict(source=s,status="ok",offsetLowerUs=a,offsetUpperUs=b)
@@ -40,8 +41,10 @@ def check():
     if calibrated["status"] != "synced" or clock.now_us() != 1_000_629_000 or calibrated["uncertaintyUs"] != 102000:
         raise RuntimeError("Automatic application clock self-check failed")
     return dict(
-        application="arbitrage-live-v2", version="0.2.7", runtime=core.descriptor, sdk=sdk, offline=True,
+        application="arbitrage-live-v2", version="0.2.8", runtime=core.descriptor, sdk=sdk, offline=True,
         bookFreshnessPolicyVersion=POLICY_VERSION,
         clockPolicyVersion=CLOCK_POLICY_VERSION, automaticClockSelfCheck=True,
         credentialBootstrapPolicyVersion=1,
+        readinessPolicyVersion=READINESS_VERSION,
+        tradeReconciliationPolicyVersion=1,
     )

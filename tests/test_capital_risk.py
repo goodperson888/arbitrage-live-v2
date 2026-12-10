@@ -233,10 +233,12 @@ def test_theoretical_one_dollar_probe_is_separate_from_real_minimum(env):
 def test_fee_inclusive_one_dollar_can_be_rejected_without_raising_budget(env):
     activate(env, "martin11")
     env.engine.configure(dict(baseAmount=None))
-    for b in env.feed.value["books"].values():
-        b["minOrderSize"] = "2"
     env.engine.sync_wallet()
     env.engine.enable("开启真实交易")
+    # Constraints can change after enabling; the exact same preflight must run
+    # again without contaminating the core's theoretical 1U probe.
+    for b in env.feed.value["books"].values():
+        b["minOrderSize"] = "2"
     env.engine.tick(env.feed.value, NOW)
     drain(env.engine)
     s, i = current(env)

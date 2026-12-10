@@ -121,6 +121,10 @@ def smoke_test(executable, descriptor):
                     or state["positions"]
                     or any(state["credentialStatus"].values())
                     or state["feed"]["status"] != "offline"
+                    or state["readiness"]["version"] != 1
+                    or state["readiness"]["canEnable"]
+                    or state["readiness"]["conditionsPassed"]
+                    or state["readiness"]["status"] != "blocked"
                 ):
                     raise RuntimeError("Frozen app is not in the expected empty offline state")
                 network = state["network"]

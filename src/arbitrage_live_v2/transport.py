@@ -112,8 +112,8 @@ class VenueTransport:
             return
         if not all(self.credential_status().values()):
             raise Rejected("缺少 V2 本地凭据，请在页面填写或配置 ARB_V2 专用环境变量")
-        if importlib.metadata.version("polymarket-client") != "0.21.0":
-            raise Rejected("真实通道需要 polymarket-client==0.21.0")
+        if importlib.metadata.version("polymarket-client") != "0.22.0":
+            raise Rejected("真实通道需要 polymarket-client==0.22.0")
         from polymarket import ApiKeyCreds, SecureClient
 
         # validate_credentials=True can create/derive credentials when validation fails.
@@ -225,32 +225,27 @@ class VenueTransport:
             dec(remote.original_size) - dec(prepared["takerAmount"]) / 1000000
         ) > D("0.000001"):
             raise Rejected("远端订单的原始数量与签名意图不符")
+        from .trade_reconciliation import collect
+
+        executions, missing = collect(self.client, remote, order)
         trades = []
-        for trade_id in remote.associate_trades:
-            for t in self.client.list_account_trades(id=trade_id).iter_items():
-                if t.taker_order_id != order["remoteId"] or str(t.asset_id) != order["tokenId"]:
-                    raise Rejected("成交关联不一致")
-                rate = dec(t.fee_rate_bps, minimum=0, maximum=10000) / 10000
-                price, quantity = dec(t.price), dec(t.size)
-                fee = (quantity * fee_per_share(price, rate, dec(order["fee"]["exponent"]))).quantize(
-                    D("0.00001"), rounding=ROUND_HALF_UP
-                )
-                trades.append(
-                    dict(
-                        id=str(t.id),
-                        status=t.status,
-                        quantity=str(quantity),
-                        price=str(price),
-                        fee=str(fee),
-                        principal=str(quantity * price),
-                        transactionHash=t.transaction_hash,
-                    )
-                )
+        for t in executions:
+            rate = dec(t.fee_rate_bps, minimum=0, maximum=10000) / 10000
+            price, quantity = dec(t.price), dec(t.size)
+            fee = (quantity * fee_per_share(price, rate, dec(order["fee"]["exponent"]))).quantize(
+                D("0.00001"), rounding=ROUND_HALF_UP
+            )
+            trades.append(
+                dict(id=str(t.id), status=t.status, quantity=str(quantity), price=str(price),
+                     fee=str(fee), principal=str(quantity * price), transactionHash=t.transaction_hash)
+            )
         # Even a terminal matching-engine status waits for all associated chain executions.
-        pending = any(t["status"] not in {"CONFIRMED", "FAILED"} for t in trades)
+        pending = missing or any(t["status"] not in {"CONFIRMED", "FAILED"} for t in trades)
         settled = sum((dec(t["quantity"]) for t in trades), D(0))
         if dec(remote.size_matched) > settled:
             pending = True
+        if remote.status.upper() in {"MATCHED", "FILLED"} and not trades:
+            pending = True  # A matched status with no execution evidence cannot prove zero fill.
         terminal = remote.status.upper() in {"MATCHED", "FILLED", "CANCELED", "CANCELLED", "EXPIRED"}
         return dict(
             terminal=terminal and not pending,

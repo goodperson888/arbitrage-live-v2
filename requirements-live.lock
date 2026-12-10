@@ -23,7 +23,7 @@ hyperframe==6.1.0
 idna==3.21
 msgpack==1.2.4
 parsimonious==0.10.0
-polymarket-client==0.21.0
+polymarket-client==0.22.0
 pycryptodome==3.24.1
 pydantic==2.14.4
 pydantic_core==2.50.5

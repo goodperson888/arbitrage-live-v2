@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from decimal import Decimal as D
 from uuid import uuid4
 
-from . import accounting, capital, risk, order_rules
+from . import accounting, capital, risk, order_rules, readiness
 from .audit import ACCOUNT_FIELDS, decision_evidence, decision_id, evidence_copy, link, snapshot_evidence
 from .common import Rejected, canonical, dec, digest, now_us, safe_error
 from .core import run_config_hash
@@ -87,6 +87,7 @@ class Engine:
         self.lock = threading.RLock()
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="v2-orders")
         self.jobs, self.error = {}, None
+        self.worker_monitor = None
         from .account_setup import AccountSetup
 
         self.account_setup = AccountSetup(self)
@@ -339,47 +340,32 @@ class Engine:
             (dec(p["cost"]) for p in state["positions"].values() if p["status"] == "OPEN"), D(0)
         )
 
-    def _gates(self, state, inst, snap, now, *, budget, order_id=None):
-        issues, cfg = [], inst["config"]
-        if self.network_settings and self.network_settings.restart_required:
-            issues.append("本地代理配置已保存，请关闭当前应用后重新启动，使新配置生效")
-        if state["halted"]:
-            issues.append(state["halted"])
-        market = snap.get("market")
-        if not market or not market["startUs"] <= now < market["endUs"]:
-            issues.append("没有当前BTC五分钟市场")
-        clock = snap["feed"].get("timeSync", {})
+    def _execution_checks(self, state, inst, snap, now, *, budget, order_id=None):
+        core_status = self.core.status
+        data_status = dict(ready=False, message="共享核心或策略尚未就绪")
+        preview = []
+        if inst and core_status["ready"]:
+            spec = state["bundles"][inst["contentHash"]]["strategy"]["definition"]
+            data_status = self.core.data_status(spec, snap.get("market"), snap["feed"], snap["data"], now,
+                                                inst["account"])
+            preview = order_rules.preview(snap, now, budget, self.core.runtime.price_cap(spec),
+                                          inst["config"]["maxBookAgeUs"])
         basis = getattr(self.feed, "time_basis", None)
-        if basis and clock.get("generation", 0) != basis.generation:
-            issues.append("应用时间基准已更新，等待同一基准的新快照")
-        if clock.get("status") != "synced" or int(clock.get("uncertaintyUs", 1000001)) > cfg["maxClockUs"]:
-            issues.append("校时未就绪或不确定度过大")
-        if not all(fresh(snap["books"].get(s), now, cfg["maxBookAgeUs"]) for s in ("UP", "DOWN")):
-            issues.append("UP/DOWN缺少有效的新推送或完整盘口核验；静止盘口需核验后使用")
-        fee = snap.get("fee")
-        if not fee or not 0 <= now - fee["atUs"] <= 30000000:
-            issues.append("缺少新鲜真实费率")
-        bundle = state["bundles"][inst["contentHash"]]
-        if order_id and market:
-            spec = bundle["strategy"]["definition"]
-            if not spec["minRemaining"] <= (market["endUs"] - now) / 1000000 <= spec["maxRemaining"]:
-                issues.append("发送前已超出原策略入场时间范围")
-        if "binance_spot" in bundle["requiredData"]["feeds"] and not fresh(snap["feed"].get("spot"), now):
-            issues.append("币安Spot不新鲜")
-        wallet = state["wallet"]
-        if wallet["balance"] is None or wallet["allowance"] is None or not 0 <= now - wallet["atUs"] <= cfg["maxWalletAgeUs"]:
-            issues.append("可用余额尚未核对或已过期")
-        if wallet.get("externalOrders"):
-            issues.append("账户存在未纳入V2的外部订单")
-        if any(o["status"] in UNRESOLVED and o["id"] != order_id for o in state["orders"].values()):
-            issues.append("存在未决订单，先对账")
-        projection = risk.project(state, inst, now, budget, order_id=order_id)
-        issues.extend(i["message"] for i in projection["issues"])
-        if inst["account"]["failureStopped"]:
-            issues.append("11档已失败停止；没有第12笔，恢复仅供观察对账")
-        if not 0 <= inst["account"]["step"] < bundle["sizing"]["maxLevels"]:
-            issues.append("资金档位非法")
-        return issues
+        context = dict(
+            core=core_status, liveAllowed=self.allow_live, transportReal=self.transport.real,
+            transportConnected=self.transport.connected,
+            credentials=self.transport.credential_status()
+            if hasattr(type(self.transport), "credential_status") else {},
+            setupRunning=self.account_setup.status["status"] == "running",
+            restartRequired=bool(self.network_settings and self.network_settings.restart_required),
+            worker=self.worker_monitor() if self.worker_monitor else None,
+            error=self.error, basisGeneration=basis.generation if basis else None,
+            data=data_status, preview=preview,
+        )
+        return readiness.checks(state, inst, snap, now, budget=budget, context=context, order_id=order_id)
+
+    def _gates(self, state, inst, snap, now, *, budget, order_id=None):
+        return readiness.failures(self._execution_checks(state, inst, snap, now, budget=budget, order_id=order_id))
 
     def _gap(self, state, now):
         for inst in state["instances"].values():
@@ -400,8 +386,12 @@ class Engine:
     def tick(self, snapshot=None, now=None):
         now = self.clock() if now is None else now
         if now // 1000000 == self._last_grid:
-            return
+            return False
         self._last_grid = now // 1000000
+        self._tick(snapshot, now)
+        return True
+
+    def _tick(self, snapshot, now):
         snap = self.feed.snapshot(now) if snapshot is None else snapshot
         dispatch = []
         with self.lock, self.store.transaction() as state:
@@ -1006,11 +996,17 @@ class Engine:
             )
 
     def state(self):
+        with self.lock:
+            return self._state()
+
+    def _state(self):
         state, snap, now = self.store.read(), self.feed.snapshot(), self.clock()
         inst = state["instances"].get(state["active"])
-        issues = self._gates(state, inst, snap, now, budget=self._budget(inst)) if inst else ["未激活策略"]
+        checks = self._execution_checks(state, inst, snap, now, budget=self._budget(inst) if inst else D(0))
+        issues = readiness.failures(checks)
+        status = readiness.summary(checks, state, inst, snap, now, live_enabled=self.live_enabled)
         return dict(
-            version="0.2.7",
+            version="0.2.8",
             network=self.network_settings.snapshot() if self.network_settings else None,
             session=self.session,
             liveEnabled=self.live_enabled,
@@ -1032,6 +1028,7 @@ class Engine:
             exposure=str(self.exposure(state)),
             halted=state["halted"],
             gates=issues,
+            readiness=status,
             market=snap["market"],
             books=snap["books"],
             fee=snap.get("fee"),

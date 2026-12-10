@@ -25,6 +25,17 @@ class Worker:
         self.stop = threading.Event()
         self.loop = None
         self.threads = []
+        self.decision_thread = self.network_thread = None
+        self.last_decision_ns = None
+        engine.worker_monitor = self.health
+
+    def health(self):
+        recent = self.last_decision_ns is not None and 0 <= time.monotonic_ns() - self.last_decision_ns <= 3_000_000_000
+        alive = self.decision_thread is not None and self.decision_thread.is_alive()
+        network_alive = not self.network or self.network_thread is not None and self.network_thread.is_alive()
+        ready = bool(recent and alive and network_alive and not self.stop.is_set())
+        return dict(ready=ready, message="执行循环与行情线程运行正常" if ready else
+                    "执行循环尚未就绪、已停止或超过3秒无响应；暂停新增交易")
 
     def start(self):
         def network():
@@ -39,8 +50,10 @@ class Worker:
             last_wallet = last_reconcile = 0
             while not self.stop.is_set():
                 try:
-                    self.engine.tick()
-                    self.engine.error = None
+                    if self.engine.tick():
+                        if self.engine.core.status["ready"]:
+                            self.engine.error = None
+                        self.last_decision_ns = time.monotonic_ns()
                     now = time.monotonic_ns() // 1000
                     state = self.engine.store.read()
                     setup_idle = self.engine.account_setup.status["status"] != "running"
@@ -60,8 +73,10 @@ class Worker:
                 self.stop.wait(0.1)
 
         if self.network:
-            self.threads.append(threading.Thread(target=network, name="v2-feeds", daemon=True))
-        self.threads.append(threading.Thread(target=decisions, name="v2-decisions", daemon=True))
+            self.network_thread = threading.Thread(target=network, name="v2-feeds", daemon=True)
+            self.threads.append(self.network_thread)
+        self.decision_thread = threading.Thread(target=decisions, name="v2-decisions", daemon=True)
+        self.threads.append(self.decision_thread)
         for thread in self.threads:
             thread.start()
 

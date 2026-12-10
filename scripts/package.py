@@ -68,7 +68,7 @@ def build(output: Path, core_dir=None):
             raise RuntimeError("Core changed during build; no release was produced")
         manifest = dict(
             application="arbitrage-live-v2",
-            version="0.2.7",
+            version="0.2.8",
             runtime=descriptor,
             contents={
                 p.relative_to(stage).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()

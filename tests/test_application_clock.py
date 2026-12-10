@@ -156,6 +156,7 @@ def test_suspend_without_monotonic_progress_blocks_old_evidence_until_auto_calib
 
 def calibrated_feed(env, time):
     feed = Feed(env.core,env.store,time_basis=time.clock)
+    feed.running = True  # Simulated public feed; no sockets or account calls.
     feed.clock = time.clock.calibrate(time.measure(NOW-time.wall))
     data = snapshot()
     feed.market,feed.books,feed.fee = (deepcopy(data[k]) for k in ("market","books","fee"))

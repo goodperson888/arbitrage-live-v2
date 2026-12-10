@@ -74,6 +74,9 @@ class SDKStub:
         t = Obj(
             id="trade1",
             asset_id="10001",
+            market=snapshot()["market"]["conditionId"],
+            side="BUY",
+            trader_side="TAKER",
             taker_order_id="0x" + "b" * 64,
             fee_rate_bps=D("700"),
             price=D(".4"),

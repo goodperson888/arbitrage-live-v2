@@ -1,4 +1,4 @@
-"""Instance-only timestamp adapter for polymarket-client==0.21.0.
+"""Instance-only timestamp adapter for polymarket-client==0.22.0.
 
 Uses the SDK's HMAC, unsigned-order builder, typed-data signing and wallet wrapping.
 Only timestamps change. No global patch, HTTP request, new key or authorization.

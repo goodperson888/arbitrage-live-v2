@@ -46,14 +46,14 @@ def require_sdk():
         installed = importlib.metadata.version("polymarket-client")
     except importlib.metadata.PackageNotFoundError:
         installed = None
-    if installed != "0.21.0":
-        raise BootstrapError("账户连接需要 polymarket-client==0.21.0，请使用包含实盘依赖的完整安装包")
+    if installed != "0.22.0":
+        raise BootstrapError("账户连接需要 polymarket-client==0.22.0，请使用包含实盘依赖的完整安装包")
 
 
 def bootstrap(values, *, mode, proxy, clock):
     """Return secrets to the host in memory only. Never return them to HTTP/UI/logs.
 
-    create_or_recover follows SDK 0.21.0: POST once, derive only on HTTP 400.
+    create_or_recover follows SDK 0.22.0: POST once, derive only on HTTP 400.
     recover performs GET only and is also the safe manual path after a POST timeout.
     clock is checked anew before every signature/request and after the response.
     """

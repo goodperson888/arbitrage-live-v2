@@ -52,7 +52,7 @@ def test_self_check_imports_packaged_dependencies_without_store_or_network(monke
     path = tmp_path / "unused-data"
     cli.main(["--self-check", "--data-dir", str(path)])
     result = json.loads(capsys.readouterr().out)
-    assert result["offline"] and result["sdk"] == "0.21.0" and result["runtime"]["sourceHash"]
+    assert result["offline"] and result["sdk"] == "0.22.0" and result["runtime"]["sourceHash"]
     assert result["clockPolicyVersion"] == 2 and result["automaticClockSelfCheck"] is True
     assert not path.exists()
 
