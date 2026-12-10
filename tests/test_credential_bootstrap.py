@@ -136,7 +136,9 @@ def test_success_changes_memory_only_and_requires_separate_balance_check(env, ht
     assert public["wallet"]["atUs"] == 0 and public["wallet"]["balance"] is None
     assert public["orders"] == [] and public["positions"] == []
     visible = canonical(dict(state=public, events=env.store.events()))
-    disk = b"".join(p.read_bytes() for p in env.store.directory.iterdir() if p.is_file())
+    # Windows exclusively locks writer.lock; inspect every actual ledger/WAL file.
+    disk = b"".join(p.read_bytes() for p in env.store.directory.iterdir()
+                    if p.is_file() and p.name != "writer.lock")
     for value in (PRIVATE, WALLET, *CREDS.values()):
         assert value.encode() not in visible and value.encode() not in disk
     assert not any(VenueTransport(environ={}).credential_status().values())
