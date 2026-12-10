@@ -34,6 +34,15 @@
 - 本机浏览器使用全合成T073/A5策略、模拟余额和盘口：1440px与390px无横向溢出；最低份额失败显示中文原因、禁用确认，修正临时预算后恢复可审阅；打开开启对话框核对后取消，未确认开启。模拟状态请求挂起超过5秒的页面过期与恢复另有截图。
 - 源码隔离产物继续在无research路径、无site-packages下启动与导入/探测；核心快照哈希保持`444776785f9df3f8894f095ee7e4a91d3ef15c9fadbe7d28c30db13c89b97a55`。
 
+## Windows发布验收
+
+- 2026-12-11 02:08（北京时间）发布[v0.2.8](https://github.com/goodperson888/arbitrage-live-v2/releases/tag/v0.2.8)。[手动流水线48611301500](https://github.com/goodperson888/arbitrage-live-v2/actions/runs/48611301500)成功，标签和构建提交均为`74dad3e1070a3a447244b8b2a365f39394763417`，没有增加推送或标签自动打包。
+- Windows独立仓库测试324项通过、1项因未包含相邻纸上工程跳过；该纸上对照已在开发工作区通过。冻结exe的离线自检、总状态门控断言、本机HTTP/UI、Edge诊断下载、代理保存/重启恢复、自动校时自检和正常退出均通过，真实订单0笔。
+- 固定压缩包`arbitrage-live-v2-windows-x64.zip`为23,125,239字节，根目录`ArbitrageLiveV2/`；逐项校验471个文件及完整清单，SDK元数据为0.22.0，无应用data、真实凭据或交易账本。SHA256：`d9d8bf1c339836183d8d162743b5e50dc57569cb225d068ef31bc65606ac48df`。
+- 发布后用不带认证的HTTP请求，从[固定下载入口](https://github.com/goodperson888/arbitrage-live-v2/releases/latest/download/arbitrage-live-v2-windows-x64.zip)实际下载，确认转到v0.2.8，文件大小、完整SHA256和公开校验文件一致。
+- 源码ZIP含62个清单文件，SHA256：`ffe01b08197e22b70a9a107e41a055e5ad50665568a352439e0c05f318cf17c1`。解压到独立临时目录后，以Python隔离模式且禁用site-packages运行D1/window/engulfing的build/load/validate/probe/decide，无research路径或纸上服务依赖。
+- 浏览器模拟完成后已停止自有演示服务并关闭测试浏览器，临时端口已释放，Mock发送次数0；没有启动旧应用或采集器。
+
 ## 实盘尚未验收的边界
 
 本轮未验证用户OKX签名账户与Polymarket钱包的配对，也未验证其实际API认证、地域可访问性、余额/授权、代理延迟和真实撮合/确认/结算。软件检查通过不是这些现场条件已被验证。原先地址不匹配问题仍须用公开地址核对，不能绕过校验。
