@@ -2,7 +2,7 @@
 const $ = s => document.querySelector(s);
 const el = (tag, text, cls) => {const e=document.createElement(tag); if(text!==undefined)e.textContent=text; if(cls)e.className=cls; return e;};
 let state, csrf, refreshBusy=false, eventsLoaded=false, configDirty=false, networkDirty=false;
-let diagnosticsExpiresAt=0;
+let diagnosticsExpiresAt=0, credentialPosting=false;
 const names={overview:'运行概览',strategy:'策略管理',orders:'订单与持仓',settings:'设置与风控'};
 const money=v=>v===null||v===undefined?'—':Number(v).toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:4});
 const time=us=>us?new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}).format(us/1000):'—';
@@ -80,7 +80,7 @@ function renderNetwork(){
     for(const r of d.results){const row=el('div',undefined,'network-channel');kv(row,r.label,`${r.status==='ok'?'通过':'失败'} · ${r.latencyMs} ms`,r.status==='ok'?'positive':'warning');row.append(el('p',r.detail,r.status==='ok'?'muted':'network-error'));box.append(row);}if(d.error)box.append(el('p',d.error,'network-error'));
   }
 }
-function renderSettings(){const form=$('#config-form');if(!configDirty&&!form.contains(document.activeElement)){for(const [k,v]of Object.entries(state.config)){if(form.elements.namedItem(k))form.elements.namedItem(k).value=v??'';}}const c=$('#credentials');c.replaceChildren();const cn={PRIVATE_KEY:'签名私钥',API_KEY:'API Key',API_SECRET:'API Secret',API_PASSPHRASE:'API Passphrase',WALLET:'交易钱包'};Object.entries(state.credentialStatus).forEach(([k,v])=>kv(c,cn[k]||k,v?'已在本机进程配置':'未配置',v?'positive':'warning'));const a=$('#account-status');a.replaceChildren();kv(a,'余额核对',state.wallet.status);kv(a,'最近核对',time(state.wallet.atUs));kv(a,'可用授权额度',`${money(state.wallet.allowance)} U`);kv(a,'进程实盘入口',state.liveAllowed?'可申请开启':'未启用（--allow-live）');if(state.wallet.externalOrders?.length)kv(a,'外部订单',`${state.wallet.externalOrders.length} 笔，需先处理`,'warning');$('#runtime-info').textContent=JSON.stringify({core:state.core,transport:state.transport,session:state.session,config:state.config},null,2);}
+function renderSettings(){renderCredentialSetup();const form=$('#config-form');if(!configDirty&&!form.contains(document.activeElement)){for(const [k,v]of Object.entries(state.config)){if(form.elements.namedItem(k))form.elements.namedItem(k).value=v??'';}}const c=$('#credentials');c.replaceChildren();const cn={PRIVATE_KEY:'签名私钥',API_KEY:'API Key',API_SECRET:'API Secret',API_PASSPHRASE:'API Passphrase',WALLET:'交易钱包'};Object.entries(state.credentialStatus).forEach(([k,v])=>kv(c,cn[k]||k,v?'已在本机进程配置':'未配置',v?'positive':'warning'));const a=$('#account-status');a.replaceChildren();kv(a,'余额核对',state.wallet.status);kv(a,'最近核对',time(state.wallet.atUs));kv(a,'可用授权额度',`${money(state.wallet.allowance)} U`);kv(a,'进程实盘入口',state.liveAllowed?'可申请开启':'未启用（--allow-live）');if(state.wallet.externalOrders?.length)kv(a,'外部订单',`${state.wallet.externalOrders.length} 笔，需先处理`,'warning');$('#runtime-info').textContent=JSON.stringify({core:state.core,transport:state.transport,session:state.session,config:state.config},null,2);}
 async function loadEvents(){try{const events=await api('/api/events');const p=$('#events');p.replaceChildren();p.classList.remove('empty');events.slice(0,20).forEach(v=>{const row=el('div',undefined,'event'),stamp=el('time',time(v.atUs)),detail=el('details'),title=el('summary',v.type);detail.append(title,el('pre',JSON.stringify(v.details,null,2)));row.append(stamp,detail);p.append(row);});eventsLoaded=true;}catch(e){notify(e.message,true);}}
 function render(){const active=state.instances.find(i=>i.id===state.active);$('#mode').textContent=state.liveEnabled?'真实交易已开启':'观察模式';$('#mode').classList.toggle('live',state.liveEnabled);$('#hero-label').textContent=state.liveEnabled?'LIVE / 真实执行':'OBSERVE / 观察';$('#reason').textContent=state.halted||state.error||active?.reason||'导入策略，开始独立观察';$('#reason-detail').textContent=state.liveEnabled?'有效入场意图将交由真实执行器；部分成交和未决状态持续核对。':'观察模式仅记录信号。真实订单、余额与收益均由平台回执确认。';$('#balance').textContent=state.capital?.projection.platformAvailable==null?'—':`${money(state.capital.projection.platformAvailable)} U`;$('#wallet-age').textContent=state.wallet.atUs?`核对于 ${time(state.wallet.atUs)}`:'尚未核对或等待重新核对';$('#reserved').textContent=`${money(state.reserve)} U`;$('#exposure').textContent=`${money(state.exposure)} U`;$('#pnl').textContent=`${money(state.pnl)} U`;$('#pnl').className=Number(state.pnl)<0?'negative':Number(state.pnl)>0?'positive':'';$('#clock').textContent=time(state.atUs);$('#last-update').textContent=`状态更新 ${time(state.atUs)}`;$('#core-short').textContent=state.core.ready?'共享核心已连接':'共享核心未就绪';$('#open-live').disabled=state.liveEnabled||Boolean(state.network?.restartRequired);renderStrategy(active);renderFeed();renderMarket();renderOrders();renderInstances();renderSettings();renderNetwork();renderCapital($('#capital-plan'),state.capital,'已保存资金计划');renderAccounting();const libraryDigest=state.bundles.map(b=>b.contentHash).join(',');if($('#bundle-list').dataset.digest!==libraryDigest){renderBundles();$('#bundle-list').dataset.digest=libraryDigest;}}
 
@@ -126,7 +126,34 @@ $('#network-form').addEventListener('input',()=>{networkDirty=true;$('#network-f
 $('#network-form').addEventListener('change',()=>{networkDirty=true;$('#proxy-url').disabled=$('#proxy-mode').value==='direct';$('#proxy-url').required=$('#proxy-mode').value==='proxy';});
 $('#test-network').addEventListener('click',async()=>{if(!$('#network-form').reportValidity())return;const b=$('#test-network'),status=$('#network-form-status');b.disabled=true;b.textContent='正在提交测试…';status.className='muted';status.textContent='正在测试所填连接，仅访问公开接口…';try{await api('/api/network/test',networkDraft());status.textContent='测试已提交，不保存配置、不连接账户。结果显示在下方。';await refresh();}catch(e){status.textContent=e.message;status.className='error-text';}finally{b.disabled=state?.network?.diagnostic?.status==='running';if(!b.disabled)b.textContent='测试所填连接';}});
 $('#network-form').addEventListener('submit',async e=>{e.preventDefault();const b=$('#save-network'),status=$('#network-form-status');b.disabled=true;status.textContent='正在保存本地代理配置…';status.className='muted';try{const n=(await api('/api/network',networkDraft())).result;networkDirty=false;status.textContent=n.restartRequired?'已保存并暂停实盘，请关闭本应用控制台后重新启动。':'已保存，当前连接配置一致；实盘保持关闭。';notify(status.textContent);await refresh();await loadEvents();}catch(err){status.textContent=err.message;status.className='error-text';}finally{b.disabled=false;}});
-$('#credential-form').addEventListener('submit',async e=>{e.preventDefault();const form=e.target,values=Object.fromEntries(new FormData(form)),submit=form.querySelector('button[type="submit"]'),result=$('#credential-result');form.reset();submit.disabled=true;result.textContent='正在保存本地凭据…';try{await api('/api/credentials',values);result.textContent='已保存到本次进程，输入已清空。可单独执行只读余额核对。';result.className='positive';await refresh();await loadEvents();}catch(err){result.textContent=err.message;result.className='error-text';}finally{submit.disabled=false;}});
+function renderCredentialSetup(){
+  const setup=state?.accountSetup, busy=credentialPosting||setup?.status==='running';
+  document.querySelectorAll('#credential-form input, #credential-form button, #clear-credentials, #sync-wallet').forEach(x=>x.disabled=busy);
+  const p=$('#credential-bootstrap-status'),message=setup?.message||'';
+  if(p.textContent!==message)p.textContent=message;
+  p.className=setup?.status==='failed'?'error-text':setup?.status==='succeeded'?'positive':'muted';
+}
+async function bootstrapCredentials(mode){
+  if(credentialPosting||state?.accountSetup?.status==='running')return;
+  const recovering=mode==='recover';
+  if(!confirm(recovering?'本次只查询并恢复已有交易API凭据，私钥留在本机。不会发送订单、授权或赎回，确认继续？':'本次将连接Polymarket官方认证接口，生成或恢复交易API凭据。私钥留在本机；不会发送订单、授权或赎回。确认继续？'))return;
+  const form=$('#credential-form'),result=$('#credential-result');
+  const values={PRIVATE_KEY:form.elements.PRIVATE_KEY.value,WALLET:form.elements.WALLET.value,mode,confirmation:'生成或恢复交易API凭据'};
+  form.reset();credentialPosting=true;renderCredentialSetup();result.textContent='正在提交本机账户设置任务…';result.className='muted';
+  try{await api('/api/credentials/bootstrap',values);result.textContent='任务已提交，请查看下方进度。';await refresh();await loadEvents();}
+  catch(err){result.textContent=err.message;result.className='error-text';}
+  finally{credentialPosting=false;renderCredentialSetup();}
+}
+$('#bootstrap-credentials').addEventListener('click',()=>bootstrapCredentials('create_or_recover'));
+$('#recover-credentials').addEventListener('click',()=>bootstrapCredentials('recover'));
+$('#credential-form').addEventListener('submit',async e=>{
+  e.preventDefault();if(credentialPosting||state?.accountSetup?.status==='running')return;
+  const form=e.target,values=Object.fromEntries(new FormData(form)),result=$('#credential-result');
+  form.reset();credentialPosting=true;renderCredentialSetup();result.textContent='正在保存本地凭据…';result.className='muted';
+  try{await api('/api/credentials',values);result.textContent='已保存到本次进程，输入已清空。可单独执行只读余额核对。';result.className='positive';await refresh();await loadEvents();}
+  catch(err){result.textContent=err.message;result.className='error-text';}
+  finally{credentialPosting=false;renderCredentialSetup();}
+});
 $('#clear-credentials').addEventListener('click',async()=>{if(await action('/api/credentials',{clear:true},'本次进程的凭据已清除。')){$('#credential-form').reset();$('#credential-result').textContent='本次凭据已清除。';}});
 $('#bind-form').addEventListener('submit',async e=>{e.preventDefault();await action('/api/orders/reconcile',Object.fromEntries(new FormData(e.target)),'已核对并提交关联。');});
 $('#open-live').addEventListener('click',()=>{if(!state)return;const p=$('#live-review');p.replaceChildren();const active=state.instances.find(i=>i.id===state.active);kv(p,'当前策略',active?state.bundles.find(b=>b.contentHash===active.contentHash).strategy.name:'未激活');kv(p,'下一笔预算',active?`${money(state.capital.plan.nextBudget)} U`:'—');const issues=[...state.gates];if(!state.liveAllowed)issues.unshift('本进程未带 --allow-live，真实交易被禁用');if(issues.length){const list=el('ul');issues.forEach(v=>list.append(el('li',v)));p.append(list);}$('#live-form').reset();$('#live-error').textContent='';$('#live-dialog').showModal();});

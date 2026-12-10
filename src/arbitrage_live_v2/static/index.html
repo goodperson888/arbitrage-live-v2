@@ -50,14 +50,17 @@
 <label>已实现高点回撤硬上限 / U<input name="maxDrawdown" type="number" min="0.01" max="1000000" step="0.01" required></label>
 <div class="config-actions"><button type="button" id="preview-config" class="button quiet">预检当前草稿</button><button type="button" id="suggest-config" class="button quiet">预填完整计划建议</button><button type="submit" class="button primary">审阅后保存配置</button></div><p id="config-draft-status" role="status" class="muted">显示已保存配置</p></form><div id="config-preview" aria-live="polite"></div></article>
 <article class="panel"><div class="panel-heading"><h2>账户与连接</h2><button id="sync-wallet" class="button quiet">只读核对余额</button></div><p class="muted">在本机填写，或从 ARB_V2 专用环境变量读取。页面只显示配置状态，凭据仅保留在当前进程内存；重启需重新填写。</p><div id="credentials"></div>
-<details><summary>填写或更新本地凭据</summary><p class="muted">留空保留现值。提交后立即清空输入；保存不会连接平台。暂停且无未结交易时可更换账户。</p><form id="credential-form" class="config-grid" autocomplete="off">
-<label>签名私钥<input name="PRIVATE_KEY" type="password" autocomplete="new-password" spellcheck="false" maxlength="66"></label>
-<label>交易钱包地址<input name="WALLET" type="password" autocomplete="new-password" spellcheck="false" maxlength="42"></label>
-<label>API Key<input name="API_KEY" type="password" autocomplete="new-password" spellcheck="false" maxlength="4096"></label>
+<details><summary>填写或更新本地凭据</summary><p class="muted">首次连接：填写下面两项 → 生成／恢复交易API → 只读核对余额。留空保留本次已保存值；提交后立即清空敏感输入。暂停且无未结交易时可更换账户。</p>
+<details class="credential-help"><summary>OKX钱包登录：这两项在哪里找？</summary><p>签名私钥：在OKX钱包备份／私钥管理中，选择登录Polymarket时的同一个账户，导出以太坊／Polygon等EVM私钥。手机入口通常为钱包首页九宫格 → 钱包安全 → 备份钱包；插件为设置 → 备份钱包。具体名称随OKX版本变化。只填写单个账户私钥，请勿填写助记词、钱包密码或OKX交易所API。</p><p>交易钱包地址：登录Polymarket官网，从右上角账户菜单复制官网显示的账户钱包地址。它可能与OKX里的地址不同；程序会检查与签名账户的对应关系。</p><p>以下生成操作仅向Polymarket认证接口发送钱包签名，私钥留在本机；不会部署钱包、发链上授权、赎回或发送订单。生成成功后仍是观察模式。重启需重新填写或恢复。</p></details>
+<form id="credential-form" class="config-grid" autocomplete="off">
+<label>签名私钥<input name="PRIVATE_KEY" type="password" autocomplete="new-password" spellcheck="false" maxlength="66"><small>登录Polymarket的OKX等EVM账户私钥，仅本机使用</small></label>
+<label>交易钱包地址<input name="WALLET" type="password" autocomplete="new-password" spellcheck="false" maxlength="42"><small>从Polymarket官网账户菜单复制；请勿直接猜测地址</small></label>
+<div class="config-actions"><button id="bootstrap-credentials" type="button" class="button primary">生成／恢复交易API</button><button id="recover-credentials" type="button" class="button quiet">仅恢复已有API</button></div><p class="credential-note muted">已有API时可直接恢复；首次使用选择生成／恢复。操作会连接官方认证接口，三项API凭据自动存入本次进程，不回显。创建超时后优先使用“仅恢复已有API”。</p>
+<details class="credential-manual"><summary>已有交易API凭据：手工填写（可选）</summary><div class="config-grid"><label>API Key<input name="API_KEY" type="password" autocomplete="new-password" spellcheck="false" maxlength="4096"></label>
 <label>API Secret<input name="API_SECRET" type="password" autocomplete="new-password" spellcheck="false" maxlength="4096"></label>
 <label>API Passphrase<input name="API_PASSPHRASE" type="password" autocomplete="new-password" spellcheck="false" maxlength="4096"></label>
-<button type="submit" class="button primary">保存到本次进程</button></form><button id="clear-credentials" type="button" class="button quiet danger">清除本次凭据</button><p id="credential-result" role="status" aria-live="polite" class="muted"></p></details>
+<button type="submit" class="button quiet">手工保存已有凭据（不连接平台）</button></div></details></form><button id="clear-credentials" type="button" class="button quiet danger">清除本次凭据</button><p id="credential-result" role="status" aria-live="polite" class="muted"></p><p id="credential-bootstrap-status" role="status" aria-live="polite" class="muted"></p></details>
 <div id="account-status"></div><details><summary>部署与运行信息</summary><pre id="runtime-info"></pre></details><div class="notice">启动默认观察模式。重启、切换策略、超时未知或11档失败后，真实下单需要重新明确开启。</div></article></div></section>
-</main><footer><span>LIVE V2 <b>0.2.6</b> · 独立运行</span><span id="last-update">连接中…</span></footer></div>
+</main><footer><span>LIVE V2 <b>0.2.7</b> · 独立运行</span><span id="last-update">连接中…</span></footer></div>
 <dialog id="live-dialog"><form id="live-form"><div class="eyebrow">LIVE EXECUTION</div><h2>开启真实交易</h2><p>开启后，当前策略的有效信号将通过真实账户提交订单。请核对策略、金额与执行条件。</p><div id="live-review"></div><label>输入“开启真实交易”<input name="confirmation" autocomplete="off" required placeholder="开启真实交易"></label><p id="live-error" role="alert" class="error-text"></p><div class="dialog-actions"><button type="button" class="button quiet" id="close-live">取消</button><button type="submit" class="button primary">确认开启</button></div></form></dialog>
 </body></html>

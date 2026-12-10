@@ -43,7 +43,8 @@ class Worker:
                     self.engine.error = None
                     now = time.monotonic_ns() // 1000
                     state = self.engine.store.read()
-                    if self.engine.transport.connected and now - last_wallet > 5000000:
+                    setup_idle = self.engine.account_setup.status["status"] != "running"
+                    if self.engine.transport.connected and setup_idle and now - last_wallet > 5000000:
                         self.engine.enqueue("wallet")
                         last_wallet = now
                     if self.engine.transport.connected and now - last_reconcile > 2000000:

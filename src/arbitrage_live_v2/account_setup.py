@@ -1,0 +1,81 @@
+"""In-memory, asynchronous account setup; contains no strategy/order logic."""
+
+from copy import deepcopy
+
+from .common import Rejected
+from .credential_bootstrap import BootstrapError, CONFIRMATION, require_sdk
+
+JOB = "credentials:wallet"
+
+
+class AccountSetup:
+    def __init__(self, engine):
+        self.engine = engine
+        self.status = dict(status="idle", message="填写私钥和官网交易钱包地址后，可在本机生成／恢复交易API凭据")
+
+    def snapshot(self):
+        with self.engine.lock:
+            return deepcopy(self.status)
+
+    def clock(self, generation=None):
+        engine = self.engine
+        now = engine.clock()
+        sync = engine.feed.snapshot()["feed"].get("timeSync", {})
+        basis = getattr(engine.feed, "time_basis", None)
+        current = sync.get("generation", 0)
+        if (sync.get("status") != "synced" or sync.get("uncertaintyUs", 1_000_001) > 500_000
+                or not 0 <= now - sync.get("atUs", 0) <= 45_000_000
+                or basis and current != basis.generation
+                or generation is not None and current != generation):
+            raise BootstrapError("应用校时尚未就绪、已过期或基准已变化；等待公开行情自动校准后重试，原凭据未修改")
+        return now, current
+
+    def start(self, data):
+        allowed = {"PRIVATE_KEY", "WALLET", "mode", "confirmation"}
+        if not isinstance(data, dict) or set(data) - allowed:
+            raise Rejected("生成API请求字段无效，只需私钥与官网交易钱包地址")
+        if data.get("confirmation") != CONFIRMATION:
+            raise Rejected("请先确认本次生成／恢复操作将连接Polymarket认证接口")
+        mode = data.get("mode")
+        if not isinstance(mode, str) or mode not in {"create_or_recover", "recover"}:
+            raise Rejected("API凭据操作无效")
+        engine = self.engine
+        with engine.lock:
+            engine._credential_guard(engine.store.read())
+            if engine.network_settings and engine.network_settings.restart_required:
+                raise Rejected("代理配置已变更，请重启应用后再生成API凭据")
+            if not hasattr(type(engine.transport), "bootstrap_credentials"):
+                raise Rejected("当前通道不支持生成API凭据，请使用完整安装包")
+            require_sdk()
+            _, generation = self.clock()
+            values = engine.transport.bootstrap_values({k: data[k] for k in ("PRIVATE_KEY", "WALLET") if k in data})
+            transport = engine.transport
+            with engine.store.transaction():
+                engine.store.event("CREDENTIAL_BOOTSTRAP_STARTED", mode=mode)
+            self.status = dict(status="running", message="正在生成／恢复交易API；页面保持观察模式，请勿重复提交")
+
+            def work():
+                try:
+                    # The engine lock also ensures jobs[JOB] is installed before work starts.
+                    with engine.lock:
+                        engine._credential_guard(engine.store.read(), ignore_job=JOB)
+                    def checked_clock():
+                        return self.clock(generation)[0]
+                    generated = transport.bootstrap_credentials(values, mode=mode, clock=checked_clock)
+                    with engine.lock, engine.store.transaction() as state:
+                        checked_clock()
+                        engine._credential_guard(state, ignore_job=JOB)
+                        if engine.transport is not transport:
+                            raise BootstrapError("执行通道已变更，生成结果未应用")
+                        transport.configure_credentials(generated)
+                        engine._credentials_changed(state, "CREDENTIAL_BOOTSTRAP_SUCCEEDED")
+                        self.status = dict(status="succeeded", message="交易API凭据已保存到本次进程，敏感输入已清空。请点击“只读核对余额”；尚未开启实盘。")
+                except Exception as exc:
+                    # Provider errors can contain keys, response bodies and signed headers.
+                    message = str(exc) if isinstance(exc, BootstrapError) else "生成／恢复失败，原本地凭据未修改；请检查账户、应用校时与本地代理"
+                    with engine.lock, engine.store.transaction():
+                        self.status = dict(status="failed", message=message)
+                        engine.store.event("CREDENTIAL_BOOTSTRAP_FAILED", reason=message)
+
+            engine.jobs[JOB] = engine.pool.submit(work)
+            return dict(queued=True)

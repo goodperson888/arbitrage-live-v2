@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import importlib.metadata
 import os
-import re
 from dataclasses import asdict
 from decimal import Decimal as D, ROUND_FLOOR, ROUND_HALF_UP
 
 from .common import Rejected, dec, digest, now_us
 from .pricing import fee_per_share
+from .credential_bootstrap import FIELDS, bootstrap, validate_values
 
 
 class DisabledTransport:
@@ -24,12 +24,13 @@ class VenueTransport:
     The SDK's public create()/place_*() helpers may deploy a wallet or approve tokens.
     This host only uses the reviewed _create bootstrap (existing L2 credentials),
     create_market_order (sign), post_order (one send), and read/cancel methods.
-    No automatic credential creation, approvals, redemption, or retry of POST /order.
+    Credential bootstrap is a separate explicit operator action. No automatic
+    credential creation, approvals, redemption, or retry of POST /order.
     """
 
     real = True
 
-    CREDENTIALS = ("PRIVATE_KEY", "API_KEY", "API_SECRET", "API_PASSPHRASE", "WALLET")
+    CREDENTIALS = FIELDS
 
     def __init__(self, environ=None, client=None, *, proxy=None, clock=None):
         source = os.environ if environ is None else environ
@@ -44,27 +45,23 @@ class VenueTransport:
         return {key: bool(self.environ.get("ARB_V2_" + key)) for key in self.CREDENTIALS}
 
     def configure_credentials(self, values):
-        if not isinstance(values, dict) or not values or set(values) - set(self.CREDENTIALS):
-            raise Rejected("凭据字段无效")
-        updates = {}
-        for key, value in values.items():
-            if not isinstance(value, str) or len(value) > 4096:
-                raise Rejected("凭据格式无效")
-            value = value.strip()
-            if not value:
-                continue  # Empty form fields preserve configured values without returning them.
-            if not value.isascii() or any(ord(c) < 33 or ord(c) > 126 for c in value):
-                raise Rejected("凭据格式无效")
-            if key == "PRIVATE_KEY" and not re.fullmatch(r"(?:0x)?[0-9a-fA-F]{64}", value):
-                raise Rejected("签名私钥格式无效")
-            if key == "WALLET" and not re.fullmatch(r"0x[0-9a-fA-F]{40}", value):
-                raise Rejected("交易钱包地址格式无效")
-            updates["ARB_V2_" + key] = value
-        if not updates:
-            raise Rejected("请填写至少一项凭据")
+        updates = {"ARB_V2_" + key: value for key, value in validate_values(values).items()}
         self.close()
         self.environ.update(updates)
         return self.credential_status()
+
+    def bootstrap_values(self, values):
+        if not isinstance(values, dict) or set(values) - {"PRIVATE_KEY", "WALLET"}:
+            raise Rejected("生成API只接受私钥与交易钱包地址")
+        merged = {key: values.get(key) or self.environ.get("ARB_V2_" + key, "")
+                  for key in ("PRIVATE_KEY", "WALLET")}
+        normalized = validate_values(merged)
+        if len(normalized) != 2:
+            raise Rejected("请填写签名私钥和官网交易钱包地址")
+        return normalized
+
+    def bootstrap_credentials(self, values, *, mode, clock):
+        return bootstrap(values, mode=mode, proxy=self.proxy, clock=clock)
 
     def clear_credentials(self):
         self.close()

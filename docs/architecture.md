@@ -15,6 +15,8 @@
 | `order_rules.py` | FAK BUY最小份额、tick与固定SDK精度，独立于1U理论探测 |
 | `engine.py` | 独立实例、观察状态、风控门、订单关联、成交去重、结算与资金模型反馈 |
 | `transport.py` | 固定官方SDK边界，签名、一次发送、只读核对和显式撤单 |
+| `credential_bootstrap.py` | 用户明确触发的固定CLOB认证端点、官方L1签名及响应解析，显式代理与校时，无交易或链上操作 |
+| `account_setup.py` | 内存账户设置任务、并发互斥、结果原子应用与脱敏状态；不持久化凭据 |
 | `store.py` | 独占写锁、SQLite WAL/FULL、原子账户与事件提交、审计哈希链 |
 | `server.py` | 仅本机HTTP、端口占用自动回退、Host/Origin/CSRF校验、有界JSON接口与静态页面 |
 | `cli.py` | 独立进程、公共行情任务、1秒决策格、串行订单工作队列及优雅停止 |
@@ -47,6 +49,12 @@
 
 SDK 0.21.0 的 `_create` 是已审查但非稳定公共入口。其`validate_credentials=True`在已有凭据无效时会转入派生流程，因此宿主使用`False`且显式传入完整已有凭据及钱包，再调用只读`fetch_api_keys`核验；失败拒绝连接。版本锁定的HTTP适配层在首个认证GET前为全部SDK transport装入显式代理及`trust_env=False`，保留其签名和认证头解析器，不改写系统或进程代理变量。默认7890，支持`--proxy`、`ARB_V2_PROXY`及`--no-proxy`。升级前须重新核验这些私有边界；不能直接改用公共`create/ place_*`。
 
+从0.2.7起，独立的`POST /api/credentials/bootstrap`允许用户在页面确认后用私钥和官网交易钱包地址生成／恢复L2凭据。请求字段仅`PRIVATE_KEY/WALLET/mode/confirmation`，两项留空可沿用已在进程中保存的值。`mode=create_or_recover`按固定SDK认证实现仅POST一次`/auth/api-key`，仅HTTP400转为GET`/auth/derive-api-key`；`mode=recover`只有GET。nonce固定0，已有非零nonce凭据仍可手工填写。没有delete/revoke、Builder/Relayer、RPC、部署、approve、赎回或订单调用。新操作不改变常规connect的“认证失败拒绝、不派生”行为。
+
+认证使用SDK 0.21.0 的`sign_api_key_auth`、`build_l1_auth_headers`、`ApiKeyCreds.parse_response`，chainId137，目标固定`https://clob.polymarket.com`，不跟随重定向、不使用环境代理。调用前检查SDK已知EOA/Proxy/Safe/Deposit Wallet的所有者与交易地址对应关系；任意session key不可用本入口。每次签名前和响应后检查应用校时新鲜度及generation，失败丢弃结果。SDK私有入口或地址推导规则变化须重新审查。
+
+任务使用既有串行工作队列，网络I/O不持有引擎或SQLite锁；开始与应用结果前都检查暂停、任务互斥、全部未决订单、OPEN持仓及已核对的外部订单。期间禁止修改凭据、核对余额、开启实盘。失败保持旧凭据；创建请求超时／中断结果不明时只提示用户随后选择只恢复，不自动重发。成功只将完整五项存入当前进程并使旧余额过期，不自动连接余额或开启实盘。`GET /api/state.accountSetup`只含状态和应用自写提示；HTTP提交只返回`queued=true`。审计记录开始/成功/失败，未含私钥、签名、API值、平台原始错误体。状态随进程重启清除，不迁移或改写旧账本。
+
 当前实现按官方结果入账时的UTC日划分净损益，页面显示北京时间08:00至次日08:00。日亏和高点回撤均加入未决余量、OPEN持仓含费成本及本单新增全损风险；发送前以orderId替换自身已占风险，部分成交不重复计算。全局分配池为分配限额+min(0,累计已实现损益)，不因新实例得到新资金；硬限额同时受当前全局配置和原实例较严者限制。赢单应收不作可用余额；需在平台到账/赎回后只读核对。未经真实账户验收，不将软件交付视为已验证实盘盈利或网络可用性。
 
 资金接口：`POST /api/config/preview`返回未保存的计划、投影、建议与configHash；`POST /api/config`为明确保存。`POST /api/activate`默认复用同包最新实例，`instanceId`可恢复指定旧实例，仅`newInstance:true`明确另建；均回观察，不清全局损失与旧交易。`GET /api/state`新增capital/cycles/payoutReceivable；旧字段保留，`version=0.2.0`、`capital.plan.version=2`，资金风险版本参与运行配置hash。`GET /api/history/cycles`分页读取完整轮次历史。
@@ -57,4 +65,7 @@ SDK 0.21.0 的 `_create` 是已审查但非稳定公共入口。其`validate_cre
 - [Polymarket创建订单](https://docs.polymarket.com/trading/orders/create)
 - [Polymarket费用](https://docs.polymarket.com/trading/fees)
 - [官方Python SDK](https://github.com/Polymarket/py-sdk)
+- [Polymarket API认证](https://docs.polymarket.com/getting-started/api#authentication)
+- [Polymarket钱包与认证](https://docs.polymarket.com/trading/wallets-auth)
+- [OKX钱包备份与私钥](https://web3.okx.com/zh-hans/help/what-is-a-private-key-seed-phrase)
 - [Binance Spot WebSocket流](https://developers.binance.com/docs/binance-spot-api-docs/web-socket-streams)

@@ -149,6 +149,8 @@ def make_server(engine, *, host="127.0.0.1", port=8782):
                     result = engine.configure(data)
                 elif path == "/api/credentials":
                     result = engine.configure_credentials(data)
+                elif path == "/api/credentials/bootstrap":
+                    result = engine.account_setup.start(data)
                 elif path in {"/api/network", "/api/network/test"}:
                     from .network import normalize
 

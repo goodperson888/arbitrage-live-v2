@@ -87,6 +87,9 @@ class Engine:
         self.lock = threading.RLock()
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="v2-orders")
         self.jobs, self.error = {}, None
+        from .account_setup import AccountSetup
+
+        self.account_setup = AccountSetup(self)
         self._last_grid = None
         self.store.verify_events()
         with self.store.transaction() as state:
@@ -265,29 +268,36 @@ class Engine:
             )
         return wallet
 
+    def _credential_guard(self, state, *, ignore_job=None):
+        if self.live_enabled:
+            raise Rejected("请先暂停实盘，再修改凭据")
+        if any(key != ignore_job and not job.done() for key, job in self.jobs.items()):
+            raise Rejected("账户任务正在进行，请稍后修改凭据")
+        if any(o["status"] in UNRESOLVED for o in state["orders"].values()) or any(
+            p["status"] == "OPEN" for p in state["positions"].values()
+        ):
+            raise Rejected("存在未决订单或未结算持仓，不能更换交易账户")
+        if state["wallet"].get("externalOrders"):
+            raise Rejected("平台仍有外部未结订单，请先处理并只读核对后再修改凭据")
+        if not hasattr(type(self.transport), "configure_credentials"):
+            raise Rejected("当前执行通道不支持本地凭据配置")
+
+    def _credentials_changed(self, state, event):
+        state["wallet"] = dict(balance=None, allowance=None, atUs=0, status="等待只读核对", externalOrders=[])
+        self.store.event(event)
+
     def configure_credentials(self, values):
         if not isinstance(values, dict):
             raise Rejected("凭据请求无效")
         clear = values.get("clear") is True and set(values) == {"clear"}
         with self.lock, self.store.transaction() as state:
-            if self.live_enabled:
-                raise Rejected("请先暂停实盘，再修改凭据")
-            if any(not job.done() for job in self.jobs.values()):
-                raise Rejected("账户任务正在进行，请稍后修改凭据")
-            if any(o["status"] in UNRESOLVED for o in state["orders"].values()) or any(
-                p["status"] == "OPEN" for p in state["positions"].values()
-            ):
-                raise Rejected("存在未决订单或未结算持仓，不能更换交易账户")
-            if not hasattr(type(self.transport), "configure_credentials"):
-                raise Rejected("当前执行通道不支持本地凭据配置")
+            self._credential_guard(state)
             if clear:
                 self.transport.clear_credentials()
             else:
                 self.transport.configure_credentials(values)
-            state["wallet"] = dict(
-                balance=None, allowance=None, atUs=0, status="等待只读核对", externalOrders=[]
-            )
-            self.store.event("CREDENTIALS_CLEARED" if clear else "CREDENTIALS_CHANGED")
+            self._credentials_changed(state, "CREDENTIALS_CLEARED" if clear else "CREDENTIALS_CHANGED")
+            self.account_setup.status = dict(status="idle", message="本地凭据已更新；可单独核对余额或生成／恢复交易API")
             return self.transport.credential_status()
 
     def enable(self, confirmation):
@@ -300,6 +310,8 @@ class Engine:
         self.core.require()
         snap, now = self.feed.snapshot(), self.clock()
         with self.lock, self.store.transaction() as state:
+            if self.account_setup.status["status"] == "running":
+                raise Rejected("正在生成／恢复API凭据，请等待完成后核对余额")
             inst = self._active(state)
             self.core.validate(canonical(state["bundles"][inst["contentHash"]]))
             issues = self._gates(state, inst, snap, now, budget=self._budget(inst))
@@ -611,6 +623,8 @@ class Engine:
     def enqueue(self, action, order_id=None):
         key = f"{action}:{order_id or 'wallet'}"
         with self.lock:
+            if self.account_setup.status["status"] == "running":
+                raise Rejected("正在生成／恢复API凭据，请等待完成后再执行账户操作")
             if key in self.jobs and not self.jobs[key].done():
                 return
             job = {
@@ -996,7 +1010,7 @@ class Engine:
         inst = state["instances"].get(state["active"])
         issues = self._gates(state, inst, snap, now, budget=self._budget(inst)) if inst else ["未激活策略"]
         return dict(
-            version="0.2.6",
+            version="0.2.7",
             network=self.network_settings.snapshot() if self.network_settings else None,
             session=self.session,
             liveEnabled=self.live_enabled,
@@ -1027,6 +1041,7 @@ class Engine:
             credentialStatus=self.transport.credential_status()
             if hasattr(type(self.transport), "credential_status")
             else {},
+            accountSetup=self.account_setup.snapshot(),
             error=self.error,
         )
 

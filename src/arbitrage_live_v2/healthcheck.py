@@ -22,6 +22,12 @@ def check():
     from eth_hash.backends.pycryptodome import keccak256
     import httpx  # noqa: F401
     from .sdk_clock import install  # noqa: F401
+    from .credential_bootstrap import require_sdk
+    from polymarket._internal.l1_auth import sign_api_key_auth  # noqa: F401
+    from polymarket._internal.wallet import try_classify_wallet_type  # noqa: F401
+    from polymarket._internal.actions.auth import build_l1_auth_headers  # noqa: F401
+
+    require_sdk()
 
     assert len(keccak256(b"V2 offline build check")) == 32
     sdk = version("polymarket-client")
@@ -34,7 +40,8 @@ def check():
     if calibrated["status"] != "synced" or clock.now_us() != 1_000_629_000 or calibrated["uncertaintyUs"] != 102000:
         raise RuntimeError("Automatic application clock self-check failed")
     return dict(
-        application="arbitrage-live-v2", version="0.2.6", runtime=core.descriptor, sdk=sdk, offline=True,
+        application="arbitrage-live-v2", version="0.2.7", runtime=core.descriptor, sdk=sdk, offline=True,
         bookFreshnessPolicyVersion=POLICY_VERSION,
         clockPolicyVersion=CLOCK_POLICY_VERSION, automaticClockSelfCheck=True,
+        credentialBootstrapPolicyVersion=1,
     )
