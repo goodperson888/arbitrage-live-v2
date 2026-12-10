@@ -37,3 +37,16 @@ Playwright使用临时数据目录、本机随机端口和模拟认证／余额�
 未使用用户私钥、未获取用户API、未连接真实钱包、未测试真实签名认证／资金余额／授权／撮合。用户实际账户类型、平台访问条件、代理、资金及授权仍须在自己的机器上核对。官方SDK私有接口或钱包推导方式发生变更时需重新审查，不能根据模拟通过宣称真实账户已联通。
 
 Windows沿用既有workflow_dispatch手动构建流程，压缩包及内部目录名称保持；覆盖升级保留原data。固定latest下载地址在新版正式发布后才指向新版，源码完成本身不会改变已发布包。
+
+## 正式Windows发行记录
+
+v0.2.7于北京时间2026-12-10 19:01:06发布。构建及标签提交为`2a1ea8b07d1e10cf530ebccc02822a13b9d379ca`；手动Actions运行`48529773368`成功，Artifact ID为`16395859553`。Windows实际276项通过、1项相邻纸上端对照按环境跳过，Ruff通过。首次运行发现新增脱敏测试误读Windows独占writer.lock，修正为检查实际账本/WAL等文件后，重新手动完整构建通过。
+
+真实Windows ZIP共23,103,234字节，manifest的470项内容全部逐文件SHA-256一致；版本、构建提交、共享核心哈希均匹配。EXE离线自检、本机HTTP、UI资源、自动时间补偿、代理保存/重启、观察默认值、UTF-8 BOM CRLF诊断回读、正常停机及Edge实际1657字节下载均通过，`realOrders=0`。
+
+- Windows ZIP SHA-256：`81b1624ea1b21ec3a8c6167c8599e95b92ed85dd7fea439b94e587e5050901c6`。
+- 源码ZIP为193,491字节、59项内容，SHA-256：`e4e4a544506ff946d2cf3640043d6690e38abb73f194c7d513d85fe8e318db72`；独立源码隔离及stdlib核心检查通过。
+- [固定Windows下载](https://github.com/goodperson888/arbitrage-live-v2/releases/latest/download/arbitrage-live-v2-windows-x64.zip)及其`.sha256`匿名可获取；完整公开下载23,103,234字节、哈希一致，latest重定向确认为v0.2.7。
+- [正式Release](https://github.com/goodperson888/arbitrage-live-v2/releases/tag/v0.2.7)。标签经API核对确实指向上述构建提交。此发行记录为发布后文档补记，不重打包、不移动已验证标签。
+
+这些结果仍限离线、合成行情、Mock认证和本机HTTP。没有使用用户密钥、生成用户API、连接真实账户或做真实资金/链上测试。
