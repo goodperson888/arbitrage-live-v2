@@ -110,9 +110,18 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.self_check:
         import json
+        from .credential_bootstrap import BootstrapError
         from .healthcheck import check
 
-        print(json.dumps(check(), sort_keys=True), flush=True)
+        try:
+            result = check()
+        except BootstrapError as exc:
+            # ASCII JSON also survives legacy Windows console code pages. Only
+            # application-authored SDK errors are exported; provider errors are not.
+            print(json.dumps(dict(offline=True, ok=False, error=dict(
+                code="SDK_DEPENDENCY_UNAVAILABLE", message=str(exc))), sort_keys=True), flush=True)
+            raise SystemExit(1) from None
+        print(json.dumps(result, sort_keys=True), flush=True)
         return
     if args.allow_live and not args.network:
         parser.error("--allow-live requires --network")

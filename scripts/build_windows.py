@@ -221,8 +221,14 @@ def smoke_sdk_overlay(app):
         code.write_bytes(b"# synthetic mismatched SDK file\n")
         result = subprocess.run([str(app / "ArbitrageLiveV2.exe"), "--self-check"], env=environ,
                                 capture_output=True, timeout=60)
-        if result.returncode == 0 or "清单不一致".encode("utf-8") not in result.stdout + result.stderr:
-            raise RuntimeError("Frozen SDK accepted a mismatched runtime file")
+        try:
+            failure = json.loads(result.stdout)
+        except (ValueError, UnicodeError):
+            raise RuntimeError("Frozen SDK rejection did not return machine-readable self-check output") from None
+        error = failure.get("error", {})
+        if (result.returncode != 1 or error.get("code") != "SDK_DEPENDENCY_UNAVAILABLE"
+                or "清单不一致" not in error.get("message", "")):
+            raise RuntimeError("Frozen SDK did not reject a mismatched runtime file with the expected reason")
     finally:
         code.write_bytes(original)
     return dict(sdkMetadataPolicyVersion=1, sdkOverlayUpgrade=True, sdkMixedFilesRejected=True)

@@ -57,6 +57,25 @@ def test_self_check_imports_packaged_dependencies_without_store_or_network(monke
     assert not path.exists()
 
 
+def test_self_check_sdk_failure_is_ascii_json_and_has_no_account_io(monkeypatch, capsys):
+    from arbitrage_live_v2 import healthcheck
+    from arbitrage_live_v2.credential_bootstrap import BootstrapError
+
+    def reject():
+        raise BootstrapError("实盘依赖文件与本版本清单不一致")
+
+    monkeypatch.setattr(healthcheck, "check", reject)
+    monkeypatch.setattr(cli.Store, "__init__", lambda *a, **k: pytest.fail("opened account data"))
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--self-check"])
+    assert exc.value.code == 1
+    output = capsys.readouterr()
+    assert output.out.isascii() and output.err == ""
+    result = json.loads(output.out)
+    assert result == dict(offline=True, ok=False, error=dict(
+        code="SDK_DEPENDENCY_UNAVAILABLE", message="实盘依赖文件与本版本清单不一致"))
+
+
 def test_fixed_archive_overlays_program_without_overwriting_local_data(tmp_path):
     module = builder()
     assert module.WINDOWS_ARCHIVE_NAME == "arbitrage-live-v2-windows-x64.zip"
