@@ -16,3 +16,13 @@
 - 桌面及手机截图已检查；应用离线自检版本0.2.9、SDK0.22.0，核心哈希保持`444776785f9df3f8894f095ee7e4a91d3ef15c9fadbe7d28c30db13c89b97a55`。
 
 本次不改变策略规则、资金计算、执行门控或订单处理；真实账户与撮合边界沿用[0.2.8验收记录](readiness-acceptance-2026-12-11.md)。
+
+
+## Windows发布验收
+
+- 2026-12-11 13:04（北京时间）发布[v0.2.9](https://github.com/goodperson888/arbitrage-live-v2/releases/tag/v0.2.9)。[手动流水线48715223669](https://github.com/goodperson888/arbitrage-live-v2/actions/runs/48715223669)成功，标签与构建提交均为`7691799dd058435ce5fd825a434a0031395a7c61`。
+- Windows独立仓库回归324项通过、1项因无相邻纸上工程跳过；冻结程序离线启动、HTTP/UI、Edge诊断下载、配置重启恢复与正常退出通过，真实订单0笔。
+- Windows包为23,127,769字节，逐项核对472个清单文件；冻结HTML包含左栏连续的资金、轮次、审计卡片。无应用data目录或真实凭据。完整ZIP SHA256：`af77628d575fd565f187830a034254c0aa10c2c3ab8fc9d44ba96b2924a13073`。
+- 已从不带认证的[固定下载入口](https://github.com/goodperson888/arbitrage-live-v2/releases/latest/download/arbitrage-live-v2-windows-x64.zip)实际下载，确认转至v0.2.9，大小、完整SHA256及公开校验文件一致。包名及解压根目录保持原名。
+- 源码包63个清单文件均校验通过，SHA256：`22875e711aeecfac8ddb94ea9030d65a22a639b335af3627b1bb7d11f9badf06`。
+- 演示服务和测试浏览器已关闭，临时端口释放，Mock发送次数0。
