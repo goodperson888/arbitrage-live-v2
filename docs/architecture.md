@@ -59,7 +59,9 @@ SDK 0.22.0 的 `_create` 是已审查但非稳定公共入口。其`validate_cre
 
 当前实现按官方结果入账时的UTC日划分净损益，页面显示北京时间08:00至次日08:00。日亏和高点回撤均加入未决余量、OPEN持仓含费成本及本单新增全损风险；发送前以orderId替换自身已占风险，部分成交不重复计算。全局分配池为分配限额+min(0,累计已实现损益)，不因新实例得到新资金；硬限额同时受当前全局配置和原实例较严者限制。赢单应收不作可用余额；需在平台到账/赎回后只读核对。未经真实账户验收，不将软件交付视为已验证实盘盈利或网络可用性。
 
-资金接口：`POST /api/config/preview`返回未保存的计划、投影、建议与configHash；`POST /api/config`为明确保存。`POST /api/activate`默认复用同包最新实例，`instanceId`可恢复指定旧实例，仅`newInstance:true`明确另建；均回观察，不清全局损失与旧交易。`GET /api/state`新增capital/cycles/payoutReceivable；旧字段保留，`version=0.2.8`、`capital.plan.version=2`，资金风险版本参与运行配置hash。`GET /api/history/cycles`分页读取完整轮次历史。
+资金接口：`POST /api/config/preview`返回未保存的计划、投影、建议与configHash；`POST /api/config`为明确保存。`POST /api/activate`默认复用同包最新实例，`instanceId`可恢复指定旧实例，仅`newInstance:true`明确另建；均回观察，不清全局损失与旧交易。`GET /api/state`新增capital/cycles/payoutReceivable；旧字段保留，`version=0.2.9`、`capital.plan.version=2`，资金风险版本参与运行配置hash。`GET /api/history/cycles`分页读取完整轮次历史。
+
+首页左栏依次显示策略、市场、资金明细、轮次和审计，各卡片独立连续排列；右栏准备检查和行情详情的展开不会推迟左栏轮次记录。1150像素及以下沿用单栏布局。
 
 ## 官方接口参考
 

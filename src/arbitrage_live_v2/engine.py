@@ -1006,7 +1006,7 @@ class Engine:
         issues = readiness.failures(checks)
         status = readiness.summary(checks, state, inst, snap, now, live_enabled=self.live_enabled)
         return dict(
-            version="0.2.8",
+            version="0.2.9",
             network=self.network_settings.snapshot() if self.network_settings else None,
             session=self.session,
             liveEnabled=self.live_enabled,

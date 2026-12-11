@@ -4,7 +4,7 @@
 
 Windows免安装包通过仓库 **Actions → Build Windows (manual) → Run workflow** 手动生成，下载产物后完整解压并运行`Start-Observe.cmd`。无需安装Python。推送、PR或标签不会自动打包。具体步骤见[Windows手动打包](docs/windows-build.md)。
 
-当前版本 **0.2.8** 增加首页实盘准备总状态：当前档检查通过、明确阻断、已开启等待机会、页面状态过期分别显示，列出原因和恢复入口。市场与资金明细排在当前策略下方。开启、签名前及发送前共用检查，最低订单份额不足、账户未认证、数据未预热、校时过期、执行循环或官方结算查询失败均会拦截；页面失联不代表后台已暂停。固定SDK经差异审查升级到`0.22.0`，并兼容订单查询省略`associate_trades`时的成交核对。详见[实盘准备与兼容验收](docs/readiness-acceptance-2026-12-11.md)。应用自动补偿时间和本机诊断导出继续保留。
+当前版本 **0.2.9** 将“轮次收益与赢后仍净亏记录”紧接在左栏资金明细后方，右侧检查列表较长或展开时也不会把轮次卡片向下推。首页实盘准备总状态、开启/签名前/发送前共用检查、页面过期保护和官方SDK 0.22.0成交核对继续保留。详见[实盘准备与兼容验收](docs/readiness-acceptance-2026-12-11.md)及[布局验收](docs/layout-acceptance-2026-12-11.md)。
 
 [下载Windows最新版（固定链接）](https://github.com/goodperson888/arbitrage-live-v2/releases/latest/download/arbitrage-live-v2-windows-x64.zip)；[本地代理配置与排障](docs/network-settings.md)、[0.2.3静止盘口发行验收](docs/book-release-acceptance-2026-12-08.md)及[0.2.2校时与固定下载验收](docs/clock-release-acceptance-2026-12-08.md)。0.2.0构建记录保留在[Windows发行验收](docs/windows-acceptance-2026-12-08.md)。
 
