@@ -1,6 +1,5 @@
 """Offline distribution check. Does not read credentials or create account clients."""
 
-from importlib.metadata import version
 from pathlib import Path
 
 from .core import PortableCore
@@ -11,6 +10,9 @@ from .readiness import VERSION as READINESS_VERSION
 
 
 def check():
+    from .credential_bootstrap import require_sdk
+    from .sdk_compat import status as sdk_status
+    sdk = require_sdk()  # Select verified frozen metadata before the first SDK import.
     core = PortableCore()
     core.require()
     static = Path(__file__).with_name("static")
@@ -23,16 +25,13 @@ def check():
     from eth_hash.backends.pycryptodome import keccak256
     import httpx  # noqa: F401
     from .sdk_clock import install  # noqa: F401
-    from .credential_bootstrap import require_sdk
     from polymarket._internal.l1_auth import sign_api_key_auth  # noqa: F401
     from polymarket._internal.wallet import try_classify_wallet_type  # noqa: F401
     from polymarket._internal.actions.auth import build_l1_auth_headers  # noqa: F401
 
-    require_sdk()
-
     assert len(keccak256(b"V2 offline build check")) == 32
-    sdk = version("polymarket-client")
-    if sdk != "0.22.0":
+    from polymarket.version import __version__ as sdk_version
+    if sdk_version != sdk:
         raise RuntimeError("Unexpected SDK version")
     clock = ApplicationClock(wall=lambda: 1_000_000_000, monotonic_ns=lambda: 0)
     samples = [dict(source=s,status="ok",offsetLowerUs=a,offsetUpperUs=b)
@@ -41,10 +40,12 @@ def check():
     if calibrated["status"] != "synced" or clock.now_us() != 1_000_629_000 or calibrated["uncertaintyUs"] != 102000:
         raise RuntimeError("Automatic application clock self-check failed")
     return dict(
-        application="arbitrage-live-v2", version="0.2.9", runtime=core.descriptor, sdk=sdk, offline=True,
+        application="arbitrage-live-v2", version="0.2.10", runtime=core.descriptor, sdk=sdk, offline=True,
         bookFreshnessPolicyVersion=POLICY_VERSION,
         clockPolicyVersion=CLOCK_POLICY_VERSION, automaticClockSelfCheck=True,
         credentialBootstrapPolicyVersion=1,
         readinessPolicyVersion=READINESS_VERSION,
         tradeReconciliationPolicyVersion=1,
+        sdkMetadataPolicyVersion=1,
+        sdkMetadata=sdk_status(),
     )

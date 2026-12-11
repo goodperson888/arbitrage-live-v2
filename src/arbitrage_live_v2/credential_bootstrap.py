@@ -6,10 +6,10 @@ SDK supplies ClobAuth signing and response parsing, without SecureClient.create(
 
 from __future__ import annotations
 
-import importlib.metadata
 import re
 
 from .common import Rejected
+from .sdk_compat import SdkError, require as require_sdk_version
 
 FIELDS = ("PRIVATE_KEY", "API_KEY", "API_SECRET", "API_PASSPHRASE", "WALLET")
 CONFIRMATION = "生成或恢复交易API凭据"
@@ -43,11 +43,9 @@ def validate_values(values):
 
 def require_sdk():
     try:
-        installed = importlib.metadata.version("polymarket-client")
-    except importlib.metadata.PackageNotFoundError:
-        installed = None
-    if installed != "0.22.0":
-        raise BootstrapError("账户连接需要 polymarket-client==0.22.0，请使用包含实盘依赖的完整安装包")
+        return require_sdk_version()
+    except SdkError as exc:
+        raise BootstrapError(str(exc)) from None
 
 
 def bootstrap(values, *, mode, proxy, clock):

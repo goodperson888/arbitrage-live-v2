@@ -73,6 +73,8 @@ def smoke_test(executable, descriptor):
         raise RuntimeError("Frozen distribution is missing the current book evidence policy")
     if health.get("clockPolicyVersion") != CLOCK_POLICY_VERSION or health.get("automaticClockSelfCheck") is not True:
         raise RuntimeError("Frozen distribution is missing automatic clock compensation")
+    if health.get("sdkMetadataPolicyVersion") != 1 or health.get("sdkMetadata", {}).get("source") != "verified-frozen-manifest":
+        raise RuntimeError("Frozen distribution did not verify its own SDK files")
     with tempfile.TemporaryDirectory(prefix="arb-v2-exe-smoke-") as temp:
         for attempt in range(2):
             process = subprocess.Popen(
@@ -198,6 +200,34 @@ def smoke_test(executable, descriptor):
     )
 
 
+def smoke_sdk_overlay(app):
+    """Exercise a real frozen exe with upgrade residue, then restore the build stage."""
+    environ = {k: v for k, v in os.environ.items() if not k.startswith("ARB_V2_")}
+    environ["PYTHONUTF8"] = "1"
+    old = app / "_internal/polymarket_client-0.21.0.dist-info"
+    old.mkdir()  # Stage is fresh; never delete an existing user installation.
+    try:
+        (old / "METADATA").write_text("Metadata-Version: 2.1\nName: polymarket-client\nVersion: 0.21.0\n")
+        result = subprocess.run([str(app / "ArbitrageLiveV2.exe"), "--self-check"], env=environ,
+                                capture_output=True, text=True, encoding="utf-8", timeout=60, check=True)
+        health = json.loads(result.stdout)
+        if health.get("sdk") != "0.22.0" or health.get("sdkMetadata", {}).get("ignoredMetadataVersions") != ["0.21.0"]:
+            raise RuntimeError("Frozen upgrade selected stale SDK metadata")
+    finally:
+        shutil.rmtree(old)
+    code = app / "_internal/polymarket/version.py"
+    original = code.read_bytes()
+    try:
+        code.write_bytes(b"# synthetic mismatched SDK file\n")
+        result = subprocess.run([str(app / "ArbitrageLiveV2.exe"), "--self-check"], env=environ,
+                                capture_output=True, timeout=60)
+        if result.returncode == 0 or "清单不一致".encode("utf-8") not in result.stdout + result.stderr:
+            raise RuntimeError("Frozen SDK accepted a mismatched runtime file")
+    finally:
+        code.write_bytes(original)
+    return dict(sdkMetadataPolicyVersion=1, sdkOverlayUpgrade=True, sdkMixedFilesRejected=True)
+
+
 def build():
     if os.name != "nt" or struct.calcsize("P") != 8 or platform.machine().lower() not in {"amd64", "x86_64"}:
         raise RuntimeError("Build this distribution on Windows x64 (use the manual GitHub workflow)")
@@ -248,21 +278,24 @@ def build():
         for name in ("README.md", "requirements-live.lock", "core-snapshot.json"):
             shutil.copyfile(ROOT / name, app / name)
         shutil.copytree(ROOT / "docs", app / "docs")
-        verification = smoke_test(app / "ArbitrageLiveV2.exe", core.descriptor)
-        core.require()
         manifest = dict(
             application="arbitrage-live-v2",
             version=version,
             platform="windows-x64",
             commit=os.environ.get("GITHUB_SHA"),
             runtime=core.descriptor,
-            verification=verification,
+            verification={},
             contents={
                 str(p.relative_to(app)).replace("\\", "/"): hashlib.sha256(p.read_bytes()).hexdigest()
                 for p in sorted(app.rglob("*"))
                 if p.is_file()
             },
         )
+        (app / "manifest.json").write_bytes(canonical(manifest))
+        verification = smoke_test(app / "ArbitrageLiveV2.exe", core.descriptor)
+        verification.update(smoke_sdk_overlay(app))
+        core.require()
+        manifest["verification"] = verification
         (app / "manifest.json").write_bytes(canonical(manifest))
         output = output_dir / WINDOWS_ARCHIVE_NAME
         checksum = archive_release(app, output)

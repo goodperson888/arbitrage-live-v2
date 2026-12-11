@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-import importlib.metadata
 import os
 from dataclasses import asdict
 from decimal import Decimal as D, ROUND_FLOOR, ROUND_HALF_UP
 
 from .common import Rejected, dec, digest, now_us
 from .pricing import fee_per_share
-from .credential_bootstrap import FIELDS, bootstrap, validate_values
+from .credential_bootstrap import FIELDS, bootstrap, require_sdk, validate_values
 
 
 class DisabledTransport:
@@ -112,8 +111,7 @@ class VenueTransport:
             return
         if not all(self.credential_status().values()):
             raise Rejected("缺少 V2 本地凭据，请在页面填写或配置 ARB_V2 专用环境变量")
-        if importlib.metadata.version("polymarket-client") != "0.22.0":
-            raise Rejected("真实通道需要 polymarket-client==0.22.0")
+        require_sdk()
         from polymarket import ApiKeyCreds, SecureClient
 
         # validate_credentials=True can create/derive credentials when validation fails.

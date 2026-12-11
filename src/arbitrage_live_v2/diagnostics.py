@@ -11,6 +11,7 @@ import threading
 import time
 
 from . import __version__
+from .sdk_compat import status as sdk_status
 from .book_freshness import POLICY_VERSION, REASONS as BOOK_REASONS
 from .time_sync import REASONS
 
@@ -125,7 +126,7 @@ def report(engine):
                           restartRequired=settings["restartRequired"] is True)
     descriptor = engine.core.descriptor or {}
     runtime = {k: descriptor[k] for k in ("family", "apiVersion", "version", "sourceHash") if k in descriptor}
-    return dict(schemaVersion=1, application="arbitrage-live-v2", version=__version__, generatedUs=now,
+    return dict(schemaVersion=1, application="arbitrage-live-v2", version=__version__, sdk=sdk_status(), generatedUs=now,
                 utc=datetime.fromtimestamp(now / 1e6, timezone.utc).isoformat(),
                 localUtcOffsetMinutes=int(datetime.now().astimezone().utcoffset().total_seconds() // 60),
                 system=dict(os=platform.system(), release=platform.release(), machine=platform.machine()),

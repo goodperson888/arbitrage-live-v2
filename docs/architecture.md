@@ -17,6 +17,7 @@
 | `order_rules.py` | FAK BUY最小份额、tick与固定SDK精度，独立于1U理论探测 |
 | `engine.py` | 独立实例、观察状态、风控门、订单关联、成交去重、结算与资金模型反馈 |
 | `transport.py` | 固定官方SDK边界，签名、一次发送、只读核对和显式撤单 |
+| `sdk_compat.py` | 核验本包exe/SDK清单并选择精确版本元数据，兼容覆盖升级残留；源码环境严格检查实际安装版本 |
 | `credential_bootstrap.py` | 用户明确触发的固定CLOB认证端点、官方L1签名及响应解析，显式代理与校时，无交易或链上操作 |
 | `account_setup.py` | 内存账户设置任务、并发互斥、结果原子应用与脱敏状态；不持久化凭据 |
 | `store.py` | 独占写锁、SQLite WAL/FULL、原子账户与事件提交、审计哈希链 |
@@ -59,7 +60,7 @@ SDK 0.22.0 的 `_create` 是已审查但非稳定公共入口。其`validate_cre
 
 当前实现按官方结果入账时的UTC日划分净损益，页面显示北京时间08:00至次日08:00。日亏和高点回撤均加入未决余量、OPEN持仓含费成本及本单新增全损风险；发送前以orderId替换自身已占风险，部分成交不重复计算。全局分配池为分配限额+min(0,累计已实现损益)，不因新实例得到新资金；硬限额同时受当前全局配置和原实例较严者限制。赢单应收不作可用余额；需在平台到账/赎回后只读核对。未经真实账户验收，不将软件交付视为已验证实盘盈利或网络可用性。
 
-资金接口：`POST /api/config/preview`返回未保存的计划、投影、建议与configHash；`POST /api/config`为明确保存。`POST /api/activate`默认复用同包最新实例，`instanceId`可恢复指定旧实例，仅`newInstance:true`明确另建；均回观察，不清全局损失与旧交易。`GET /api/state`新增capital/cycles/payoutReceivable；旧字段保留，`version=0.2.9`、`capital.plan.version=2`，资金风险版本参与运行配置hash。`GET /api/history/cycles`分页读取完整轮次历史。
+资金接口：`POST /api/config/preview`返回未保存的计划、投影、建议与configHash；`POST /api/config`为明确保存。`POST /api/activate`默认复用同包最新实例，`instanceId`可恢复指定旧实例，仅`newInstance:true`明确另建；均回观察，不清全局损失与旧交易。`GET /api/state`新增capital/cycles/payoutReceivable；旧字段保留，`version=0.2.10`、`capital.plan.version=2`，资金风险版本参与运行配置hash。`GET /api/history/cycles`分页读取完整轮次历史。
 
 首页左栏依次显示策略、市场、资金明细、轮次和审计，各卡片独立连续排列；右栏准备检查和行情详情的展开不会推迟左栏轮次记录。1150像素及以下沿用单栏布局。
 
