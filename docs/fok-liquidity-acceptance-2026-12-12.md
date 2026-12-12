@@ -35,3 +35,13 @@ FOK的零成交拒绝不算输，不推进档位。已发请求超时不能当�
 本地388项Python测试全部通过（11.77秒），Ruff与JavaScript语法检查通过。新增18项覆盖累计多档、上限外深度排除、80%精确边界、含费口径、占比配置/哈希、理论1U信号独立、两次深度复查、FOK签名及误降级拒绝、多价格异步确认、零成交不推进/不补单、异常最终部分停止及旧FAK恢复不改审计。本机HTTP已验证草稿与保存配置分别返回同一执行规则。自检版本0.2.13、SDK0.22.0、FOK/80%规则版本1；共享核心哈希保持444776785f9df3f8894f095ee7e4a91d3ef15c9fadbe7d28c30db13c89b97a55。
 
 真实浏览器在1366×900及375×900检查：页面显示0.2.13、FOK及保存占比，80%→60%草稿预检后保存→80%恢复均保持观察；UP最优一档不足但两档合计通过，DOWN完整预算够但余量不足的中文原因正确显示，上限外大额挂单未计入；整页无横向溢出。截图保存在本地output/playwright/fok-depth-desktop.png与fok-depth-mobile.png，不随发行包带出。临时模拟服务与浏览器均已停止，outboundRequests=0。
+
+## Windows发布核对
+
+2026-12-12已手动构建并发布v0.2.13。构建提交为`af12a78f2302c8e238b2b06a52cd51644f031d6e`，手动流水线[48967289188](https://github.com/goodperson888/arbitrage-live-v2/actions/runs/48967289188)完成。Windows回归387项通过、1项因独立仓库不含research全量候选而跳过；本机完整388项通过。
+
+冻结EXE自检、本机HTTP、Edge真实诊断下载及版本/FOK/80%显示、SDK覆盖升级与混装拒绝、重启数据保留和正常退出均通过，清单realOrders=0。Windows ZIP为23,174,586字节，476份文件逐项核对；SHA-256为`a9e079bf96de10548c7a10f5181e779c2056c9543743270dbc2d4faeb7e4e969`。独立源码包241,984字节，72份文件逐项核对；SHA-256为`e819243f0396508e461a82c6bfd7182428d32a8e446e7af4eb6df3e6514684b1`。
+
+[最新版固定下载](https://github.com/goodperson888/arbitrage-live-v2/releases/latest/download/arbitrage-live-v2-windows-x64.zip)及其.sha256均以未登录请求实测HTTP 200，下载后再次核对大小、0.2.13版本、构建提交、FOK/80%清单及全部文件哈希。包名与目录仍为`arbitrage-live-v2-windows-x64.zip` → `ArbitrageLiveV2/`；包内不含用户data、凭据或交易账本。
+
+退出旧程序、备份原data后完整解压覆盖，保留7897等本机代理设置。启动仍回观察，原档位/轮次/未决账本保留；审阅“设置与风控 → 运行金额与上限 → 盘口占用上限 / %”后再由用户明确开启实盘。流水线保持仅workflow_dispatch，推送或标签不会自动打包。真实资金撮合尚未验收。
