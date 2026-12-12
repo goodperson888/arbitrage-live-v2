@@ -64,6 +64,8 @@ async def _check(address, websocket_url, downloads, version):
                 await asyncio.sleep(.1)
             if await evaluate("document.getElementById('app-version')?.textContent") != version:
                 raise RuntimeError("Browser displayed a stale or missing runtime version")
+            if not await evaluate("document.getElementById('execution-policy-summary').textContent.includes('FOK') && document.querySelector('[name=maxDepthUsagePct]').value==='80'"):
+                raise RuntimeError("Browser did not show FOK and saved aggregate depth headroom")
             await evaluate("document.getElementById('export-diagnostics').click(); true")
             while not await evaluate("!document.getElementById('diagnostics-download').hidden"):
                 if time.monotonic() > deadline:
@@ -85,7 +87,7 @@ async def _check(address, websocket_url, downloads, version):
                     or value["version"] != version or value["liveEnabled"]):
                 raise RuntimeError("Browser downloaded an empty or inconsistent diagnostic report")
             return dict(completed=True, bytes=len(body), localHttpAttachment=True, matchesPreview=True,
-                        renderedVersion=True)
+                        renderedVersion=True, fokDepthPolicy=True)
         finally:
             try:
                 await call("Browser.close")

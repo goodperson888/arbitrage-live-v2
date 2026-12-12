@@ -118,16 +118,17 @@ class PortableCore:
             error=error,
             path=str(self.directory) if self.directory else None,
             runtime=self.descriptor,
-            host="0.2.12",
+            host="0.2.13",
             contract="strategy_bundle_v1",
         )
 
 
 def run_config_hash(bundle, config):
+    from .liquidity_guard import policy
     return digest(
         dict(
             contentHash=bundle["contentHash"],
             overrides=config,
-            execution=dict(orderDelayUs=0, feeSource="venue", orderType="FAK"),
+            execution=dict(orderDelayUs=0, feeSource="venue", **policy(config)),
         )
     )

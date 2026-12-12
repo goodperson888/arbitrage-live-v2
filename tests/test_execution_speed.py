@@ -277,6 +277,7 @@ def test_real_pinned_sdk_uses_prewarmed_parameters_without_request_during_sign(m
         before = list(calls)
         signed = t.prepare(request())
         assert signed['metadataWarmed'] is True and calls == before
+        assert signed['orderType'] == 'FOK' and t.prepared['local'].order_type == 'FOK'
         assert 'signature' not in signed
     finally:
         t.close()

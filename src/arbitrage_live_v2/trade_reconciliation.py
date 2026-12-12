@@ -1,4 +1,4 @@
-"""Read-only FAK taker-trade lookup independent of deprecated associate_trades.
+"""Read-only FOK/legacy FAK taker-trade lookup independent of deprecated associate_trades.
 
 Neither a missing list nor a terminal order status proves a zero fill. Receipt
 trade ids and matched quantity remain obligations until independently resolved.

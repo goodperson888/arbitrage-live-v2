@@ -44,7 +44,7 @@ class SDKStub:
             maker="0x" + "a" * 40,
             maker_amount=1910000,
             metadata="0x" + "0" * 64,
-            order_type="FAK",
+            order_type="FOK",
             salt=1,
             side="BUY",
             signature="0xTEST",
@@ -87,7 +87,7 @@ class SDKStub:
         return Obj(iter_items=lambda: iter([t]))
 
 
-def test_official_sdk_signing_boundary_is_fak_capped_and_one_send():
+def test_official_sdk_signing_boundary_is_fok_capped_and_one_send():
     sdk = SDKStub()
     transport = VenueTransport(client=sdk)
     prepared = transport.prepare(request())
@@ -96,7 +96,7 @@ def test_official_sdk_signing_boundary_is_fak_capped_and_one_send():
     assert result["remoteId"] == request()["remoteId"]
     assert [c[0] for c in sdk.calls] == ["sign", "post"]
     kw = sdk.calls[0][1]
-    assert kw["order_type"] == "FAK" and kw["side"] == "BUY"
+    assert kw["order_type"] == "FOK" and kw["side"] == "BUY"
     assert kw["amount"] == D("1.91") and kw["max_spend"] == "2" and kw["max_price"] == ".5"
     with pytest.raises(KeyError):
         transport.submit(request())  # A signed request cannot be reused.

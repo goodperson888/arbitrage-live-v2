@@ -208,7 +208,7 @@ class VenueTransport:
             amount=amount,
             max_spend=request["budget"],
             max_price=request["cap"],
-            order_type="FAK",
+            order_type="FOK",
         )
         check(request["budget"], request["cap"], request["quote"], request["execution"]["rules"],
               encoded=(signed.maker_amount, signed.taker_amount))
@@ -217,7 +217,7 @@ class VenueTransport:
         # Never persist a reusable signed order. Non-secret fields allow operator correlation.
         fields = asdict(signed)
         fields.pop("signature", None)
-        if signed.order_type != "FAK" or str(signed.token_id) != request["tokenId"]:
+        if signed.order_type != "FOK" or str(signed.token_id) != request["tokenId"]:
             raise Rejected("SDK 签名结果与意图不符")
         self.prepared[request["id"]] = signed
         return dict(
@@ -229,6 +229,7 @@ class VenueTransport:
             takerAmount=str(signed.taker_amount),
             createdUs=self.clock(),
             metadataWarmed=metadata_warmed,
+            orderType="FOK",
         )
 
     def submit(self, order):

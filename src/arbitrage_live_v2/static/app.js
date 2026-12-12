@@ -138,6 +138,7 @@ function renderCapital(parent,c,title){
   parent.replaceChildren();if(!c){empty(parent,'激活策略后生成资金计划');return;}
   parent.append(el('h3',title));const summary=el('div',undefined,'rules');
   kv(summary,'当前方案',c.config?.capitalMode==='full'||(!c.config&&state.config.capitalMode==='full')?'完整资金计划':'自定义硬限额，允许提前停止');
+  if(c.executionPolicy){kv(summary,'订单成交要求','FOK整单成交或零成交，允许限价内跨档');kv(summary,'限价内累计深度占用上限',`${c.executionPolicy.maxDepthUsagePct}%（含费口径）`);}
   kv(summary,'首档 / 最大单笔',`${money(c.plan.baseAmount)} / ${money(c.plan.maxOrder)} U`);
   kv(summary,c.plan.maxLevels===11?'完整11笔最坏累计':'单笔含费预算',`${money(c.plan.fullRound)} U`);
   kv(summary,'当前 / 下一笔',c.plan.failureStopped?'第11档失败停止':`第${c.plan.currentLevel}档 / ${money(c.plan.nextBudget)} U`);

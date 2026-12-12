@@ -78,10 +78,17 @@ def test_local_http_import_preview_activate_config_pause_and_csrf(env):
         post("/api/import", b, token)
         activated = post("/api/activate", dict(contentHash=b["contentHash"]), token)
         assert activated["result"]["instanceId"]
-        post("/api/config", dict(baseAmount="2"), token)
+        before_config = json.loads(get("/api/state")[1])
+        draft = post("/api/config/preview", dict(baseAmount="2", maxDepthUsagePct="65"), token)["result"]
+        assert draft["executionPolicy"]["orderType"] == "FOK"
+        assert draft["executionPolicy"]["maxDepthUsagePct"] == "65"
+        assert json.loads(get("/api/state")[1])["config"] == before_config["config"]
+        post("/api/config", dict(baseAmount="2", maxDepthUsagePct="65"), token)
         post("/api/live/pause", {}, token)
         final = json.loads(get("/api/state")[1])
         assert not final["liveEnabled"] and final["config"]["baseAmount"] == "2"
+        assert final["executionPolicy"]["maxDepthUsagePct"] == "65"
+        assert final["executionPolicy"]["orderType"] == "FOK"
         assert env.transport.posts == 0
         env.engine.transport = VenueTransport(environ={})
         synthetic = dict(API_SECRET="synthetic-http-only-secret")

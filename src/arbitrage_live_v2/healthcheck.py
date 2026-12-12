@@ -7,6 +7,7 @@ from .book_freshness import POLICY_VERSION
 from .application_clock import ApplicationClock
 from .time_sync import POLICY_VERSION as CLOCK_POLICY_VERSION, evaluate
 from .readiness import VERSION as READINESS_VERSION
+from .liquidity_guard import policy as execution_policy
 
 
 def check():
@@ -42,7 +43,7 @@ def check():
     if calibrated["status"] != "synced" or clock.now_us() != 1_000_629_000 or calibrated["uncertaintyUs"] != 102000:
         raise RuntimeError("Automatic application clock self-check failed")
     return dict(
-        application="arbitrage-live-v2", version="0.2.12", runtime=core.descriptor, sdk=sdk, offline=True,
+        application="arbitrage-live-v2", version="0.2.13", runtime=core.descriptor, sdk=sdk, offline=True,
         bookFreshnessPolicyVersion=POLICY_VERSION,
         clockPolicyVersion=CLOCK_POLICY_VERSION, automaticClockSelfCheck=True,
         credentialBootstrapPolicyVersion=1,
@@ -51,5 +52,6 @@ def check():
         sdkMetadataPolicyVersion=1,
         publicFeedPolicyVersion=1,
         executionTimingPolicyVersion=EXECUTION_VERSION,
+        executionPolicy=execution_policy({}),
         sdkMetadata=sdk_status(),
     )

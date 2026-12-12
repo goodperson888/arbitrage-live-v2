@@ -43,6 +43,8 @@
 <div class="two-columns"><article class="panel"><h2>运行金额与上限</h2><p class="muted">所有预算含费用。暂停且无未结交易时可修改；未完成轮次不能改变首档。日亏与回撤检查“全部未结风险 + 下一单全损”，超过硬上限即拒绝。</p><form id="config-form" class="config-grid">
 <label>资金运行方案<select name="capitalMode"><option value="custom">自定义硬限额（允许提前停档）</option><option value="full">完整资金计划（保存时检查限额兼容）</option></select><small>完整计划不保证余额、流动性或网络可走完。</small></label>
 <label>首档金额覆盖 / U<input name="baseAmount" type="number" min="0.01" max="1000000" step="0.01" placeholder="留空使用策略包的 1U"><small>首个机会始终按原始1U探测，扩额只检查一次。</small></label>
+<label>盘口占用上限 / %<input name="maxDepthUsagePct" type="number" min="1" max="100" step="0.01" required><small>默认80：100U订单需限价内至少125U累计深度。所有允许卖盘档位合计，预算含费。</small></label>
+<p id="execution-policy-summary" class="muted">FOK整单成交或零成交：可跨策略限价以内的多个卖盘档位，不抬高原限价。整单以签名订单为准，实际支出可能因价格改善、费用与取整低于预算；零成交不计输赢、不补单。盘口余量不保证平台成交，超时仍冻结核对。</p>
 <label>分配资金上限 / U<input name="allocation" type="number" min="0.01" max="1000000" step="0.01" required><small>本地资金限制，实际余额以平台核对为准。</small></label>
 <label>单笔预算上限 / U<input name="maxOrder" type="number" min="0.01" max="1000000" step="0.01" required></label>
 <label>总风险敞口上限 / U<input name="maxExposure" type="number" min="0.01" max="1000000" step="0.01" required></label>

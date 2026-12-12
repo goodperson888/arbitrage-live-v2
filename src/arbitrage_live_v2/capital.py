@@ -5,6 +5,7 @@ from __future__ import annotations
 from decimal import Decimal as D, ROUND_CEILING
 
 from .common import Rejected, dec
+from .liquidity_guard import DEFAULT_USAGE_PCT, VERSION as EXECUTION_VERSION, policy
 
 VERSION = 2
 LIMITS = ("allocation", "maxOrder", "maxExposure", "maxDailyLoss", "maxDrawdown")
@@ -18,7 +19,7 @@ LABELS = dict(
 
 
 def normalize_config(current, changes):
-    if not isinstance(changes, dict) or set(changes) - {*LIMITS, "baseAmount", "capitalMode"}:
+    if not isinstance(changes, dict) or set(changes) - {*LIMITS, "baseAmount", "capitalMode", "maxDepthUsagePct"}:
         raise Rejected("配置包含未知字段")
     result = dict(current)
     for key, value in changes.items():
@@ -26,6 +27,8 @@ def normalize_config(current, changes):
             if value not in {"custom", "full"}:
                 raise Rejected("资金方案必须为完整计划或自定义限额")
             result[key] = value
+        elif key == "maxDepthUsagePct":
+            result[key] = str(dec(value, minimum=1, maximum=100))
         else:
             result[key] = (
                 None
@@ -33,6 +36,9 @@ def normalize_config(current, changes):
                 else str(dec(value, minimum="0.01", maximum="1000000"))
             )
     result.setdefault("capitalMode", "custom")
+    result.setdefault("maxDepthUsagePct", DEFAULT_USAGE_PCT)
+    result["executionPolicyVersion"] = EXECUTION_VERSION
+    policy(result)
     result["riskVersion"] = VERSION
     if any(dec(result[key]) > dec(result["allocation"]) for key in ("maxOrder", "maxExposure")):
         raise Rejected("单笔和总敞口上限不能超过分配资金上限")

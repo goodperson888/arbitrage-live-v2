@@ -1,4 +1,4 @@
-"""FAK BUY execution constraints, independent of the core's theoretical probe.
+"""FOK BUY execution constraints, independent of the core's theoretical probe.
 
 Precision matches polymarket-client==0.22.0. Minimum shares come from the
 CLOB book/market metadata, not Gamma's differently documented orderMinSize.
@@ -10,6 +10,7 @@ from decimal import Decimal as D, ROUND_FLOOR
 
 from .common import Rejected, dec, digest
 from .pricing import fee_per_share
+from . import liquidity_guard
 
 SHARE_DECIMALS = {D(".1"): 3, D(".01"): 4, D(".005"): 5, D(".0025"): 6, D(".001"): 5, D(".0001"): 6}
 
@@ -24,7 +25,7 @@ def constraints(fee, book):
     if tick not in SHARE_DECIMALS:
         raise Rejected("当前价格tick不受固定SDK支持，等待兼容精度")
     return dict(
-        orderType="FAK",
+        orderType=liquidity_guard.ORDER_TYPE,
         side="BUY",
         tickSize=str(tick),
         minShares=str(dec(minimum, minimum="0.000001")),
@@ -36,9 +37,11 @@ def constraints(fee, book):
 
 def check(budget, cap, quote, rules, *, encoded=None):
     budget, cap = dec(budget), dec(cap)
+    if rules.get("orderType", liquidity_guard.ORDER_TYPE) != liquidity_guard.ORDER_TYPE:
+        raise Rejected("新增订单必须使用FOK整单成交或零成交；旧订单仅允许继续对账")
     tick = dec(rules["tickSize"])
     if tick not in SHARE_DECIMALS or not tick <= cap <= 1 - tick or cap % tick:
-        raise Rejected(f"FAK价格 {cap} 必须为tick {tick}的整数倍且在[tick,1−tick]内；不自动抬价")
+        raise Rejected(f"FOK价格 {cap} 必须为tick {tick}的整数倍且在[tick,1−tick]内；不自动抬价")
     rate, exponent = dec(rules["rate"]), dec(rules["exponent"])
     unit = fee_per_share(cap, rate, exponent)
     requested = dec(quote["principal"]).quantize(D(".01"), rounding=ROUND_FLOOR)
@@ -49,13 +52,13 @@ def check(budget, cap, quote, rules, *, encoded=None):
         maker, taker = encoded
         actual_amount, actual_shares = dec(maker) / 1000000, dec(taker) / 1000000
         if actual_amount != amount or actual_shares != shares:
-            raise Rejected("SDK实际签名金额/份额与本地FAK精度预检不一致；等待重新核验市场约束")
+            raise Rejected("SDK实际签名金额/份额与本地FOK精度预检不一致；等待重新核验市场约束")
     if amount <= 0 or shares <= 0 or amount >= shares * (cap + D(".0001")):
-        raise Rejected("FAK取整后金额/份额无法保持价格保护；需审阅首档预算或等待合适盘口")
+        raise Rejected("FOK取整后金额/份额无法保持价格保护；需审阅首档预算或等待合适盘口")
     minimum = dec(rules["minShares"])
     if shares < minimum:
         raise Rejected(
-            f"FAK编码份额 {shares} 小于CLOB最小 {minimum} 份；预算{budget}U含费，"
+            f"FOK编码份额 {shares} 小于CLOB最小 {minimum} 份；预算{budget}U含费，"
             f"费前本金仅{amount}U。需满足取整后本金/限价≥{minimum}份；请审阅首档，不自动加额"
         )
     return dict(
@@ -76,11 +79,11 @@ def execution_cap(strategy_cap, rules):
     cap, tick = dec(strategy_cap), dec(rules["tickSize"])
     result = (cap / tick).to_integral_value(rounding=ROUND_FLOOR) * tick
     if result < tick:
-        raise Rejected("原策略限价低于最小tick，无合法FAK价格；不抬高原策略价格上限")
+        raise Rejected("原策略限价低于最小tick，无合法FOK价格；不抬高原策略价格上限")
     return result
 
 
-def preview(snap, now, budget, strategy_cap, max_book_age):
+def preview(snap, now, budget, strategy_cap, max_book_age, config=None):
     from .pricing import fresh, quote_budget
 
     results = []
@@ -99,12 +102,14 @@ def preview(snap, now, budget, strategy_cap, max_book_age):
             if not quote:
                 raise Rejected("合法tick限价内完整预算深度不足")
             details = check(budget, cap, quote, rules)
+            liquidity = liquidity_guard.evaluate(book["asks"], budget, cap, fee, config or {})
             results.append(
                 dict(
                     side=side,
-                    allowed=True,
-                    message=f"编码{details['shares']}份 / 最小{rules['minShares']}份；限价{cap}",
+                    allowed=liquidity["allowed"],
+                    message=f"编码{details['shares']}份 / 最小{rules['minShares']}份；" + liquidity["message"],
                     details=details,
+                    liquidity=liquidity,
                 )
             )
         except Rejected as exc:

@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from decimal import Decimal as D
 from uuid import uuid4
 
-from . import accounting, capital, risk, order_rules, readiness
+from . import accounting, capital, risk, order_rules, readiness, liquidity_guard
 from .audit import ACCOUNT_FIELDS, decision_evidence, decision_id, evidence_copy, link, snapshot_evidence
 from .common import Rejected, canonical, dec, digest, now_us, safe_error
 from .core import run_config_hash
@@ -100,6 +100,7 @@ class Engine:
         self.store.verify_events()
         with self.store.transaction() as state:
             accounting.migrate(self.store, state)
+            liquidity_guard.migrate(self.store, state)
             state["wallet"]["atUs"] = 0
             if not self.core.error:
                 for bundle in state["bundles"].values():
@@ -186,7 +187,9 @@ class Engine:
             return result
         result["executionPreview"] = order_rules.preview(
             snap or self.feed.snapshot(), now, result["plan"]["nextBudget"],
-            self.core.runtime.price_cap(bundle["strategy"]["definition"]), inst["config"]["maxBookAgeUs"])
+            self.core.runtime.price_cap(bundle["strategy"]["definition"]), inst["config"]["maxBookAgeUs"],
+            inst["config"])
+        result["executionPolicy"] = liquidity_guard.policy(inst["config"])
         return result
 
     def preview_config(self, changes):
@@ -391,7 +394,7 @@ class Engine:
             data_status = self.core.data_status(spec, snap.get("market"), snap["feed"], snap["data"], now,
                                                 inst["account"])
             preview = order_rules.preview(snap, now, budget, self.core.runtime.price_cap(spec),
-                                          inst["config"]["maxBookAgeUs"])
+                                          inst["config"]["maxBookAgeUs"], inst["config"])
         basis = getattr(self.feed, "time_basis", None)
         context = dict(
             core=core_status, liveAllowed=self.allow_live, transportReal=self.transport.real,
@@ -621,8 +624,12 @@ class Engine:
         if not result:
             raise Rejected("最终完整预算深度不足")
         execution = order_rules.check(pending["budget"], venue_cap, result, rules)
+        liquidity = liquidity_guard.require(snap["books"][pending["side"]]["asks"], pending["budget"],
+                                            venue_cap, fee, inst["config"])
         order = dict(
             execution=execution,
+            executionPolicy=liquidity_guard.policy(inst["config"]),
+            liquidity=liquidity,
             cycleId=inst["account"]["cycleId"],
             riskVersion=capital.VERSION,
             riskProjection=risk.project(state, inst, now, pending["budget"]),
@@ -709,6 +716,8 @@ class Engine:
             issues.append("实盘授权已撤销或策略已切换")
         if order.get("clockGeneration", 0) != snap["feed"].get("timeSync", {}).get("generation", 0):
             issues.append("应用时间基准已重新校准；旧订单意图失效，等待新行情与新机会")
+        if order.get("executionPolicy") != liquidity_guard.policy(inst["config"]):
+            issues.append("执行规则或盘口占比配置已改变；旧意图不再发送")
         market = snap.get("market")
         if (not market or market["marketId"] != order["market"]["marketId"]
                 or market["conditionId"] != order["market"]["conditionId"]
@@ -725,6 +734,9 @@ class Engine:
                                      dec(order["cap"]), rate=rules["rate"], exponent=rules["exponent"])
                 if not quote:
                     raise Rejected("发送前完整预算深度不足")
+                quote["liquidity"] = liquidity_guard.require(
+                    snap["books"][order["side"]]["asks"], order["budget"], order["cap"],
+                    snap["fee"], inst["config"])
                 # Validate the original order that will actually be signed/sent.
                 order_rules.check(order["budget"], order["cap"], order["quote"], rules)
             except Rejected as exc:
@@ -779,6 +791,7 @@ class Engine:
                 return
             self.core.require()
             order.update(status="SUBMITTING", prepared=prepared, updatedUs=now,
+                         sendLiquidity=deepcopy(quote["liquidity"]),
                          sendRiskProjection=risk.project(state, state["instances"][order["instanceId"]],
                                                          now, order["budget"], order_id=key))
             self._invalidate_wallet(state)
@@ -788,6 +801,7 @@ class Engine:
                     submittedUs=now, submissionSnapshot=snapshot_evidence(snap, now, quote=quote),
                     submittedTimeKind="local_durable_dispatch_boundary_not_exchange_receipt")
             self.store.event("ORDER_SUBMITTING", orderId=key, prepared=prepared,
+                             executionPolicy=order["executionPolicy"], liquidity=order["sendLiquidity"],
                              comparisonEvidence=evidence_copy(order), **link(order))
         # SUBMITTING is durable before POST, including a process death during the request.
         self.timings.mark(key, "reviewed")
@@ -815,8 +829,12 @@ class Engine:
             self._invalidate_wallet(state)
             order = state["orders"][key]
             if result.get("rejected"):
-                order.update(status="REJECTED", reserve="0", reason=str(result.get("code", "rejected")))
+                code = str(result.get("code", "rejected"))
+                reason = ("FOK未能整单成交，平台已拒绝；零成交，不计输赢、不补单"
+                          if code == "fok_not_filled" else code)
+                order.update(status="REJECTED", reserve="0", reason=reason, rejectionCode=code)
                 self._clear_pending(state, order)
+                state["instances"][order["instanceId"]]["reason"] = reason
             elif result.get("remoteId"):
                 order.update(
                     status="ACKNOWLEDGED", remoteId=result["remoteId"], tradeIds=result.get("tradeIds", [])
@@ -976,6 +994,16 @@ class Engine:
                 )
                 order["reserve"] = "0"
                 self._clear_pending(state, order)
+                order_type = order.get("execution", {}).get("rules", {}).get("orderType", "FAK")
+                if order_type == "FOK" and quantity and (not expected or quantity < expected - D(".000001")):
+                    # Several confirmed fills may finish one FOK. A *terminal*
+                    # quantity mismatch is anomalous; preserve actual money.
+                    reason = "FOK最终确认份额与整单不符，已按实际成交记账并停止新增交易；请核验，不补单"
+                    order["integrityIssue"] = reason
+                    state["halted"] = reason
+                    self.live_enabled = False
+                    self.store.event("FOK_QUANTITY_MISMATCH", orderId=key, expected=str(expected),
+                                     confirmedQuantity=str(quantity), reason=reason, **link(order))
             else:
                 order["status"] = "PARTIAL" if quantity else "ACKNOWLEDGED"
             order["updatedUs"] = self.clock()
@@ -1080,7 +1108,7 @@ class Engine:
         issues = readiness.failures(checks)
         status = readiness.summary(checks, state, inst, snap, now, live_enabled=self.live_enabled)
         return dict(
-            version="0.2.12",
+            version="0.2.13",
             network=self.network_settings.snapshot() if self.network_settings else None,
             session=self.session,
             liveEnabled=self.live_enabled,
@@ -1114,6 +1142,7 @@ class Engine:
             else {},
             accountSetup=self.account_setup.snapshot(),
             execution=self.execution_status(state, snap.get("market")),
+            executionPolicy=liquidity_guard.policy(inst["config"] if inst else state["config"]),
             error=self.error,
         )
 

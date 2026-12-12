@@ -115,10 +115,10 @@ def checks(state, inst, snap, now, *, budget, context, order_id=None):
     side = order["side"] if order else (account.get("pending") or {}).get("side")
     selected = [p for p in preview if p["side"] == side] if side else preview
     executable = any(p["allowed"] for p in selected)
-    add("minimum", "实际订单份额与精度", executable,
+    add("minimum", "整单份额、精度与盘口余量", executable,
         ("最小订单、精度或深度未通过；" if not executable else "") +
         ("；".join(p["side"] + "：" + p["message"] for p in selected) or "尚无可执行订单预检"),
-        "核对首档预算、盘口最小份额、费用与tick；不自动加额")
+        "核对预算、最低份额、费用与tick及限价内累计深度；可审阅盘口占用上限，不自动加额")
     if order_id and market:
         spec = bundle["strategy"]["definition"]
         within = spec["minRemaining"] <= (market["endUs"] - now) / 1_000_000 <= spec["maxRemaining"]

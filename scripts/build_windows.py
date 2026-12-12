@@ -75,6 +75,9 @@ def smoke_test(executable, descriptor):
         raise RuntimeError("Frozen distribution is missing automatic clock compensation")
     if health.get("sdkMetadataPolicyVersion") != 1 or health.get("sdkMetadata", {}).get("source") != "verified-frozen-manifest":
         raise RuntimeError("Frozen distribution did not verify its own SDK files")
+    if health.get("executionPolicy") != dict(version=1, orderType="FOK", depthScope="all_asks_within_cap",
+                                           maxDepthUsagePct="80", feeIncluded=True):
+        raise RuntimeError("Frozen distribution is missing FOK and aggregate depth headroom")
     with tempfile.TemporaryDirectory(prefix="arb-v2-exe-smoke-") as temp:
         for attempt in range(2):
             process = subprocess.Popen(
@@ -205,6 +208,7 @@ def smoke_test(executable, descriptor):
         clockPolicyVersion=CLOCK_POLICY_VERSION, automaticClockSelfCheck=health["automaticClockSelfCheck"],
         publicFeedPolicyVersion=health["publicFeedPolicyVersion"],
         executionTimingPolicyVersion=health["executionTimingPolicyVersion"],
+        executionPolicy=health["executionPolicy"],
     )
 
 

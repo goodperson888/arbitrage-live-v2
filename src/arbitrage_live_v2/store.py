@@ -36,6 +36,8 @@ def initial_state():
             baseAmount=None,
             capitalMode="custom",
             riskVersion=2,
+            maxDepthUsagePct="80",
+            executionPolicyVersion=1,
         ),
         wallet=dict(balance=None, allowance=None, atUs=0, status="未连接"),
         daily={},
