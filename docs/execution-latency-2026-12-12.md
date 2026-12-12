@@ -28,3 +28,16 @@
 补充：旧持仓关联的历史订单可能在SQLite工作集合末尾加载；耗时摘要按意图建立时间排序，避免把旧订单误标为最新样本，回归已覆盖。
 
 页脚版本改为从运行状态自动读取，避免静态旧版号误导；Windows原生浏览器验收会同时断言页面显示版本与实际运行版本相同。
+
+## Windows发布核对
+
+2026-12-12已手动构建并发布v0.2.12；流水线仍仅支持workflow_dispatch，推送或打标签不会自动打包。
+
+- 构建提交：`61b14adebe2d06f4db628fb581dcbcdab5cc057e`。
+- 手动构建：[48963626531](https://github.com/goodperson888/arbitrage-live-v2/actions/runs/48963626531)，Windows回归369项通过、1项跳过。跳过项需要research全量候选目录，本机完整370项通过。
+- 冻结EXE自检、本机HTTP、重启保留数据、收净自有线程、SDK覆盖升级与混装拒绝、Edge真实诊断下载及运行版本显示均通过；清单realOrders=0。
+- Windows包23,162,724字节，475份文件逐项核对；SHA-256：`a4df4e701bf14e390f3d91014d78b59b86cc87bef1e4b619710d50fa604aae2f`。
+- 独立源码包234,098字节；SHA-256：`267969782abab95819af91cdb53643186e265089635c085b8be12b5d220184ec`。
+- [最新版固定下载](https://github.com/goodperson888/arbitrage-live-v2/releases/latest/download/arbitrage-live-v2-windows-x64.zip)及其.sha256均以未登录请求实测HTTP 200，下载后再次核对字节数、版本、提交及全部文件哈希。包名与根目录保持`arbitrage-live-v2-windows-x64.zip` → `ArbitrageLiveV2/`，不含用户data、凭据或交易账本。
+
+更新前退出旧程序并备份原data，再完整解压覆盖，保留7897等本机代理配置；启动后仍回观察。2秒时效只限制本地发送前的意图年龄，已发出的网络请求仍可能等待或超时，超时进入UNKNOWN核对；不能把它解读为2秒内平台收到或成交。本次未开展真实账户或资金撮合验收。
