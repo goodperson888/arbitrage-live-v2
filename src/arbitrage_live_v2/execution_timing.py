@@ -58,6 +58,9 @@ class ExecutionTiming:
 
 def summary(orders):
     """Export durations only, without order IDs, amounts, markets or account data."""
+    # Store's working set may append an older order for a still-open position.
+    # Preserve stable insertion order for in-memory samples without wall timestamps.
+    orders = sorted(orders, key=lambda o: o.get("createdUs", 0))
     samples = [o.get("executionTiming") for o in orders]
     samples = [s for s in samples if isinstance(s, dict) and s.get("schemaVersion") == VERSION][-100:]
     statistics = {}

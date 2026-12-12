@@ -8,7 +8,7 @@ import pytest
 
 from arbitrage_live_v2.common import Rejected
 from arbitrage_live_v2.diagnostics import report
-from arbitrage_live_v2.execution_timing import ExecutionTiming
+from arbitrage_live_v2.execution_timing import ExecutionTiming, summary
 from arbitrage_live_v2.sdk_metadata import MetadataWarmup, TTL_US
 from arbitrage_live_v2.transport import VenueTransport
 from conftest import NOW, activate, drain, fill, placed, snapshot
@@ -148,6 +148,14 @@ def test_persisted_history_does_not_fabricate_current_process_samples(env):
     env.engine.timings = ExecutionTiming()
     assert env.engine.state()['execution']['sampleCount'] == 1
     assert report(env.engine)['execution']['sampleCount'] == 0
+
+
+def test_older_open_position_order_does_not_replace_latest_measurement():
+    def order(at, duration):
+        return dict(createdUs=at, executionTiming=dict(schemaVersion=1, outcome='acknowledged',
+                                                      durations=dict(recognitionToSendUs=duration)))
+    result = summary([order(2, 200), order(3, 300), order(1, 100)])
+    assert result['latest']['durations']['recognitionToSendUs'] == 300
 
 
 def test_close_joins_all_lanes_and_rejects_new_jobs(env):
