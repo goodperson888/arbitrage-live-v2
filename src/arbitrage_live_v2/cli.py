@@ -47,7 +47,8 @@ class Worker:
                 self.loop.close()
 
         def decisions():
-            last_wallet = last_reconcile = 0
+            last_wallet = last_reconcile = last_prewarm = 0
+            warmed_market = None
             while not self.stop.is_set():
                 try:
                     if self.engine.tick():
@@ -57,6 +58,13 @@ class Worker:
                     now = time.monotonic_ns() // 1000
                     state = self.engine.store.read()
                     setup_idle = self.engine.account_setup.status["status"] != "running"
+                    market = state.get("market")
+                    market_id = market.get("conditionId") if market else None
+                    if (self.network and setup_idle and market_id
+                            and hasattr(type(self.engine.transport), "warm_market")
+                            and (market_id != warmed_market or now-last_prewarm > 15_000_000)):
+                        self.engine.enqueue("prewarm")
+                        warmed_market, last_prewarm = market_id, now
                     if self.engine.transport.connected and setup_idle and now - last_wallet > 5000000:
                         self.engine.enqueue("wallet")
                         last_wallet = now

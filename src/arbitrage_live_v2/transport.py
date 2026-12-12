@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from dataclasses import asdict
 from decimal import Decimal as D, ROUND_FLOOR, ROUND_HALF_UP
 
@@ -31,14 +32,20 @@ class VenueTransport:
 
     CREDENTIALS = FIELDS
 
-    def __init__(self, environ=None, client=None, *, proxy=None, clock=None):
+    def __init__(self, environ=None, client=None, *, proxy=None, clock=None, read_client=None):
         source = os.environ if environ is None else environ
         self.environ = {"ARB_V2_" + k: source.get("ARB_V2_" + k, "") for k in self.CREDENTIALS}
         self.proxy = proxy
         self.clock, self._clock_injected = clock or now_us, clock is not None
         self.client = client
+        # Injected clients are an offline test seam. Production always creates two
+        # independent SDK contexts and HTTP pools for sending versus account reads.
+        self.read_client = read_client or client
+        self._connect_lock = threading.RLock()
         self.connected = client is not None
         self.prepared = {}
+        from .sdk_metadata import MetadataWarmup
+        self.metadata = MetadataWarmup(self._public_client, clock=self.clock)
 
     def credential_status(self):
         return {key: bool(self.environ.get("ARB_V2_" + key)) for key in self.CREDENTIALS}
@@ -85,8 +92,10 @@ class VenueTransport:
                 "combos",
                 "builder_gateway",
             )
+            if hasattr(ctx, name)
         ]
-        transports.append(ctx.rpc._transport)
+        if hasattr(ctx, "rpc"):
+            transports.append(ctx.rpc._transport)
         options = TransportOptions()
         for transport in transports:
             previous = transport._client
@@ -101,7 +110,7 @@ class VenueTransport:
             )
             transport._client = replacement
             previous.close()
-        if self._clock_injected:
+        if self._clock_injected and hasattr(client, "_sign_order"):
             from .sdk_clock import install
 
             install(client, self.clock)
@@ -109,6 +118,12 @@ class VenueTransport:
     def connect(self):
         if self.connected:
             return
+        with self._connect_lock:
+            if not self.connected:
+                self.client = self._new_client()
+                self.connected = True
+
+    def _new_client(self):
         if not all(self.credential_status().values()):
             raise Rejected("缺少 V2 本地凭据，请在页面填写或配置 ARB_V2 专用环境变量")
         require_sdk()
@@ -133,12 +148,35 @@ class VenueTransport:
         except BaseException:
             candidate.close()
             raise
-        self.client = candidate
-        self.connected = True
+        return candidate
+
+    def _reader(self):
+        self.connect()
+        if self.read_client is None:
+            with self._connect_lock:
+                if self.read_client is None:
+                    self.read_client = self._new_client()
+        return self.read_client
+
+    def _public_client(self):
+        require_sdk()
+        from polymarket import PublicClient
+        client = PublicClient()
+        try:
+            self._configure_proxy(client)
+            return client
+        except BaseException:
+            client.close()
+            raise
+
+    def warm_market(self, market):
+        self.metadata.refresh(market)
+
+    def metadata_status(self, market=None):
+        return self.metadata.snapshot(market)
 
     def wallet(self):
-        self.connect()
-        balance = self.client.get_balance_allowance(asset_type="COLLATERAL")
+        balance = self._reader().get_balance_allowance(asset_type="COLLATERAL")
         # Values are integer base units with six collateral decimals.
         values = list(balance.allowances.values())
         allowance = min(values) if values else 0
@@ -150,16 +188,17 @@ class VenueTransport:
         )
 
     def open_orders(self):
-        self.connect()
+        client = self._reader()
         return [
             dict(remoteId=str(o.id), tokenId=str(o.asset_id), marketId=str(o.market))
-            for o in self.client.list_open_orders().iter_items()
+            for o in client.list_open_orders().iter_items()
         ]
 
     def prepare(self, request):
         from .order_rules import check
         check(request["budget"], request["cap"], request["quote"], request["execution"]["rules"])
         self.connect()
+        metadata_warmed = self.metadata.seed(self.client, request)
         amount = dec(request["quote"]["principal"]).quantize(D("0.01"), rounding=ROUND_FLOOR)
         if amount <= 0:
             raise Rejected("预算精度不足")
@@ -189,6 +228,7 @@ class VenueTransport:
             makerAmount=str(signed.maker_amount),
             takerAmount=str(signed.taker_amount),
             createdUs=self.clock(),
+            metadataWarmed=metadata_warmed,
         )
 
     def submit(self, order):
@@ -202,14 +242,14 @@ class VenueTransport:
         return dict(remoteId=str(result.order_id), status=result.status, tradeIds=list(result.trade_ids))
 
     def reconcile(self, order):
-        self.connect()
+        client = self._reader()
         if not order.get("remoteId"):
             # A timeout before acknowledgement has no verifiable remote identity.
             # Empty open-order lists and 404s do not prove that the intent never filled.
             self.open_orders()
-            list(self.client.list_account_trades(market=order["market"]["conditionId"]).iter_items())
+            list(client.list_account_trades(market=order["market"]["conditionId"]).iter_items())
             raise Rejected("UNKNOWN 缺少远端订单ID；已查询订单和成交，需人工核验ID后关联；资金继续冻结")
-        remote = self.client.get_order(order_id=order["remoteId"])
+        remote = client.get_order(order_id=order["remoteId"])
         if (
             str(remote.asset_id) != order["tokenId"]
             or str(remote.market) != order["market"]["conditionId"]
@@ -225,7 +265,7 @@ class VenueTransport:
             raise Rejected("远端订单的原始数量与签名意图不符")
         from .trade_reconciliation import collect
 
-        executions, missing = collect(self.client, remote, order)
+        executions, missing = collect(client, remote, order)
         trades = []
         for t in executions:
             rate = dec(t.fee_rate_bps, minimum=0, maximum=10000) / 10000
@@ -255,15 +295,17 @@ class VenueTransport:
     def cancel(self, order):
         if not order.get("remoteId"):
             raise Rejected("远端ID未知，不能确认撤单")
-        self.connect()
-        self.client.cancel_order(order_id=order["remoteId"])
+        self._reader().cancel_order(order_id=order["remoteId"])
         # A cancellation response is not evidence that an earlier fill did not occur.
         return self.reconcile(order)
 
     def close(self):
+        self.metadata.close()
+        if self.read_client and self.read_client is not self.client:
+            self.read_client.close()
         if self.client:
             self.client.close()
-        self.client, self.connected = None, False
+        self.client, self.read_client, self.connected = None, None, False
         self.prepared.clear()
 
     def discard(self, order_id):

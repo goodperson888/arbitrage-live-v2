@@ -145,6 +145,10 @@ def smoke_test(executable, descriptor):
                     raise RuntimeError("Frozen book diagnostic evidence is missing")
                 if diagnostic.get("publicFeedPolicyVersion") != 1 or "publicConnectionTest" not in diagnostic or "marketTiming" not in diagnostic:
                     raise RuntimeError("Frozen public connection diagnostic evidence is missing")
+                if (diagnostic.get("execution", {}).get("policyVersion") != 1
+                        or diagnostic["execution"].get("sampleScope") != "current-process"
+                        or diagnostic["execution"].get("sampleCount") != 0):
+                    raise RuntimeError("Frozen execution timing report is missing or fabricated")
                 if {"wallet", "orders", "positions", "credentialStatus", "csrf"} & diagnostic.keys():
                     raise RuntimeError("Frozen diagnostic export includes account material")
                 download = diagnostic_export["download"]
@@ -200,6 +204,7 @@ def smoke_test(executable, descriptor):
         diagnosticAttachment=True, localDiagnosticFile=True, notepadTextEncoding="UTF-8 BOM CRLF", nativeBrowserDownload=browser_check,
         clockPolicyVersion=CLOCK_POLICY_VERSION, automaticClockSelfCheck=health["automaticClockSelfCheck"],
         publicFeedPolicyVersion=health["publicFeedPolicyVersion"],
+        executionTimingPolicyVersion=health["executionTimingPolicyVersion"],
     )
 
 

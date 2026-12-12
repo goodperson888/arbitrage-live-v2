@@ -86,6 +86,11 @@ class Engine:
         self.session = uuid4().hex
         self.lock = threading.RLock()
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="v2-orders")
+        self.read_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="v2-account-reads")
+        self.metadata_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="v2-public-metadata")
+        from .execution_timing import ExecutionTiming
+        self.timings = ExecutionTiming()
+        self.closing = False
         self.jobs, self.error = {}, None
         self.worker_monitor = None
         from .account_setup import AccountSetup
@@ -262,13 +267,20 @@ class Engine:
             for order in state["orders"].values():
                 if order["status"] in {"INTENT", "PREPARED"}:
                     order.update(status="REJECTED", reserve="0", reason=reason)
+                    order["executionTiming"] = self.timings.snapshot(order["id"], "abandoned")
                     self._clear_pending(state, order)
             self.store.event("LIVE_PAUSED", reason=reason)
 
     def sync_wallet(self):
+        epoch = self.store.read().get("walletEpoch", 0)
         wallet = self.transport.wallet()
         opens = self.transport.open_orders()
         with self.store.transaction() as state:
+            if epoch != state.get("walletEpoch", 0) or any(o["status"] == "SUBMITTING" for o in state["orders"].values()):
+                state["wallet"]["atUs"] = 0
+                state["wallet"]["status"] = "核对期间资金状态变化，结果已丢弃，等待重新核对"
+                self.store.event("WALLET_SAMPLE_SUPERSEDED")
+                return dict(state["wallet"])
             known = {o.get("remoteId") for o in state["orders"].values()}
             external = [o for o in opens if o["remoteId"] not in known]
             state["wallet"] = dict(wallet, externalOrders=external)
@@ -279,6 +291,25 @@ class Engine:
                 externalOrderCount=len(external),
             )
         return wallet
+
+    @staticmethod
+    def _invalidate_wallet(state):
+        state["walletEpoch"] = state.get("walletEpoch", 0) + 1
+        state["wallet"]["atUs"] = 0
+
+    def _warm_market(self, _):
+        market = self.feed.snapshot().get("market")
+        if market and market["startUs"] <= self.clock() < market["endUs"]:
+            self.transport.warm_market(deepcopy(market))
+
+    def execution_status(self, state=None, market=None):
+        from .execution_timing import summary
+        result = self.timings.public_summary() if state is None else summary(list(state["orders"].values()))
+        result["sampleScope"] = "current-process" if state is None else "local-history"
+        result["lanes"] = dict(send=1, accountRead=1, publicMetadata=1)
+        result["metadata"] = (self.transport.metadata_status(market)
+                              if hasattr(type(self.transport), "metadata_status") else dict(status="unavailable"))
+        return result
 
     def _credential_guard(self, state, *, ignore_job=None):
         if self.live_enabled:
@@ -494,10 +525,12 @@ class Engine:
             account = inst["account"] if live else inst["observer"]
             account_before = {key: deepcopy(account.get(key)) for key in ACCOUNT_FIELDS}
             events = []
+            attempt_ns = [None]
 
             def emit(kind, **details):
                 events.append(kind)
                 if kind == "ATTEMPT" and account.get("pending"):
+                    attempt_ns[0] = self.timings.now()
                     pending = account["pending"]
                     try:
                         pending["decisionId"] = decision_id(inst["id"], pending, "live" if live else "observe")
@@ -549,7 +582,8 @@ class Engine:
                                          **link(pending))
                     else:
                         try:
-                            order = self._register(state, inst, pending, fee, quote, snap, now)
+                            order = self._register(state, inst, pending, fee, quote, snap, now,
+                                                   identified_ns=attempt_ns[0])
                             dispatch.append(order["id"])
                         except Rejected as exc:
                             account["pending"] = None
@@ -577,7 +611,7 @@ class Engine:
         for key in dispatch:
             self.enqueue("submit", key)
 
-    def _register(self, state, inst, pending, fee, quote, snap, now):
+    def _register(self, state, inst, pending, fee, quote, snap, now, *, identified_ns=None):
         key = digest(dict(instance=inst["id"], market=pending["market"]["marketId"], side=pending["side"]))
         if key in state["orders"]:
             raise Rejected("该实例本场方向已存在订单，禁止重复发送")
@@ -617,6 +651,8 @@ class Engine:
         if pending.get("comparisonEvidence") is not None:
             order["comparisonEvidence"] = deepcopy(pending["comparisonEvidence"])
         state["orders"][key] = order
+        self.timings.begin(key, identified_ns)
+        order["executionTiming"] = self.timings.snapshot(key)
         inst["account"]["pending"]["orderId"] = key
         self.store.event("ORDER_INTENT", at_us=now, order=deepcopy(order), **link(order))
         return order
@@ -624,6 +660,8 @@ class Engine:
     def enqueue(self, action, order_id=None):
         key = f"{action}:{order_id or 'wallet'}"
         with self.lock:
+            if self.closing:
+                raise Rejected("应用正在退出，不再接受执行或查询任务")
             if self.account_setup.status["status"] == "running":
                 raise Rejected("正在生成／恢复API凭据，请等待完成后再执行账户操作")
             if key in self.jobs and not self.jobs[key].done():
@@ -633,10 +671,13 @@ class Engine:
                 "reconcile": self._reconcile,
                 "cancel": self._cancel,
                 "wallet": lambda _: self.sync_wallet(),
+                "prewarm": self._warm_market,
             }[action]
 
             def safe():
                 try:
+                    if action == "submit":
+                        self.timings.mark(order_id, "workerStarted")
                     job(order_id)
                 except Exception as exc:
                     with self.store.transaction() as state:
@@ -656,7 +697,10 @@ class Engine:
                         self.transport.discard(order_id)
 
             self.jobs = {k: v for k, v in self.jobs.items() if not v.done()}
-            self.jobs[key] = self.pool.submit(safe)
+            pool = self.pool if action == "submit" else self.metadata_pool if action == "prewarm" else self.read_pool
+            if action == "submit":
+                self.timings.mark(order_id, "queued")
+            self.jobs[key] = pool.submit(safe)
 
     def _send_review(self, state, order, snap, now):
         inst = state["instances"][order["instanceId"]]
@@ -689,10 +733,12 @@ class Engine:
 
     def _reject_send(self, state, order, phase, issues):
         order.update(status="REJECTED", reserve="0", reason="；".join(issues))
+        order["executionTiming"] = self.timings.snapshot(order["id"], "rejected")
         self._clear_pending(state, order)
         state["instances"][order["instanceId"]]["reason"] = order["reason"]
         self.store.event(phase, orderId=order["id"], reasons=issues, cycleId=order["cycleId"],
-                         configHash=order["configHash"], riskVersion=capital.VERSION, **link(order))
+                         configHash=order["configHash"], riskVersion=capital.VERSION,
+                         executionTiming=deepcopy(order["executionTiming"]), **link(order))
 
     def _submit(self, key):
         snap, now = self.feed.snapshot(), self.clock()
@@ -707,13 +753,17 @@ class Engine:
             order["signRiskProjection"] = risk.project(state, state["instances"][order["instanceId"]],
                                                        now, order["budget"], order_id=key)
         try:
+            self.timings.mark(key, "prepareStarted")
             prepared = self.transport.prepare(deepcopy(order))
         except Exception as exc:
+            self.timings.mark(key, "prepared")
             with self.store.transaction() as state:
                 current = state["orders"][key]
                 if current["status"] == "INTENT":
                     self._reject_send(state, current, "PREPARE_REJECTED", [safe_error(exc)])
             return
+        self.timings.mark(key, "prepared")
+        self.timings.mark(key, "reviewStarted")
         snap, now = self.feed.snapshot(), self.clock()
         with self.lock, self.store.transaction() as state:
             order = state["orders"][key]
@@ -731,6 +781,8 @@ class Engine:
             order.update(status="SUBMITTING", prepared=prepared, updatedUs=now,
                          sendRiskProjection=risk.project(state, state["instances"][order["instanceId"]],
                                                          now, order["budget"], order_id=key))
+            self._invalidate_wallet(state)
+            order["executionTiming"] = self.timings.snapshot(key)
             if order.get("comparisonEvidence"):
                 order["comparisonEvidence"].update(
                     submittedUs=now, submissionSnapshot=snapshot_evidence(snap, now, quote=quote),
@@ -738,21 +790,29 @@ class Engine:
             self.store.event("ORDER_SUBMITTING", orderId=key, prepared=prepared,
                              comparisonEvidence=evidence_copy(order), **link(order))
         # SUBMITTING is durable before POST, including a process death during the request.
+        self.timings.mark(key, "reviewed")
         call_started_us = self.clock()
+        self.timings.mark(key, "transportStarted")
         try:
             result = self.transport.submit(deepcopy(order))
         except Exception as exc:
+            self.timings.mark(key, "transportReturned")
             with self.store.transaction() as state:
+                self._invalidate_wallet(state)
                 state["orders"][key].update(status="UNKNOWN", reason=safe_error(exc), updatedUs=self.clock())
                 current = state["orders"][key]
+                current["executionTiming"] = self.timings.snapshot(key, "unknown")
                 if current.get("comparisonEvidence"):
                     current["comparisonEvidence"].update(transportCallStartedUs=call_started_us,
                                                          transportReturnedUs=current["updatedUs"])
                 self.store.event("ORDER_UNKNOWN", orderId=key, reason=safe_error(exc),
-                                 comparisonEvidence=evidence_copy(current), **link(current))
+                                 comparisonEvidence=evidence_copy(current),
+                                 executionTiming=deepcopy(current["executionTiming"]), **link(current))
             self.live_enabled = False
             return
+        self.timings.mark(key, "transportReturned")
         with self.store.transaction() as state:
+            self._invalidate_wallet(state)
             order = state["orders"][key]
             if result.get("rejected"):
                 order.update(status="REJECTED", reserve="0", reason=str(result.get("code", "rejected")))
@@ -765,13 +825,16 @@ class Engine:
                 order.update(status="UNKNOWN", reason="回执缺少远端ID")
                 self.live_enabled = False
             order["updatedUs"] = self.clock()
+            order["executionTiming"] = self.timings.snapshot(key, {
+                "ACKNOWLEDGED": "acknowledged", "REJECTED": "rejected", "UNKNOWN": "unknown"}[order["status"]])
             if order.get("comparisonEvidence"):
                 order["comparisonEvidence"].update(acknowledgedUs=order["updatedUs"],
                                                    acknowledgedTimeKind="local_submit_response_observed",
                                                    transportCallStartedUs=call_started_us,
                                                    transportReturnedUs=order["updatedUs"])
             self.store.event("ORDER_ACK", orderId=key, status=order["status"], remoteId=order["remoteId"],
-                             comparisonEvidence=evidence_copy(order), **link(order))
+                             comparisonEvidence=evidence_copy(order),
+                             executionTiming=deepcopy(order["executionTiming"]), **link(order))
 
     def _clear_pending(self, state, order):
         account = state["instances"][order["instanceId"]]["account"]
@@ -887,7 +950,7 @@ class Engine:
                 position["cost"] = str(dec(position["cost"]) + cost)
                 position["fee"] = str(dec(position["fee"]) + fee)
                 account["position"] = key
-                state["wallet"]["atUs"] = 0
+                self._invalidate_wallet(state)
                 confirmed_us = self.clock()
                 if order.get("comparisonEvidence"):
                     order["comparisonEvidence"].setdefault("firstConfirmedObservedUs", confirmed_us)
@@ -990,7 +1053,7 @@ class Engine:
             state["peakEquity"] = str(max(dec(state["peakEquity"]), dec(state["pnl"])))
             day = datetime.fromtimestamp(now / 1000000, timezone.utc).date().isoformat()
             state["daily"][day] = str(dec(state["daily"].get(day, "0")) + pnl)
-            state["wallet"]["atUs"] = 0
+            self._invalidate_wallet(state)
             self.store.event(
                 "OFFICIAL_SETTLEMENT",
                 at_us=now,
@@ -1017,7 +1080,7 @@ class Engine:
         issues = readiness.failures(checks)
         status = readiness.summary(checks, state, inst, snap, now, live_enabled=self.live_enabled)
         return dict(
-            version="0.2.11",
+            version="0.2.12",
             network=self.network_settings.snapshot() if self.network_settings else None,
             session=self.session,
             liveEnabled=self.live_enabled,
@@ -1050,12 +1113,17 @@ class Engine:
             if hasattr(type(self.transport), "credential_status")
             else {},
             accountSetup=self.account_setup.snapshot(),
+            execution=self.execution_status(state, snap.get("market")),
             error=self.error,
         )
 
     def close(self):
         self.pause("进程退出，新增交易停止；重启需重新授权")
+        with self.lock:
+            self.closing = True
         self.pool.shutdown(wait=True, cancel_futures=True)
+        self.read_pool.shutdown(wait=True, cancel_futures=True)
+        self.metadata_pool.shutdown(wait=True, cancel_futures=True)
         if hasattr(type(self.transport), "close"):
             self.transport.close()
         if self.network_settings:

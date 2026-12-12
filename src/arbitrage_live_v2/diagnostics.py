@@ -93,7 +93,7 @@ def clock_view(value):
 
 
 def report(engine):
-    # Do not call engine.state(), any account transport, or export audit events.
+    # No account requests, ledger reads or identities. In-memory timing aggregates only.
     snap, now = engine.feed.snapshot(), engine.clock()
     clock = snap["feed"].get("timeSync", {})
     channels = {}
@@ -157,6 +157,7 @@ def report(engine):
                 publicReconnect=integer_fields(snap["feed"].get("publicReconnect", {}), ("requests", "requestedUs")),
                 connectivity=connectivity(channels, clock, online=snap["feed"].get("status") != "offline"),
                 marketTiming=market_timing,
+                execution=engine.execution_status(market=snap.get("market")),
                 channels=channels, bookTiming=books, bookFreshnessPolicyVersion=POLICY_VERSION,
                 liveEnabled=engine.live_enabled is True,
-                scope="public-feed-only; excludes credentials, wallet, orders, positions, paths and audit payloads")
+                scope="public-feed-and-anonymous-execution-timing; excludes credentials, wallet, order-identities, positions, paths and audit payloads")
