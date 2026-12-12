@@ -137,7 +137,7 @@ def test_report_distinguishes_shared_timeout_from_clock_error_and_preserves_expi
 
 def test_public_reconnect_replaces_clients_and_joins_old_tasks_without_account_io(env, monkeypatch):
     feed = Feed(env.core, env.store, proxy="http://127.0.0.1:7897")
-    clients, closed, canceled = [], [], []
+    clients, closed, started, canceled = [], [], [], []
     before = env.store.read()
 
     class Client:
@@ -152,6 +152,7 @@ def test_public_reconnect_replaces_clients_and_joins_old_tasks_without_account_i
             closed.append(self)
 
     async def channel():
+        started.append(1)
         try:
             await asyncio.Event().wait()
         finally:
@@ -167,12 +168,12 @@ def test_public_reconnect_replaces_clients_and_joins_old_tasks_without_account_i
 
     async def run():
         task = asyncio.create_task(feed.run())
-        await asyncio.wait_for(until(lambda: len(clients) == 1), timeout=1)
+        await asyncio.wait_for(until(lambda: len(clients) == 1 and len(started) == 4), timeout=1)
         feed.market, feed.books, feed.fee = snapshot()["market"], snapshot()["books"], snapshot()["fee"]
         result = await asyncio.to_thread(feed.request_reconnect)
         assert result["queued"] and not result["liveEnabled"]
         assert feed.market is None and not feed.books and feed.fee is None
-        await asyncio.wait_for(until(lambda: len(clients) == 2), timeout=1)
+        await asyncio.wait_for(until(lambda: len(clients) == 2 and len(started) == 8), timeout=1)
         assert closed == clients[:1] and len(canceled) == 4
         feed.stop_event.set()
         await asyncio.wait_for(task, timeout=1)
