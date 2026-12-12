@@ -4,7 +4,9 @@
 
 Windows免安装包通过仓库 **Actions → Build Windows (manual) → Run workflow** 手动生成，下载产物后完整解压并运行`Start-Observe.cmd`。无需安装Python。推送、PR或标签不会自动打包。具体步骤见[Windows手动打包](docs/windows-build.md)。
 
-当前版本 **0.2.10** 修复覆盖旧目录后残留SDK版本描述文件导致账户连接被误拦截的问题。Windows程序先核验本版本exe、SDK文件和版本描述文件的清单哈希，再从本包精确读取0.22.0版本；旧版描述文件不会抢先覆盖检测。缺文件或程序混用仍拒绝，并明确显示实际版本与恢复步骤。脱敏报告新增SDK版本诊断。详见[SDK覆盖升级验收](docs/sdk-overlay-acceptance-2026-12-11.md)。首页紧凑布局和准备总状态继续保留。
+当前版本 **0.2.11** 增加公共行情重连入口：先回观察，再重建公开HTTP与行情流客户端，保留实例、档位、未决与持仓；不自动开启实盘，不重连账户。报告保留失败类别、阶段、重试、最近成功时间及五项公开连接测试结果；过期市场明确标为上一场，没有实际结算查询时显示待命。官网能打开不表示交易API/行情流均通，仍须在设置中测试所填连接。见[挂机连接诊断与恢复验收](docs/public-feed-recovery-2026-12-12.md)。
+
+此前 **0.2.10** 修复覆盖旧目录后残留SDK版本描述文件导致账户连接被误拦截的问题。Windows程序先核验本版本exe、SDK文件和版本描述文件的清单哈希，再从本包精确读取0.22.0版本；旧版描述文件不会抢先覆盖检测。缺文件或程序混用仍拒绝，并明确显示实际版本与恢复步骤。脱敏报告新增SDK版本诊断。详见[SDK覆盖升级验收](docs/sdk-overlay-acceptance-2026-12-11.md)。首页紧凑布局和准备总状态继续保留。
 
 [下载Windows最新版（固定链接）](https://github.com/goodperson888/arbitrage-live-v2/releases/latest/download/arbitrage-live-v2-windows-x64.zip)；[本地代理配置与排障](docs/network-settings.md)、[0.2.3静止盘口发行验收](docs/book-release-acceptance-2026-12-08.md)及[0.2.2校时与固定下载验收](docs/clock-release-acceptance-2026-12-08.md)。0.2.0构建记录保留在[Windows发行验收](docs/windows-acceptance-2026-12-08.md)。
 

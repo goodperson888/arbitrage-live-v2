@@ -143,6 +143,8 @@ def smoke_test(executable, descriptor):
                     "lastCheck" not in diagnostic["bookTiming"][side] for side in ("UP", "DOWN")
                 ):
                     raise RuntimeError("Frozen book diagnostic evidence is missing")
+                if diagnostic.get("publicFeedPolicyVersion") != 1 or "publicConnectionTest" not in diagnostic or "marketTiming" not in diagnostic:
+                    raise RuntimeError("Frozen public connection diagnostic evidence is missing")
                 if {"wallet", "orders", "positions", "credentialStatus", "csrf"} & diagnostic.keys():
                     raise RuntimeError("Frozen diagnostic export includes account material")
                 download = diagnostic_export["download"]
@@ -197,6 +199,7 @@ def smoke_test(executable, descriptor):
         networkSettings=True, restartPersistence=True, publicDiagnostics=True, bookFreshnessPolicyVersion=POLICY_VERSION,
         diagnosticAttachment=True, localDiagnosticFile=True, notepadTextEncoding="UTF-8 BOM CRLF", nativeBrowserDownload=browser_check,
         clockPolicyVersion=CLOCK_POLICY_VERSION, automaticClockSelfCheck=health["automaticClockSelfCheck"],
+        publicFeedPolicyVersion=health["publicFeedPolicyVersion"],
     )
 
 

@@ -14,6 +14,7 @@ from . import __version__
 from .sdk_compat import status as sdk_status
 from .book_freshness import POLICY_VERSION, REASONS as BOOK_REASONS
 from .time_sync import REASONS
+from .feed_health import POLICY_VERSION as HEALTH_POLICY_VERSION, connectivity, public_channel
 
 SAMPLE_INTS = ("beforeUs", "afterUs", "remoteUs", "precisionUs", "rttUs", "offsetUs",
                "offsetLowerUs", "offsetUpperUs", "uncertaintyUs", "httpStatus")
@@ -98,8 +99,7 @@ def report(engine):
     channels = {}
     for key in ("clock_sync", "binance", "polymarket_book", "polymarket_settlement", "polymarket_fee"):
         raw = snap.get("health", {}).get(key, {})
-        channels[key] = dict(integer_fields(raw, ("atUs", "lastMessageUs", "lastPongUs")), status=raw.get("status") if raw.get("status") in {
-            "ready", "blocked", "connecting", "connected", "reconnecting"} else "pending")
+        channels[key] = public_channel(raw)
     books = {}
     for side in ("UP", "DOWN"):
         raw = snap.get("books", {}).get(side, {})
@@ -118,20 +118,45 @@ def report(engine):
         if check.get("reasonCode") in BOOK_REASONS:
             books[side]["lastCheck"].update(reasonCode=check["reasonCode"], reason=BOOK_REASONS[check["reasonCode"]])
     connection = dict(mode="unconfigured")
+    connection_test = None
     if engine.network_settings:
         from .network import normalize
 
         settings = engine.network_settings.snapshot()
         connection = dict(active=normalize(settings["active"]), saved=normalize(settings["saved"]),
                           restartRequired=settings["restartRequired"] is True)
+        diagnostic = settings.get("diagnostic")
+        if diagnostic:
+            connection_test = dict(integer_fields(diagnostic, ("startedUs", "finishedUs")),
+                                   status=diagnostic.get("status") if diagnostic.get("status") in {"running", "passed", "failed"} else "pending",
+                                   testedProfile=normalize(diagnostic["profile"]),
+                                   sameAsActive=normalize(diagnostic["profile"]) == connection["active"], results=[])
+            for item in diagnostic.get("results", [])[:5]:
+                if item.get("id") not in {"clob", "binance", "gamma", "clob_ws", "binance_ws"}:
+                    continue
+                public = public_channel(item)
+                connection_test["results"].append(dict(
+                    id=item["id"], status="ok" if item.get("status") == "ok" else "failed",
+                    **integer_fields(item, ("latencyMs",)),
+                    **{k: public[k] for k in ("failureCode", "failure", "httpStatus") if k in public}))
     descriptor = engine.core.descriptor or {}
     runtime = {k: descriptor[k] for k in ("family", "apiVersion", "version", "sourceHash") if k in descriptor}
+    market = snap.get("market") or {}
+    market_timing = integer_fields(market, ("startUs", "endUs"))
+    market_timing["current"] = bool(market and market.get("startUs", now + 1) <= now < market.get("endUs", 0))
+    if type(market.get("endUs")) is int:
+        market_timing["expiredUs"] = max(0, now - market["endUs"])
     return dict(schemaVersion=1, application="arbitrage-live-v2", version=__version__, sdk=sdk_status(), generatedUs=now,
                 utc=datetime.fromtimestamp(now / 1e6, timezone.utc).isoformat(),
                 localUtcOffsetMinutes=int(datetime.now().astimezone().utcoffset().total_seconds() // 60),
                 system=dict(os=platform.system(), release=platform.release(), machine=platform.machine()),
                 runtime=runtime, connection=connection, clock=clock_view(clock),
                 clockHistory=[clock_view(v) for v in clock.get("history", [])[-12:]],
+                publicFeedPolicyVersion=HEALTH_POLICY_VERSION,
+                publicConnectionTest=connection_test,
+                publicReconnect=integer_fields(snap["feed"].get("publicReconnect", {}), ("requests", "requestedUs")),
+                connectivity=connectivity(channels, clock, online=snap["feed"].get("status") != "offline"),
+                marketTiming=market_timing,
                 channels=channels, bookTiming=books, bookFreshnessPolicyVersion=POLICY_VERSION,
                 liveEnabled=engine.live_enabled is True,
                 scope="public-feed-only; excludes credentials, wallet, orders, positions, paths and audit payloads")

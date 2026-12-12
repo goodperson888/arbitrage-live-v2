@@ -151,6 +151,10 @@ def make_server(engine, *, host="127.0.0.1", port=8782):
                     result = engine.configure_credentials(data)
                 elif path == "/api/credentials/bootstrap":
                     result = engine.account_setup.start(data)
+                elif path == "/api/network/reconnect":
+                    if data:
+                        raise Rejected("重连公共行情不接收配置或账户参数")
+                    result = engine.reconnect_public()
                 elif path in {"/api/network", "/api/network/test"}:
                     from .network import normalize
 

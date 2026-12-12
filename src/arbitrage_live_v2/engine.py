@@ -244,6 +244,17 @@ class Engine:
             account.update(cycleId=uuid4().hex, cycleInvested="0", cycleFees="0")
         finish_chain(account, reason)
 
+    def reconnect_public(self):
+        with self.lock:
+            if not self.network_settings or not self.network_settings.public_enabled:
+                raise Rejected("本进程未开启公共行情，请用观察行情或实盘入口重新启动")
+            if self.network_settings.restart_required:
+                raise Rejected("代理配置已变更，请重启应用使新配置同时用于行情和账户")
+            self.pause("用户重连公共行情，保持观察模式；未决订单继续核对")
+            result = self.feed.request_reconnect()
+            self.store.event("PUBLIC_FEED_RECONNECT_REQUESTED")
+            return result
+
     def pause(self, reason="用户暂停"):
         # Revocation does not wait for an outstanding request to return.
         self.live_enabled = False
@@ -1006,7 +1017,7 @@ class Engine:
         issues = readiness.failures(checks)
         status = readiness.summary(checks, state, inst, snap, now, live_enabled=self.live_enabled)
         return dict(
-            version="0.2.10",
+            version="0.2.11",
             network=self.network_settings.snapshot() if self.network_settings else None,
             session=self.session,
             liveEnabled=self.live_enabled,

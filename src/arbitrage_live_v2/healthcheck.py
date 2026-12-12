@@ -40,12 +40,13 @@ def check():
     if calibrated["status"] != "synced" or clock.now_us() != 1_000_629_000 or calibrated["uncertaintyUs"] != 102000:
         raise RuntimeError("Automatic application clock self-check failed")
     return dict(
-        application="arbitrage-live-v2", version="0.2.10", runtime=core.descriptor, sdk=sdk, offline=True,
+        application="arbitrage-live-v2", version="0.2.11", runtime=core.descriptor, sdk=sdk, offline=True,
         bookFreshnessPolicyVersion=POLICY_VERSION,
         clockPolicyVersion=CLOCK_POLICY_VERSION, automaticClockSelfCheck=True,
         credentialBootstrapPolicyVersion=1,
         readinessPolicyVersion=READINESS_VERSION,
         tradeReconciliationPolicyVersion=1,
         sdkMetadataPolicyVersion=1,
+        publicFeedPolicyVersion=1,
         sdkMetadata=sdk_status(),
     )

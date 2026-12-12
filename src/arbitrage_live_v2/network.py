@@ -11,6 +11,7 @@ import time
 from urllib.parse import urlsplit, urlunsplit
 
 from .common import Rejected, digest, now_us, safe_error
+from .feed_health import failure_info
 
 DEFAULT_PROXY = "http://127.0.0.1:7890"
 
@@ -115,7 +116,7 @@ async def check_public_connections(value):
                         detail="公开接口已响应" if key not in {"clob_ws", "binance_ws"} else "握手成功；订阅与行情新鲜度仍看运行状态")
         except Exception as exc:
             return dict(id=key, label=label, status="failed", latencyMs=round((time.monotonic() - before) * 1000),
-                        detail=connection_error(exc, proxy))
+                        detail=connection_error(exc, proxy), **failure_info(exc))
 
     async with httpx.AsyncClient(proxy=proxy, timeout=4, follow_redirects=False, trust_env=False) as client:
         async def http(url, valid):

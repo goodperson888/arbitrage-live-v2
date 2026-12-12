@@ -57,6 +57,7 @@ def checks(state, inst, snap, now, *, budget, context, order_id=None):
     add("clock", "应用自动校时", clock_ok,
         "补偿后时间误差及校时证据有效" if clock_ok else
         "应用时间基准已更新，等待同一基准的新快照" if not same_basis else
+        "两路公开校时请求同时超时；先检查公共连接与代理节点" if snap["feed"].get("connectivity", {}).get("code") == "public_timeouts" else
         "校时未就绪、已过期或不确定度过大", "等待公开校时自动重试；失败时查看连接诊断")
     for side in ("UP", "DOWN"):
         valid = fresh(snap["books"].get(side), now, cfg["maxBookAgeUs"])
