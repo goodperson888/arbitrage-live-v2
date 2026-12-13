@@ -8,4 +8,4 @@
 
 发送快照估算使用同一订单编码份额、限价和市场费率。前20档不够且原盘口截断时为证据不足；不声称复现交易所排队和撮合。实际成交与估算的份额不同时，应先检查部分成交和确认状态，再解释价格差。
 
-共享诊断算法的权威来源是纸上工程 `arbitrage-research/src/arb_research/execution_telemetry`；通过 `scripts/sync_telemetry.py` 更新镜像，校验在 `telemetry-snapshot.json`，不修改 `core-snapshot.json` 或策略核心指纹。源码包和 Windows 打包脚本已纳入所需模块；本轮未发布新包。
+共享诊断算法的权威来源是纸上工程 `arbitrage-research/src/arb_research/execution_telemetry`；通过 `scripts/sync_telemetry.py` 更新镜像，校验在 `telemetry-snapshot.json`，不修改 `core-snapshot.json` 或策略核心指纹。所需模块随0.2.16源码包和Windows包发布，见[Windows发行验收](windows-0.2.16-acceptance-2026-12-14.md)。
