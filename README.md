@@ -4,7 +4,7 @@
 
 Windows免安装包通过仓库 **Actions → Build Windows (manual) → Run workflow** 手动生成，下载产物后完整解压并运行`Start-Observe.cmd`。无需安装Python。推送、PR或标签不会自动打包。具体步骤见[Windows手动打包](docs/windows-build.md)。
 
-**0.2.15** 在“运行概览 → 当前策略”新增“正在判断什么”和可展开的入场条件清单，展示通过、未满足、等待/待判断项数、共享信号数值及实际方向的订单预检。最近执行循环判断与当前快照分开标时，过期、重启或切换模式后不冒充当前判断。详见[入场条件展示验收](docs/entry-status-acceptance-2026-12-13.md)。Windows包须由手动构建验收后发布；发行状态以GitHub Release为准。 同时补齐独立停机说明、重要审计事件筛选/翻页及诊断白名单停机代码，避免例行余额核对刷走原因；见[停机审计验收](docs/live-stop-audit-2026-12-13.md)。
+**0.2.15** 在“运行概览 → 当前策略”新增“正在判断什么”和可展开的入场条件清单，展示通过、未满足、等待/待判断项数、共享信号数值及实际方向的订单预检。最近执行循环判断与当前快照分开标时，过期、重启或切换模式后不冒充当前判断。详见[入场条件展示验收](docs/entry-status-acceptance-2026-12-13.md)。Windows包已手动构建并发布，固定下载已核验。 同时补齐独立停机说明、重要审计事件筛选/翻页及诊断白名单停机代码，避免例行余额核对刷走原因；见[停机审计验收](docs/live-stop-audit-2026-12-13.md)。
 
 已发布的 **0.2.14** 将最低份额校验、额外盘口余量和FOK明确零成交后的有限重试设为可审阅配置。新配置默认允许尝试1U（最低份额仅提示）、关闭额外余量、关闭重试；已有配置保留原80%和严格校验，需在“设置与风控”审阅保存后改变。1U始终是本金＋手续费总上限，不额外加费；费前本金可能不足1U，平台/SDK仍可拒绝。FOK继续允许策略限价内跨档，整单以签名份额为准，不保证花满预算或成功成交。Windows包由用户授权后手动构建发布；在线版本以发行页为准。详见[执行选项与离线验收](docs/execution-options-2026-12-13.md)。
 
@@ -12,7 +12,7 @@ Windows免安装包通过仓库 **Actions → Build Windows (manual) → Run wor
 
 此前 **0.2.10** 修复覆盖旧目录后残留SDK版本描述文件导致账户连接被误拦截的问题。Windows程序先核验本版本exe、SDK文件和版本描述文件的清单哈希，再从本包精确读取0.22.0版本；旧版描述文件不会抢先覆盖检测。缺文件或程序混用仍拒绝，并明确显示实际版本与恢复步骤。脱敏报告新增SDK版本诊断。详见[SDK覆盖升级验收](docs/sdk-overlay-acceptance-2026-12-11.md)。首页紧凑布局和准备总状态继续保留。
 
-[下载Windows最新版（固定链接）](https://github.com/goodperson888/arbitrage-live-v2/releases/latest/download/arbitrage-live-v2-windows-x64.zip)；**0.2.14已发布并核验公开下载**，见[本次Windows发行验收](docs/windows-acceptance-2026-12-13.md)。另见[本地代理配置与排障](docs/network-settings.md)、[0.2.3静止盘口发行验收](docs/book-release-acceptance-2026-12-08.md)及[0.2.2校时与固定下载验收](docs/clock-release-acceptance-2026-12-08.md)。0.2.0构建记录保留在[Windows发行验收](docs/windows-acceptance-2026-12-08.md)。
+[下载Windows最新版（固定链接）](https://github.com/goodperson888/arbitrage-live-v2/releases/latest/download/arbitrage-live-v2-windows-x64.zip)；**0.2.15已发布并核验公开下载**，见[本次Windows发行验收](docs/windows-0.2.15-acceptance-2026-12-13.md)。[0.2.14发行记录](docs/windows-acceptance-2026-12-13.md)保留。另见[本地代理配置与排障](docs/network-settings.md)、[0.2.3静止盘口发行验收](docs/book-release-acceptance-2026-12-08.md)及[0.2.2校时与固定下载验收](docs/clock-release-acceptance-2026-12-08.md)。0.2.0构建记录保留在[Windows发行验收](docs/windows-acceptance-2026-12-08.md)。
 
 ## 本地启动
 
