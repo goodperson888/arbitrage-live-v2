@@ -31,6 +31,8 @@ from arbitrage_live_v2.book_freshness import POLICY_VERSION  # noqa: E402
 from arbitrage_live_v2.time_sync import POLICY_VERSION as CLOCK_POLICY_VERSION  # noqa: E402
 from arbitrage_live_v2.liquidity_guard import policy as execution_policy  # noqa: E402
 from arbitrage_live_v2.readiness import VERSION as READINESS_VERSION  # noqa: E402
+from arbitrage_live_v2.entry_status import VERSION as ENTRY_STATUS_VERSION  # noqa: E402
+from arbitrage_live_v2.live_control import VERSION as LIVE_CONTROL_VERSION  # noqa: E402
 
 
 def archive_release(folder, output):
@@ -81,6 +83,10 @@ def smoke_test(executable, descriptor):
         raise RuntimeError("Frozen distribution is missing the current FOK execution options")
     if health.get("readinessPolicyVersion") != READINESS_VERSION:
         raise RuntimeError("Frozen distribution is missing the current enable/entry checks")
+    if health.get("entryStatusPolicyVersion") != ENTRY_STATUS_VERSION:
+        raise RuntimeError("Frozen distribution is missing the entry explanation")
+    if health.get("liveControlPolicyVersion") != LIVE_CONTROL_VERSION:
+        raise RuntimeError("Frozen distribution is missing persisted live stop evidence")
     with tempfile.TemporaryDirectory(prefix="arb-v2-exe-smoke-") as temp:
         for attempt in range(2):
             process = subprocess.Popen(
@@ -136,6 +142,8 @@ def smoke_test(executable, descriptor):
                     or state["executionPolicy"] != health["executionPolicy"]
                     or "entryBlockers" not in state["readiness"]
                     or "entryBlockingCount" not in state["readiness"]
+                    or state["entryStatus"]["version"] != ENTRY_STATUS_VERSION
+                    or state["liveControl"]["version"] != LIVE_CONTROL_VERSION
                 ):
                     raise RuntimeError("Frozen app is not in the expected empty offline state")
                 network = state["network"]
@@ -216,6 +224,8 @@ def smoke_test(executable, descriptor):
         executionTimingPolicyVersion=health["executionTimingPolicyVersion"],
         executionPolicy=health["executionPolicy"],
         readinessPolicyVersion=READINESS_VERSION,
+        entryStatusPolicyVersion=ENTRY_STATUS_VERSION,
+        liveControlPolicyVersion=LIVE_CONTROL_VERSION,
     )
 
 

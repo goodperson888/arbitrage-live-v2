@@ -1,4 +1,4 @@
-"""An allowlisted public-feed report. No account, ledger, environment or secrets."""
+"""Allowlisted public feeds and stop codes. No account identities or raw audit payloads."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from .sdk_compat import status as sdk_status
 from .book_freshness import POLICY_VERSION, REASONS as BOOK_REASONS
 from .time_sync import REASONS
 from .feed_health import POLICY_VERSION as HEALTH_POLICY_VERSION, connectivity, public_channel
+from .live_control import snapshot as live_control_snapshot
 
 SAMPLE_INTS = ("beforeUs", "afterUs", "remoteUs", "precisionUs", "rttUs", "offsetUs",
                "offsetLowerUs", "offsetUpperUs", "uncertaintyUs", "httpStatus")
@@ -93,7 +94,7 @@ def clock_view(value):
 
 
 def report(engine):
-    # No account requests, ledger reads or identities. In-memory timing aggregates only.
+    # No account requests or financial ledger reads. Stop events export fixed codes only.
     snap, now = engine.feed.snapshot(), engine.clock()
     clock = snap["feed"].get("timeSync", {})
     channels = {}
@@ -160,4 +161,5 @@ def report(engine):
                 execution=engine.execution_status(market=snap.get("market")),
                 channels=channels, bookTiming=books, bookFreshnessPolicyVersion=POLICY_VERSION,
                 liveEnabled=engine.live_enabled is True,
-                scope="public-feed-and-anonymous-execution-timing; excludes credentials, wallet, order-identities, positions, paths and audit payloads")
+                liveControl=live_control_snapshot(engine.store, engine.live_enabled),
+                scope="public-feed-anonymous-execution-timing-and-allowlisted-stop-codes; excludes credentials, wallet, order-identities, positions, paths and raw audit payloads")

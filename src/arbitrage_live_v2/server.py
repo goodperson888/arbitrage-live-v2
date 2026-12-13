@@ -87,7 +87,12 @@ def make_server(engine, *, host="127.0.0.1", port=8782):
                         except (TypeError, ValueError):
                             raise Rejected("afterSeq和limit必须为整数") from None
                         return self.send(200, engine.store.events_after(after_seq, limit))
-                    return self.send(200, engine.store.events())
+                    try:
+                        limit = int(values.get("limit", ["100"])[0])
+                        before = int(values["beforeSeq"][0]) if "beforeSeq" in values else None
+                    except (TypeError, ValueError):
+                        raise Rejected("beforeSeq和limit必须为整数") from None
+                    return self.send(200, engine.store.events(limit, important=values.get("view") == ["important"], before_seq=before))
                 if path.startswith("/api/history/"):
                     values = parse_qs(urlparse(self.path).query)
                     cursor = int(values["cursor"][0]) if values.get("cursor") else None

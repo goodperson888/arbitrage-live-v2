@@ -120,6 +120,7 @@ def checks(state, inst, snap, now, *, budget, context, order_id=None):
         ("；".join(p["side"] + "：" + p["message"] for p in selected) or "尚无可执行订单预检"),
         "核对预算、最低份额、费用与tick及限价内累计深度；可审阅盘口占用上限，不自动加额")
     result[-1]["entryOnly"] = True
+    result[-1]["directions"] = preview
     if order_id and market:
         spec = bundle["strategy"]["definition"]
         within = spec["minRemaining"] <= (market["endUs"] - now) / 1_000_000 <= spec["maxRemaining"]

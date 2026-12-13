@@ -101,6 +101,7 @@ class Store:
             PRIMARY KEY(kind,id));
           CREATE INDEX IF NOT EXISTS entity_status ON entities(kind,status,at_us);
           CREATE INDEX IF NOT EXISTS entity_owner ON entities(kind,owner);
+          CREATE INDEX IF NOT EXISTS event_kind_seq ON events(kind,seq);
         """)
         self.db.execute("INSERT OR IGNORE INTO state VALUES(1, ?)", (canonical(initial_state()).decode(),))
         # A local schema transition is atomic; previous V2 snapshots are never reset.
@@ -224,13 +225,29 @@ class Store:
         hashed = digest(dict(seq=seq, atUs=at, type=kind, details=details, previousHash=previous))
         self.db.execute("INSERT INTO events VALUES(?,?,?,?,?,?)", (seq, at, kind, body, previous, hashed))
 
-    def events(self, limit=100):
+    def events(self, limit=100, *, important=False, before_seq=None):
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise Rejected("limit必须为1至500的整数")
+        if before_seq is not None and (type(before_seq) is not int or not 0 <= before_seq <= 9223372036854775807):
+            raise Rejected("beforeSeq必须是非负整数")
         with self.lock:
+            conditions, params = ["seq < ?"], [before_seq if before_seq is not None else 9223372036854775807]
+            if important:
+                conditions.append("kind NOT IN ('WALLET_RECONCILED','WALLET_SAMPLE_SUPERSEDED','PROBE_SEEN','OBSERVED_INTENT')")
             rows = self.db.execute(
-                "SELECT seq,at_us,kind,body,hash FROM events ORDER BY seq DESC LIMIT ?",
-                (min(500, max(1, limit)),),
+                "SELECT seq,at_us,kind,body,hash FROM events WHERE " + " AND ".join(conditions) + " ORDER BY seq DESC LIMIT ?",
+                (*params, min(500, max(1, limit))),
             ).fetchall()
         return [dict(seq=r[0], atUs=r[1], type=r[2], details=json.loads(r[3]), hash=r[4]) for r in rows]
+
+    def control_events(self, kinds, limit=100):
+        placeholders = ",".join("?" for _ in kinds)
+        with self.lock:
+            rows = self.db.execute(
+                f"SELECT seq,at_us,kind,body FROM events WHERE kind IN ({placeholders}) ORDER BY seq DESC LIMIT ?",
+                (*kinds, min(100, max(1, limit))),
+            ).fetchall()
+        return [dict(seq=r[0], atUs=r[1], type=r[2], details=json.loads(r[3])) for r in rows]
 
     def events_after(self, after_seq=0, limit=100):
         """Forward-only, bounded read API; transition evidence is never pruned."""

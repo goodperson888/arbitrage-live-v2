@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from decimal import Decimal as D
 from uuid import uuid4
 
-from . import accounting, capital, risk, order_rules, readiness, liquidity_guard, execution_retry
+from . import accounting, capital, risk, order_rules, readiness, liquidity_guard, execution_retry, entry_status, live_control
 from .audit import ACCOUNT_FIELDS, decision_evidence, decision_id, evidence_copy, link, snapshot_evidence
 from .common import Rejected, canonical, dec, digest, now_us, safe_error
 from .core import run_config_hash
@@ -150,7 +150,7 @@ class Engine:
                     raise Rejected("恢复实例与策略包不匹配")
             else:
                 target = candidates[-1] if candidates and not new_instance else None
-            self.live_enabled = False
+            self._disable_live("strategy_switch")
             self._cancel_retries(state, "策略实例已切换，原机会不重试")
             if state["active"]:
                 state["instances"][state["active"]]["status"] = "archived"
@@ -267,15 +267,25 @@ class Engine:
 
     def pause(self, reason="用户暂停"):
         # Revocation does not wait for an outstanding request to return.
+        was_enabled = self.live_enabled
         self.live_enabled = False
         with self.store.transaction() as state:
+            if was_enabled:
+                live_control.record(self.store, live_control.pause_code(reason))
             self._cancel_retries(state, reason)
             for order in state["orders"].values():
                 if order["status"] in {"INTENT", "PREPARED"}:
                     order.update(status="REJECTED", reserve="0", reason=reason)
                     order["executionTiming"] = self.timings.snapshot(order["id"], "abandoned")
                     self._clear_pending(state, order)
-            self.store.event("LIVE_PAUSED", reason=reason)
+            self.store.event("LIVE_PAUSED", reason=reason, wasEnabled=was_enabled)
+
+    def _disable_live(self, code, *, at_us=None):
+        # All callers already hold the transition's Store transaction.
+        was_enabled = self.live_enabled
+        self.live_enabled = False
+        if was_enabled:
+            live_control.record(self.store, code, at_us=at_us)
 
     def sync_wallet(self):
         epoch = self.store.read().get("walletEpoch", 0)
@@ -458,16 +468,17 @@ class Engine:
                 state["lastTickUs"] = now
                 state.pop("staleSinceUs", None)
                 if previous is not None:
-                    self.live_enabled = False
+                    self._disable_live("clock_reanchored", at_us=now)
                 self.store.event("APPLICATION_CLOCK_ANCHORED", at_us=now, generation=generation,
                                  previousGeneration=previous, returnedToObserve=previous is not None,
+                                 stopEvidenceVersion=live_control.VERSION,
                                  clockBasis="calibrated-utc", policyVersion=2,
                                  compensationUs=snap["feed"]["timeSync"].get("compensationUs"),
                                  uncertaintyUs=snap["feed"]["timeSync"].get("uncertaintyUs"))
             try:
                 self.core.require()
             except Rejected as exc:
-                self.live_enabled = False
+                self._disable_live("core_unavailable", at_us=now)
                 self.error = str(exc)
                 if state["active"]:
                     self._active(state)["reason"] = str(exc)
@@ -503,11 +514,13 @@ class Engine:
             inst = self._active(state)
             if state["halted"]:
                 inst["reason"] = state["halted"]
+                self._record_decision(inst, snap, now)
                 return
             bundle = state["bundles"][inst["contentHash"]]
             spec, fee = bundle["strategy"]["definition"], snap.get("fee")
             if not fee or not 0 <= now - fee["atUs"] <= 30000000:
                 inst["reason"] = "等待市场真实费率"
+                self._record_decision(inst, snap, now)
                 return
 
             def quote(levels, budget, cap):
@@ -578,8 +591,9 @@ class Engine:
             )
             inst["reason"] = reason
             if live and account["stopped"]:
-                self.live_enabled = False
-                self.store.event("INSTANCE_STOPPED", instanceId=inst["id"], reason=reason)
+                self._disable_live("strategy_stopped", at_us=now)
+                self.store.event("INSTANCE_STOPPED", instanceId=inst["id"], reason=reason,
+                                 stopEvidenceVersion=live_control.VERSION)
             if account["pending"] and "ATTEMPT" in events:
                 pending = deepcopy(account["pending"])
                 if live:
@@ -606,6 +620,7 @@ class Engine:
                     self.store.event("OBSERVED_INTENT", at_us=now, instanceId=inst["id"], intent=pending,
                                      **link(pending))
                     inst["reason"] = "观察到入场机会；真实下单未开启"
+            self._record_decision(inst, snap, now, live=live)
             self.store.observe(
                 now,
                 dict(
@@ -757,7 +772,7 @@ class Engine:
                             state["wallet"].update(atUs=0, status="核对失败")
                         if action == "submit" and order_id in state["orders"]:
                             order = state["orders"][order_id]
-                            self.live_enabled = False
+                            self._disable_live("execution_error")
                             if order["status"] in {"INTENT", "PREPARED"}:
                                 order.update(status="REJECTED", reserve="0", reason=safe_error(exc))
                                 self._clear_pending(state, order)
@@ -895,7 +910,7 @@ class Engine:
                 self.store.event("ORDER_UNKNOWN", orderId=key, reason=safe_error(exc),
                                  comparisonEvidence=evidence_copy(current),
                                  executionTiming=deepcopy(current["executionTiming"]), **link(current))
-            self.live_enabled = False
+                self._disable_live("unknown_order")
             return
         self.timings.mark(key, "transportReturned")
         retry_armed = False
@@ -905,7 +920,7 @@ class Engine:
             if result.get("rejected") and (result.get("remoteId") or result.get("tradeIds")
                                             or result.get("code") == "unknown"):
                 order.update(status="UNKNOWN", reason="拒单回执包含矛盾或不确定证据，禁止自动重试")
-                self.live_enabled = False
+                self._disable_live("unknown_order")
             elif result.get("rejected"):
                 code = str(result.get("code", "rejected"))
                 reason = ("FOK未能整单成交，平台已拒绝；零成交，不计输赢"
@@ -934,7 +949,7 @@ class Engine:
                 )
             else:
                 order.update(status="UNKNOWN", reason="回执缺少远端ID")
-                self.live_enabled = False
+                self._disable_live("unknown_order")
             order["updatedUs"] = self.clock()
             order["executionTiming"] = self.timings.snapshot(key, {
                 "ACKNOWLEDGED": "acknowledged", "REJECTED": "rejected", "UNKNOWN": "unknown"}[order["status"]])
@@ -1037,7 +1052,7 @@ class Engine:
                     raise Rejected("成交本金与数量价格不一致")
                 if price > dec(order["cap"]):
                     state["halted"] = "确认成交价格超过限价，已停止新增交易并保留实际账目"
-                    self.live_enabled = False
+                    self._disable_live("price_breach")
                 cost = principal + fee
                 state["fills"][unique] = evidence
                 order["confirmedCost"] = str(dec(order["confirmedCost"]) + cost)
@@ -1077,7 +1092,7 @@ class Engine:
             cost, quantity = dec(order["confirmedCost"]), dec(order["confirmedQuantity"])
             if cost > dec(order["budget"]) + D("0.000001"):
                 state["halted"] = "真实成交超过订单预算，已停止新增交易并保留实际账目"
-                self.live_enabled = False
+                self._disable_live("budget_breach")
             order["reserve"] = str(max(D(0), dec(order["budget"]) - cost))
             pending_chain = any(f["status"] not in {"CONFIRMED", "FAILED"} for f in report.get("fills", []))
             if report.get("terminal") is True and not pending_chain:
@@ -1098,9 +1113,10 @@ class Engine:
                     reason = "FOK最终确认份额与整单不符，已按实际成交记账并停止新增交易；请核验，不补单"
                     order["integrityIssue"] = reason
                     state["halted"] = reason
-                    self.live_enabled = False
+                    self._disable_live("fok_mismatch")
                     self.store.event("FOK_QUANTITY_MISMATCH", orderId=key, expected=str(expected),
-                                     confirmedQuantity=str(quantity), reason=reason, **link(order))
+                                     confirmedQuantity=str(quantity), reason=reason,
+                                     stopEvidenceVersion=live_control.VERSION, **link(order))
             else:
                 order["status"] = "PARTIAL" if quantity else "ACKNOWLEDGED"
             order["updatedUs"] = self.clock()
@@ -1155,7 +1171,7 @@ class Engine:
             elif cap:
                 self._finish(state, inst, a, "failure", now)
                 a.update(stopped=True, failureStopped=True, stopReason="11档失败，实例停止")
-                self.live_enabled = False
+                self._disable_live("martin_cap", at_us=now)
             elif a["sizing"] == "martin11":
                 a["step"] += 1
             if a["gapPending"] and not won and not cap:
@@ -1194,6 +1210,11 @@ class Engine:
                 **link(order),
             )
 
+    def _record_decision(self, inst, snap, now, *, live=None):
+        inst["lastDecision"] = dict(atUs=now, reason=inst["reason"], session=self.session,
+                                    mode="live" if (self.live_enabled if live is None else live) else "observe",
+                                    marketId=(snap.get("market") or {}).get("marketId"))
+
     def state(self):
         with self.lock:
             return self._state()
@@ -1205,10 +1226,11 @@ class Engine:
         issues = readiness.failures(checks)
         status = readiness.summary(checks, state, inst, snap, now, live_enabled=self.live_enabled)
         return dict(
-            version="0.2.14",
+            version="0.2.15",
             network=self.network_settings.snapshot() if self.network_settings else None,
             session=self.session,
             liveEnabled=self.live_enabled,
+            liveControl=live_control.snapshot(self.store, self.live_enabled),
             liveAllowed=self.allow_live,
             transport="official" if self.transport.real else "disabled",
             core=self.core.status,
@@ -1228,6 +1250,8 @@ class Engine:
             halted=state["halted"],
             gates=issues,
             readiness=status,
+            entryStatus=entry_status.build(self.core, state, inst, snap, now, status,
+                                           live_enabled=self.live_enabled, session=self.session),
             market=snap["market"],
             books=snap["books"],
             fee=snap.get("fee"),

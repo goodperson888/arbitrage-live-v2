@@ -3,6 +3,7 @@ const $ = s => document.querySelector(s);
 const el = (tag, text, cls) => {const e=document.createElement(tag); if(text!==undefined)e.textContent=text; if(cls)e.className=cls; return e;};
 let state, csrf, refreshBusy=false, eventsLoaded=false, configDirty=false, networkDirty=false;
 let diagnosticsExpiresAt=0, credentialPosting=false;
+let eventBefore=null,eventLoading=false;
 let lastStateReceivedAt=0, stateStale=true;
 const names={overview:'运行概览',strategy:'策略管理',orders:'订单与持仓',settings:'设置与风控'};
 const money=v=>v===null||v===undefined?'—':Number(v).toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:4});
@@ -47,7 +48,20 @@ function renderReadiness(){
   $('#feed-overall').textContent=feedBlocked.length?`行情待处理 ${feedBlocked.length} 项`:'行情输入已就绪';$('#feed-overall').className=`badge ${feedBlocked.length?'blocked':''}`;
   $('#open-live').textContent=state.liveEnabled?'实盘已开启':r.canEnable?'开启实盘…':'查看实盘检查…';
   $('#live-confirm').disabled=!r.canEnable;
+  renderEntryStatus();
   if($('#live-dialog').open)renderLiveReview();
+}
+function renderEntryStatus(){
+  const view=state.entryStatus,summary=$('#entry-summary'),current=$('#entry-current'),updated=$('#entry-updated');
+  if(!view){current.textContent='当前版本尚无逐项判断详情';summary.textContent='等待入场条件详情';return;}
+  const last=view.lastDecision,mode=view.mode==='live'?'实盘':'观察（非真实订单）',counts=view.counts;
+  current.textContent=last?`${last.fresh?'最近实际判断':'上次判断（已过期或模式已变）'}：${last.reason}`:view.message||'等待执行循环产生实际判断';
+  updated.textContent=`当前模式：${mode} · 快照 ${time(view.atUs)}${last?` · 实际判断 ${time(last.atUs)}`:' · 尚无本次运行的实际判断记录'}`;
+  summary.textContent=counts?`展开入场条件：${counts.passed}项通过 · ${counts.unmet}项未满足 · ${counts.waiting}项等待 / 待判断`:'展开入场条件：等待策略激活或详情恢复';
+  const body=$('#entry-groups'),digest=JSON.stringify(view.groups);
+  if(body.dataset.digest!==digest){body.replaceChildren();const baseOpen=body.querySelector('[data-entry-baseline]')?.open||false;for(const g of [...view.groups].sort((a,b)=>['strategy','order','baseline'].indexOf(a.id)-['strategy','order','baseline'].indexOf(b.id))){const section=el(g.id==='baseline'?'details':'section',undefined,'entry-group');if(g.id==='baseline'){section.dataset.entryBaseline='true';section.open=baseOpen;}section.append(el(g.id==='baseline'?'summary':'h3',`${g.label} · ${g.counts.unmet}项未满足 / ${g.counts.waiting}项等待`));const list=el('ul',undefined,'entry-checks');for(const c of g.checks){const row=el('li',undefined,`entry-check ${c.status}`),head=el('div',undefined,'entry-check-head');head.append(el('strong',c.label),el('span',({passed:'通过',unmet:'未满足',waiting:'等待 / 待判断'})[c.status],'entry-state'));row.append(head,el('p',c.message));list.append(row);}section.append(list);body.append(section);}body.dataset.digest=digest;}
+  const facts=$('#entry-facts');facts.replaceChildren();if(view.facts.length){facts.append(el('h3','共享核心当前输入与分数'));for(const f of view.facts)kv(facts,f.label,typeof f.value==='number'?Number(f.value.toFixed(6)).toString():String(f.value));}if(view.windowExpiresUs)kv(facts,'跟随窗口到期（北京时间）',time(view.windowExpiresUs));
+  const candidates=$('#entry-candidates');candidates.replaceChildren();if(view.candidates.length){candidates.append(el('h3',view.side?`订单预检 · 当前方向 ${view.side}`:'订单预检 · 方向尚未产生'),el('p','两侧是备选，不计为两项必须同时满足的入场条件。','muted'));for(const p of view.candidates)candidates.append(el('p',`${p.side}：${p.allowed?'本地订单预检通过，平台仍可拒绝':'本地订单预检未通过'} · ${p.message}`,p.allowed?'muted':'warning'));}
 }
 function renderLiveReview(){
   const p=$('#live-review');p.replaceChildren();const active=state.instances.find(i=>i.id===state.active),policy=state.executionPolicy;
@@ -65,6 +79,9 @@ function markStateStale(){
   $('#reason').textContent='状态已过期，无法确认实盘条件';$('#reason-detail').textContent='请恢复本机控制台连接；此页面不能确认后台是否仍在运行或交易。';
   $('#readiness-count').textContent='状态过期';$('#readiness-count').className='badge blocked';
   $('#readiness-explanation').textContent='以下是已过期的上次快照，不能用于确认当前是否可以实盘。等待控制台连接恢复。';
+  $('#entry-current').textContent='页面状态已过期，以下条件为上次快照，不能确认当前入场条件';
+  $('#entry-updated').textContent='等待本机控制台连接恢复；后台实际状态尚未确认';
+  $('#entry-summary').textContent='展开上次入场条件（已过期）';
   $('#feed-overall').textContent='行情状态已过期';$('#feed-overall').className='badge blocked';
   $('#open-live').disabled=true;$('#live-confirm').disabled=true;
   if($('#live-dialog').open)$('#live-error').textContent='状态已过期，请恢复控制台连接后重新核对。';
@@ -141,8 +158,26 @@ function renderNetwork(){
   }
 }
 function renderSettings(){renderCredentialSetup();const form=$('#config-form');if(!configDirty&&!form.contains(document.activeElement)){for(const [k,v]of Object.entries(state.config)){if(form.elements.namedItem(k))form.elements.namedItem(k).value=v??'';}}const c=$('#credentials');c.replaceChildren();const cn={PRIVATE_KEY:'签名私钥',API_KEY:'API Key',API_SECRET:'API Secret',API_PASSPHRASE:'API Passphrase',WALLET:'交易钱包'};Object.entries(state.credentialStatus).forEach(([k,v])=>kv(c,cn[k]||k,v?'已在本机进程配置':'未配置',v?'positive':'warning'));const a=$('#account-status');a.replaceChildren();kv(a,'余额核对',state.wallet.status);kv(a,'最近核对',time(state.wallet.atUs));kv(a,'可用授权额度',`${money(state.wallet.allowance)} U`);kv(a,'进程实盘入口',state.liveAllowed?'可申请开启':'未启用（--allow-live）');if(state.wallet.externalOrders?.length)kv(a,'外部订单',`${state.wallet.externalOrders.length} 笔，需先处理`,'warning');$('#runtime-info').textContent=JSON.stringify({core:state.core,transport:state.transport,session:state.session,config:state.config},null,2);}
-async function loadEvents(){try{const events=await api('/api/events');const p=$('#events');p.replaceChildren();p.classList.remove('empty');events.slice(0,20).forEach(v=>{const row=el('div',undefined,'event'),stamp=el('time',time(v.atUs)),detail=el('details'),title=el('summary',v.type);detail.append(title,el('pre',JSON.stringify(v.details,null,2)));row.append(stamp,detail);p.append(row);});eventsLoaded=true;}catch(e){notify(e.message,true);}}
-function render(){$('#app-version').textContent=state.version;const active=state.instances.find(i=>i.id===state.active);$('#mode').textContent=state.liveEnabled?'真实交易已开启':'观察模式';$('#mode').classList.toggle('live',state.liveEnabled);$('#hero-label').textContent=state.liveEnabled?'LIVE / 真实执行':'OBSERVE / 观察';$('#reason').textContent=state.halted||state.error||active?.reason||'导入策略，开始独立观察';$('#reason-detail').textContent=state.liveEnabled?'有效入场意图将交由真实执行器；部分成交和未决状态持续核对。':'观察模式仅记录信号。真实订单、余额与收益均由平台回执确认。';$('#balance').textContent=state.capital?.projection.platformAvailable==null?'—':`${money(state.capital.projection.platformAvailable)} U`;$('#wallet-age').textContent=state.wallet.atUs?`核对于 ${time(state.wallet.atUs)}`:'尚未核对或等待重新核对';$('#reserved').textContent=`${money(state.reserve)} U`;$('#exposure').textContent=`${money(state.exposure)} U`;$('#pnl').textContent=`${money(state.pnl)} U`;$('#pnl').className=Number(state.pnl)<0?'negative':Number(state.pnl)>0?'positive':'';$('#clock').textContent=time(state.atUs);$('#last-update').textContent=`状态更新 ${time(state.atUs)}`;$('#core-short').textContent=state.core.ready?'共享核心已连接':'共享核心未就绪';$('#open-live').disabled=state.liveEnabled||Boolean(state.network?.restartRequired);renderStrategy(active);renderReadiness();renderFeed();renderExecution();renderMarket();renderOrders();renderInstances();renderSettings();renderNetwork();renderCapital($('#capital-plan'),state.capital,'已保存资金计划');renderAccounting();const libraryDigest=state.bundles.map(b=>b.contentHash).join(',');if($('#bundle-list').dataset.digest!==libraryDigest){renderBundles();$('#bundle-list').dataset.digest=libraryDigest;}}
+async function loadEvents({older=false}={}){
+  if(eventLoading)return;eventLoading=true;
+  try{const before=older&&eventBefore?`&beforeSeq=${eventBefore}`:'',events=await api(`/api/events?view=${$('#event-view').value}&limit=20${before}`),p=$('#events');
+    if(!older){p.replaceChildren();eventBefore=null;}p.classList.remove('empty');
+    const labels={LIVE_STOPPED:'实盘已停止',LIVE_ENABLED:'明确开启实盘',LIVE_PAUSED:'暂停请求',APPLICATION_CLOCK_ANCHORED:'应用时间基准已锚定',PROCESS_STARTED:'进程启动（默认观察）',WALLET_RECONCILED:'余额核对完成',ORDER_UNKNOWN:'订单结果未知，等待对账'};
+    for(const v of events){const row=el('div',undefined,'event'),stamp=el('time',time(v.atUs)),detail=el('details'),title=el('summary',`${labels[v.type]||v.type} · #${v.seq}`);detail.append(title,el('pre',JSON.stringify(v.details,null,2)));row.append(stamp,detail);p.append(row);}
+    if(events.length)eventBefore=events.at(-1).seq;
+    if(!p.childElementCount)p.append(el('p','此范围暂无事件','empty'));
+    $('#older-events').hidden=events.length<20;eventsLoaded=true;
+  }catch(e){notify(e.message,true);}finally{eventLoading=false;}
+}
+function renderLiveControl(){
+  const c=state.liveControl,p=$('#live-control');p.replaceChildren();if(!c){p.textContent='当前版本尚无独立启停说明，请查看重要审计事件';return;}
+  if(c.enabled)p.append(el('strong','实盘已开启；仍需满足策略、风控和逐单校验。'));
+  else p.append(el('strong',c.current?.message||'当前为观察模式'),el('span',c.current?.atUs?` · ${time(c.current.atUs)}`:''));
+  if(c.lastStop){const last=c.lastStop;p.append(el('p',`最近回到观察的记录：${time(last.atUs)} · ${last.message} · 代码 ${last.code}${last.evidence==='legacy_event'?'（旧版事件证据）':''}`,'muted'));}
+  p.append(el('p','启停原因与当前入场条件分别记录；行情恢复不会自动重新开启实盘。','muted'));
+}
+
+function render(){$('#app-version').textContent=state.version;const active=state.instances.find(i=>i.id===state.active);$('#mode').textContent=state.liveEnabled?'真实交易已开启':'观察模式';$('#mode').classList.toggle('live',state.liveEnabled);$('#hero-label').textContent=state.liveEnabled?'LIVE / 真实执行':'OBSERVE / 观察';$('#reason').textContent=state.halted||state.error||active?.reason||'导入策略，开始独立观察';$('#reason-detail').textContent=state.liveEnabled?'有效入场意图将交由真实执行器；部分成交和未决状态持续核对。':'观察模式仅记录信号。真实订单、余额与收益均由平台回执确认。';$('#balance').textContent=state.capital?.projection.platformAvailable==null?'—':`${money(state.capital.projection.platformAvailable)} U`;$('#wallet-age').textContent=state.wallet.atUs?`核对于 ${time(state.wallet.atUs)}`:'尚未核对或等待重新核对';$('#reserved').textContent=`${money(state.reserve)} U`;$('#exposure').textContent=`${money(state.exposure)} U`;$('#pnl').textContent=`${money(state.pnl)} U`;$('#pnl').className=Number(state.pnl)<0?'negative':Number(state.pnl)>0?'positive':'';$('#clock').textContent=time(state.atUs);$('#last-update').textContent=`状态更新 ${time(state.atUs)}`;$('#core-short').textContent=state.core.ready?'共享核心已连接':'共享核心未就绪';$('#open-live').disabled=state.liveEnabled||Boolean(state.network?.restartRequired);renderStrategy(active);renderLiveControl();renderReadiness();renderFeed();renderExecution();renderMarket();renderOrders();renderInstances();renderSettings();renderNetwork();renderCapital($('#capital-plan'),state.capital,'已保存资金计划');renderAccounting();const libraryDigest=state.bundles.map(b=>b.contentHash).join(',');if($('#bundle-list').dataset.digest!==libraryDigest){renderBundles();$('#bundle-list').dataset.digest=libraryDigest;}}
 
 function coverageText(c){if(c.plan.failureStopped)return '已停止，无第12笔';if(c.coverageWaiting)return '未结交易核对后重算';return c.coverageThroughLevel<c.plan.currentLevel?'当前档无法覆盖':`至第 ${c.coverageThroughLevel} 档（${c.projection.walletFresh?'按余额快照，假设后续全损':'本地限额估算，平台未核对'}）`;}
 function renderCapital(parent,c,title){
@@ -175,7 +210,9 @@ $('#bundle-file').addEventListener('change',async e=>{const file=e.target.files[
 $('#pause').addEventListener('click',()=>action('/api/live/pause',{},'新增真实下单已暂停；已有订单和持仓继续核对。'));
 $('#sync-wallet').addEventListener('click',()=>action('/api/wallet/sync',{},'已安排只读余额核对，请查看审计事件及账户状态。'));
 $('#sync-orders').addEventListener('click',async()=>{if(!state)return;for(const o of state.orders.filter(o=>openStates.has(o.status)))await action('/api/orders/reconcile',{orderId:o.id},'已安排核对全部未决订单。');});
-$('#refresh-events').addEventListener('click',loadEvents);
+$('#refresh-events').addEventListener('click',()=>loadEvents());
+$('#event-view').addEventListener('change',()=>loadEvents());
+$('#older-events').addEventListener('click',()=>loadEvents({older:true}));
 $('#config-form').addEventListener('input',()=>{configDirty=true;$('#config-draft-status').textContent='草稿未保存；自动刷新不会覆盖。请预检并审阅后保存。';$('#config-preview').replaceChildren();});
 $('#config-form').addEventListener('change',()=>{configDirty=true;});
 $('#preview-config').addEventListener('click',async()=>{try{const c=(await api('/api/config/preview',Object.fromEntries(new FormData($('#config-form'))))).result;renderCapital($('#config-preview'),c,'草稿预检（未保存）');}catch(e){notify(e.message,true);}});
