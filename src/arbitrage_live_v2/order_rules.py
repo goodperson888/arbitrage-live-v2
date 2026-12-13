@@ -1,7 +1,8 @@
 """FOK BUY execution constraints, independent of the core's theoretical probe.
 
-Precision matches polymarket-client==0.22.0. Minimum shares come from the
-CLOB book/market metadata, not Gamma's differently documented orderMinSize.
+Precision matches polymarket-client==0.22.0. Metadata minima come from the
+CLOB book/market, not Gamma's differently documented orderMinSize. The reviewed
+execution policy chooses strict local enforcement or warning/venue decision.
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ from . import liquidity_guard
 SHARE_DECIMALS = {D(".1"): 3, D(".01"): 4, D(".005"): 5, D(".0025"): 6, D(".001"): 5, D(".0001"): 6}
 
 
-def constraints(fee, book):
+def constraints(fee, book, config=None):
     tick = dec(book.get("tickSize") or fee["tickSize"])
     minimum = book.get("minOrderSize")
     if minimum is None and fee.get("minOrderUnit") == "shares":
@@ -31,12 +32,15 @@ def constraints(fee, book):
         minShares=str(dec(minimum, minimum="0.000001")),
         rate=fee["rate"],
         exponent=fee["exponent"],
+        minOrderPolicy=liquidity_guard.policy(config or {})["minOrderPolicy"],
         source="CLOB book/clob-market min size（份额），固定SDK 0.22.0",
     )
 
 
 def check(budget, cap, quote, rules, *, encoded=None):
     budget, cap = dec(budget), dec(cap)
+    if rules.get("minOrderPolicy", "strict") not in {"strict", "venue"}:
+        raise Rejected("未知最低份额校验模式")
     if rules.get("orderType", liquidity_guard.ORDER_TYPE) != liquidity_guard.ORDER_TYPE:
         raise Rejected("新增订单必须使用FOK整单成交或零成交；旧订单仅允许继续对账")
     tick = dec(rules["tickSize"])
@@ -56,10 +60,17 @@ def check(budget, cap, quote, rules, *, encoded=None):
     if amount <= 0 or shares <= 0 or amount >= shares * (cap + D(".0001")):
         raise Rejected("FOK取整后金额/份额无法保持价格保护；需审阅首档预算或等待合适盘口")
     minimum = dec(rules["minShares"])
+    warnings = []
     if shares < minimum:
-        raise Rejected(
+        message = (
             f"FOK编码份额 {shares} 小于CLOB最小 {minimum} 份；预算{budget}U含费，"
             f"费前本金仅{amount}U。需满足取整后本金/限价≥{minimum}份；请审阅首档，不自动加额"
+        )
+        if rules.get("minOrderPolicy", "strict") == "strict":
+            raise Rejected(message)
+        warnings.append(
+            f"盘口元数据标注最小{minimum}份；本次FOK编码{shares}份，含费预算{budget}U，"
+            f"费前本金{amount}U；当前仅提示，由平台/SDK最终判断，可能拒单，不自动加额"
         )
     return dict(
         version=1,
@@ -70,6 +81,7 @@ def check(budget, cap, quote, rules, *, encoded=None):
         takerAmount=str(int(shares * 1000000)),
         budget=str(budget),
         feeIncluded=True,
+        minimumWarnings=warnings,
         rules=rules,
     )
 
@@ -96,7 +108,7 @@ def preview(snap, now, budget, strategy_cap, max_book_age, config=None):
                 raise Rejected("等待新鲜真实费率")
             if not fresh(book, now, max_book_age):
                 raise Rejected("等待新鲜盘口")
-            rules = constraints(fee, book)
+            rules = constraints(fee, book, config)
             cap = execution_cap(strategy_cap, rules)
             quote = quote_budget(book["asks"], budget, cap, rate=fee["rate"], exponent=fee["exponent"])
             if not quote:
@@ -107,7 +119,8 @@ def preview(snap, now, budget, strategy_cap, max_book_age, config=None):
                 dict(
                     side=side,
                     allowed=liquidity["allowed"],
-                    message=f"编码{details['shares']}份 / 最小{rules['minShares']}份；" + liquidity["message"],
+                    message=f"编码{details['shares']}份 / 元数据最小{rules['minShares']}份；" + liquidity["message"]
+                            + ("；" + "；".join(details["minimumWarnings"]) if details["minimumWarnings"] else ""),
                     details=details,
                     liquidity=liquidity,
                 )

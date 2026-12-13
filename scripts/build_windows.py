@@ -29,6 +29,8 @@ from arbitrage_live_v2.common import canonical  # noqa: E402
 from arbitrage_live_v2.core import PortableCore  # noqa: E402
 from arbitrage_live_v2.book_freshness import POLICY_VERSION  # noqa: E402
 from arbitrage_live_v2.time_sync import POLICY_VERSION as CLOCK_POLICY_VERSION  # noqa: E402
+from arbitrage_live_v2.liquidity_guard import policy as execution_policy  # noqa: E402
+from arbitrage_live_v2.readiness import VERSION as READINESS_VERSION  # noqa: E402
 
 
 def archive_release(folder, output):
@@ -75,9 +77,10 @@ def smoke_test(executable, descriptor):
         raise RuntimeError("Frozen distribution is missing automatic clock compensation")
     if health.get("sdkMetadataPolicyVersion") != 1 or health.get("sdkMetadata", {}).get("source") != "verified-frozen-manifest":
         raise RuntimeError("Frozen distribution did not verify its own SDK files")
-    if health.get("executionPolicy") != dict(version=1, orderType="FOK", depthScope="all_asks_within_cap",
-                                           maxDepthUsagePct="80", feeIncluded=True):
-        raise RuntimeError("Frozen distribution is missing FOK and aggregate depth headroom")
+    if health.get("executionPolicy") != execution_policy({}):
+        raise RuntimeError("Frozen distribution is missing the current FOK execution options")
+    if health.get("readinessPolicyVersion") != READINESS_VERSION:
+        raise RuntimeError("Frozen distribution is missing the current enable/entry checks")
     with tempfile.TemporaryDirectory(prefix="arb-v2-exe-smoke-") as temp:
         for attempt in range(2):
             process = subprocess.Popen(
@@ -126,10 +129,13 @@ def smoke_test(executable, descriptor):
                     or state["positions"]
                     or any(state["credentialStatus"].values())
                     or state["feed"]["status"] != "offline"
-                    or state["readiness"]["version"] != 1
+                    or state["readiness"]["version"] != READINESS_VERSION
                     or state["readiness"]["canEnable"]
                     or state["readiness"]["conditionsPassed"]
                     or state["readiness"]["status"] != "blocked"
+                    or state["executionPolicy"] != health["executionPolicy"]
+                    or "entryBlockers" not in state["readiness"]
+                    or "entryBlockingCount" not in state["readiness"]
                 ):
                     raise RuntimeError("Frozen app is not in the expected empty offline state")
                 network = state["network"]
@@ -209,6 +215,7 @@ def smoke_test(executable, descriptor):
         publicFeedPolicyVersion=health["publicFeedPolicyVersion"],
         executionTimingPolicyVersion=health["executionTimingPolicyVersion"],
         executionPolicy=health["executionPolicy"],
+        readinessPolicyVersion=READINESS_VERSION,
     )
 
 

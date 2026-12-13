@@ -7,12 +7,12 @@ from datetime import datetime, timezone
 from decimal import Decimal as D
 from uuid import uuid4
 
-from . import accounting, capital, risk, order_rules, readiness, liquidity_guard
+from . import accounting, capital, risk, order_rules, readiness, liquidity_guard, execution_retry
 from .audit import ACCOUNT_FIELDS, decision_evidence, decision_id, evidence_copy, link, snapshot_evidence
 from .common import Rejected, canonical, dec, digest, now_us, safe_error
 from .core import run_config_hash
 from .pricing import fresh, quote_budget
-from .transport import DisabledTransport
+from .transport import DisabledTransport, rejection_message
 
 UNRESOLVED = {"INTENT", "PREPARED", "SUBMITTING", "ACKNOWLEDGED", "PARTIAL", "UNKNOWN", "CANCEL_REQUESTED"}
 TERMINAL = {"FILLED", "PARTIAL_FILLED", "CANCELED", "REJECTED"}
@@ -101,6 +101,7 @@ class Engine:
         with self.store.transaction() as state:
             accounting.migrate(self.store, state)
             liquidity_guard.migrate(self.store, state)
+            self._cancel_retries(state, "进程重启，原机会不自动重试")
             state["wallet"]["atUs"] = 0
             if not self.core.error:
                 for bundle in state["bundles"].values():
@@ -150,6 +151,7 @@ class Engine:
             else:
                 target = candidates[-1] if candidates and not new_instance else None
             self.live_enabled = False
+            self._cancel_retries(state, "策略实例已切换，原机会不重试")
             if state["active"]:
                 state["instances"][state["active"]]["status"] = "archived"
             if target:
@@ -267,6 +269,7 @@ class Engine:
         # Revocation does not wait for an outstanding request to return.
         self.live_enabled = False
         with self.store.transaction() as state:
+            self._cancel_retries(state, reason)
             for order in state["orders"].values():
                 if order["status"] in {"INTENT", "PREPARED"}:
                     order.update(status="REJECTED", reserve="0", reason=reason)
@@ -360,7 +363,8 @@ class Engine:
                 raise Rejected("正在生成／恢复API凭据，请等待完成后核对余额")
             inst = self._active(state)
             self.core.validate(canonical(state["bundles"][inst["contentHash"]]))
-            issues = self._gates(state, inst, snap, now, budget=self._budget(inst))
+            issues = readiness.failures(self._execution_checks(state, inst, snap, now,
+                                                               budget=self._budget(inst)), for_enable=True)
             if issues:
                 raise Rejected("；".join(issues))
             if inst["account"]["failureStopped"]:
@@ -413,6 +417,7 @@ class Engine:
         return readiness.failures(self._execution_checks(state, inst, snap, now, budget=budget, order_id=order_id))
 
     def _gap(self, state, now):
+        self._cancel_retries(state, "数据连续性中断，原机会不重试")
         for inst in state["instances"].values():
             spec = state["bundles"][inst["contentHash"]]["strategy"]["definition"]
             for a in (inst["account"], inst["observer"]):
@@ -443,6 +448,7 @@ class Engine:
             self._settle(state, snap.get("labels", {}), now)
             generation = snap["feed"].get("timeSync", {}).get("generation", 0)
             if generation and generation != self._clock_generation:
+                self._cancel_retries(state, "时间基准已更新，原机会不重试")
                 previous = self._clock_generation
                 self._clock_generation = generation
                 state["probes"], state["trail"] = {}, []
@@ -472,6 +478,7 @@ class Engine:
             market = snap.get("market")
             previous = state["market"]
             if market and (not previous or previous["marketId"] != market["marketId"]):
+                self._cancel_retries(state, "市场已切换，原机会不重试")
                 if previous and market["startUs"] != previous["endUs"]:
                     self._gap(state, now)
                 state["market"], state["probes"], state["trail"] = deepcopy(market), {}, []
@@ -552,7 +559,8 @@ class Engine:
                     **details,
                 )
 
-            reason = self.core.decide(
+            retry_handled = live and self._retry_tick(state, inst, snap, now, quote, dispatch)
+            reason = inst["reason"] if retry_handled else self.core.decide(
                 account,
                 spec,
                 market,
@@ -615,10 +623,14 @@ class Engine:
             self.enqueue("submit", key)
 
     def _register(self, state, inst, pending, fee, quote, snap, now, *, identified_ns=None):
-        key = digest(dict(instance=inst["id"], market=pending["market"]["marketId"], side=pending["side"]))
+        attempt = pending.get("attempt", 1)
+        identity = dict(instance=inst["id"], market=pending["market"]["marketId"], side=pending["side"])
+        if attempt > 1:
+            identity.update(rootOrderId=pending["rootOrderId"], attempt=attempt)
+        key = digest(identity)
         if key in state["orders"]:
             raise Rejected("该实例本场方向已存在订单，禁止重复发送")
-        rules = order_rules.constraints(fee, snap["books"][pending["side"]])
+        rules = order_rules.constraints(fee, snap["books"][pending["side"]], inst["config"])
         venue_cap = order_rules.execution_cap(pending["cap"], rules)
         result = quote(snap["books"][pending["side"]]["asks"], dec(pending["budget"]), venue_cap)
         if not result:
@@ -628,6 +640,13 @@ class Engine:
                                             venue_cap, fee, inst["config"])
         order = dict(
             execution=execution,
+            attempt=attempt,
+            rootOrderId=pending.get("rootOrderId", key),
+            retryOf=pending.get("retryOf"),
+            retryContext=deepcopy(pending.get("retryContext")),
+            firstCreatedUs=pending.get("firstCreatedUs", now),
+            decisionUs=pending["decisionUs"],
+            features=deepcopy(pending.get("features", {})),
             executionPolicy=liquidity_guard.policy(inst["config"]),
             liquidity=liquidity,
             cycleId=inst["account"]["cycleId"],
@@ -663,6 +682,52 @@ class Engine:
         inst["account"]["pending"]["orderId"] = key
         self.store.event("ORDER_INTENT", at_us=now, order=deepcopy(order), **link(order))
         return order
+
+    def _cancel_retries(self, state, reason, inst=None):
+        for item in ([inst] if inst else state["instances"].values()):
+            retry = item.pop("executionRetry", None)
+            if retry:
+                self.store.event("FOK_RETRY_STOPPED", instanceId=item["id"], reason=reason, retry=retry)
+
+    def _retry_tick(self, state, inst, snap, now, quote, dispatch):
+        retry = inst.get("executionRetry")
+        if not retry:
+            return False
+        order = state["orders"].get(retry["orderId"])
+        spec = state["bundles"][inst["contentHash"]]["strategy"]["definition"]
+        reason = ("缺少明确零成交原订单，原机会不重试" if not execution_retry.proven_zero(order) else
+                  execution_retry.validate(retry, order, inst, snap, now, self.session, self.core,
+                                           spec, state["trail"]))
+        if reason:
+            self._cancel_retries(state, reason, inst)
+            inst["reason"] = reason
+            return True
+        if now < retry["dueUs"]:
+            inst["reason"] = f"FOK明确零成交，等待第{retry['attempt'] - 1}次重试；档位不变"
+            return True
+        pending = execution_retry.intent(order, retry, now)
+        inst["account"]["pending"] = pending  # Select the actual side in the shared execution checks.
+        issues = self._gates(state, inst, snap, now, budget=dec(retry["budget"]))
+        if issues:
+            inst["account"]["pending"] = None
+            inst["reason"] = "重试暂不可执行：" + "；".join(issues)
+            if retry.get("lastWaitReason") != inst["reason"]:
+                retry["lastWaitReason"] = inst["reason"]
+                self.store.event("FOK_RETRY_WAITING", instanceId=inst["id"], reason=inst["reason"], retry=retry)
+            return True  # No POST; never extend the original deadline.
+        try:
+            new = self._register(state, inst, pending, snap["fee"], quote, snap, now)
+        except Rejected as exc:
+            inst["account"]["pending"] = None
+            self._cancel_retries(state, str(exc), inst)
+            inst["reason"] = str(exc)
+        else:
+            inst.pop("executionRetry", None)
+            inst["reason"] = f"同一机会第{new['attempt'] - 1}次重试，金额和倍投档位保持"
+            self.store.event("FOK_RETRY_INTENT", orderId=new["id"], retryOf=order["id"],
+                             rootOrderId=new["rootOrderId"], attempt=new["attempt"], **link(new))
+            dispatch.append(new["id"])
+        return True
 
     def enqueue(self, action, order_id=None):
         key = f"{action}:{order_id or 'wallet'}"
@@ -718,6 +783,14 @@ class Engine:
             issues.append("应用时间基准已重新校准；旧订单意图失效，等待新行情与新机会")
         if order.get("executionPolicy") != liquidity_guard.policy(inst["config"]):
             issues.append("执行规则或盘口占比配置已改变；旧意图不再发送")
+        if order.get("retryContext"):
+            if not execution_retry.proven_zero(state["orders"].get(order.get("retryOf"))):
+                issues.append("前次订单不再具有明确零成交证据，禁止重试")
+            spec = state["bundles"][inst["contentHash"]]["strategy"]["definition"]
+            reason = execution_retry.validate(order["retryContext"], order, inst, snap, now, self.session,
+                                              self.core, spec, state["trail"], order_id=order["id"])
+            if reason:
+                issues.append(reason)
         market = snap.get("market")
         if (not market or market["marketId"] != order["market"]["marketId"]
                 or market["conditionId"] != order["market"]["conditionId"]
@@ -727,7 +800,7 @@ class Engine:
         quote = None
         if not issues:
             try:
-                rules = order_rules.constraints(snap["fee"], snap["books"][order["side"]])
+                rules = order_rules.constraints(snap["fee"], snap["books"][order["side"]], inst["config"])
                 if rules != order["execution"]["rules"]:
                     raise Rejected("签名前后费用、tick或最小订单份额改变；等待下一机会")
                 quote = quote_budget(snap["books"][order["side"]]["asks"], dec(order["budget"]),
@@ -825,16 +898,36 @@ class Engine:
             self.live_enabled = False
             return
         self.timings.mark(key, "transportReturned")
+        retry_armed = False
         with self.store.transaction() as state:
             self._invalidate_wallet(state)
             order = state["orders"][key]
-            if result.get("rejected"):
+            if result.get("rejected") and (result.get("remoteId") or result.get("tradeIds")
+                                            or result.get("code") == "unknown"):
+                order.update(status="UNKNOWN", reason="拒单回执包含矛盾或不确定证据，禁止自动重试")
+                self.live_enabled = False
+            elif result.get("rejected"):
                 code = str(result.get("code", "rejected"))
-                reason = ("FOK未能整单成交，平台已拒绝；零成交，不计输赢、不补单"
+                reason = ("FOK未能整单成交，平台已拒绝；零成交，不计输赢"
                           if code == "fok_not_filled" else code)
-                order.update(status="REJECTED", reserve="0", reason=reason, rejectionCode=code)
+                message = rejection_message(result.get("message"))
+                if message:
+                    reason += "；" + message
+                order.update(status="REJECTED", reserve="0", reason=reason, rejectionCode=code,
+                             venueMessage=message)
                 self._clear_pending(state, order)
-                state["instances"][order["instanceId"]]["reason"] = reason
+                inst = state["instances"][order["instanceId"]]
+                inst["reason"] = reason
+                if self.live_enabled and state["active"] == inst["id"] and order["session"] == self.session:
+                    retry, stopped = execution_retry.schedule(order, inst, self.clock(), self.session)
+                    if retry:
+                        inst["executionRetry"] = retry
+                        retry_armed = True
+                        inst["reason"] = "FOK明确零成交，等待配置内有限重试；档位不变"
+                        self.store.event("FOK_RETRY_SCHEDULED", instanceId=inst["id"], retry=retry, **link(order))
+                    elif stopped:
+                        inst["reason"] = reason + "；" + stopped
+                        self.store.event("FOK_RETRY_STOPPED", instanceId=inst["id"], orderId=key, reason=stopped)
             elif result.get("remoteId"):
                 order.update(
                     status="ACKNOWLEDGED", remoteId=result["remoteId"], tradeIds=result.get("tradeIds", [])
@@ -851,8 +944,12 @@ class Engine:
                                                    transportCallStartedUs=call_started_us,
                                                    transportReturnedUs=order["updatedUs"])
             self.store.event("ORDER_ACK", orderId=key, status=order["status"], remoteId=order["remoteId"],
+                             rejectionCode=order.get("rejectionCode"), venueMessage=order.get("venueMessage"),
+                             reason=order.get("reason"),
                              comparisonEvidence=evidence_copy(order),
                              executionTiming=deepcopy(order["executionTiming"]), **link(order))
+        if retry_armed:
+            self.enqueue("wallet")  # Fresh read required after every POST, including proven zero.
 
     def _clear_pending(self, state, order):
         account = state["instances"][order["instanceId"]]["account"]
@@ -1108,7 +1205,7 @@ class Engine:
         issues = readiness.failures(checks)
         status = readiness.summary(checks, state, inst, snap, now, live_enabled=self.live_enabled)
         return dict(
-            version="0.2.13",
+            version="0.2.14",
             network=self.network_settings.snapshot() if self.network_settings else None,
             session=self.session,
             liveEnabled=self.live_enabled,

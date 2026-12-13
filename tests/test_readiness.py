@@ -87,15 +87,17 @@ def test_credentials_configured_is_not_account_authentication(env):
 
 def test_minimum_preflight_does_not_replace_or_mutate_the_theoretical_probe(env):
     activate(env, "martin11")
-    env.engine.configure(dict(baseAmount=None))
+    env.engine.configure(dict(baseAmount=None, minOrderPolicy="strict"))
     env.engine.sync_wallet()
     for book in env.feed.value["books"].values():
         book["minOrderSize"] = "5"
     before = env.store.read()
     assert not checks(env)["minimum"]["passed"]
-    with pytest.raises(Rejected, match="小于CLOB最小"):
-        env.engine.enable("开启真实交易")
+    assert env.engine.state()["readiness"]["canEnable"]
     assert env.store.read() == before
+    env.engine.enable("开启真实交易")
+    assert env.engine.state()["readiness"]["entryBlockingCount"] == 1
+    env.engine.pause()
     env.engine.tick(env.feed.value, NOW)  # Observe still records the shared 1U opportunity.
     assert env.store.read()["probes"]
     assert env.transport.posts == env.transport.prepares == 0
@@ -103,6 +105,7 @@ def test_minimum_preflight_does_not_replace_or_mutate_the_theoretical_probe(env)
 
 def test_one_executable_side_is_not_permission_to_send_the_other_side(env):
     activate(env)
+    env.engine.configure(dict(minOrderPolicy="strict"))
     env.engine.sync_wallet()
     env.feed.value["books"]["UP"]["minOrderSize"] = "100"
     assert checks(env)["minimum"]["passed"]  # DOWN can execute, actual signal is UP.

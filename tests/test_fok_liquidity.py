@@ -19,7 +19,7 @@ ZERO_FEE = dict(rate="0", exponent="1")
 
 def test_headroom_counts_all_allowed_levels_and_never_prices_above_cap():
     asks = [[".55", "99999"], [".45", "100"], [".40", "100"]]
-    guard = liquidity_guard.evaluate(asks, "68", ".5", ZERO_FEE, {})
+    guard = liquidity_guard.evaluate(asks, "68", ".5", ZERO_FEE, dict(depthHeadroomEnabled=True))
     assert guard["allowed"] and guard["eligibleLevels"] == 2
     assert D(guard["availableBudget"]) == D("85")
     assert D(guard["requiredBudget"]) == D("85") and D(guard["usagePct"]) == 80
@@ -28,14 +28,14 @@ def test_headroom_counts_all_allowed_levels_and_never_prices_above_cap():
     assert D(quote["worstPrice"]) == D(".45")
     assert D(quote["cost"]) <= 68 and D(quote["cost"]) >= D("67.99")
     asks[1][1] = "99.99"
-    assert not liquidity_guard.evaluate(asks, "68", ".5", ZERO_FEE, {})["allowed"]
+    assert not liquidity_guard.evaluate(asks, "68", ".5", ZERO_FEE, dict(depthHeadroomEnabled=True))["allowed"]
 
 
 def test_one_hundred_order_needs_one_twenty_five_and_fees_are_not_added_twice():
-    result = liquidity_guard.evaluate([[".5", "250"]], "100", ".5", ZERO_FEE, {})
+    result = liquidity_guard.evaluate([[".5", "250"]], "100", ".5", ZERO_FEE, dict(depthHeadroomEnabled=True))
     assert result["allowed"] and D(result["requiredBudget"]) == 125
     fee = dict(rate=".07", exponent="1")
-    result = liquidity_guard.evaluate([[".4", "100"]], "33.344", ".5", fee, {})
+    result = liquidity_guard.evaluate([[".4", "100"]], "33.344", ".5", fee, dict(depthHeadroomEnabled=True))
     assert result["allowed"] and D(result["availableBudget"]) == D("41.6800")
     assert D(result["usagePct"]) == 80
     # 100% retains only the original full-depth check, without extra headroom.
@@ -69,7 +69,10 @@ def test_preview_save_and_config_hash_share_same_depth_policy(env):
 
 @pytest.mark.parametrize("phase", ["before_sign", "after_sign"])
 def test_depth_headroom_is_rechecked_before_signing_and_before_send(env, phase):
-    activate(env, live=True)
+    activate(env)
+    env.engine.configure(dict(depthHeadroomEnabled=True))
+    env.engine.sync_wallet()
+    env.engine.enable("开启真实交易")
     original = env.transport.prepare
 
     def reduce_depth():
@@ -99,7 +102,10 @@ def test_depth_headroom_is_rechecked_before_signing_and_before_send(env, phase):
 
 
 def test_real_headroom_does_not_change_the_one_dollar_signal_probe(env):
-    activate(env, "martin11", live=True)
+    activate(env, "martin11")
+    env.engine.configure(dict(depthHeadroomEnabled=True))
+    env.engine.sync_wallet()
+    env.engine.enable("开启真实交易")
     for book in env.feed.value["books"].values():
         book["asks"] = [[".4", "5.5"]]
     env.engine.tick(env.feed.value, NOW)

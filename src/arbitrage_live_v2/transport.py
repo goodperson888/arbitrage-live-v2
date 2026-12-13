@@ -1,13 +1,23 @@
 from __future__ import annotations
 
 import os
+import re
 import threading
 from dataclasses import asdict
 from decimal import Decimal as D, ROUND_FLOOR, ROUND_HALF_UP
 
-from .common import Rejected, dec, digest, now_us
+from .common import SECRET_KEYS, Rejected, dec, digest, now_us
 from .pricing import fee_per_share
 from .credential_bootstrap import FIELDS, bootstrap, require_sdk, validate_values
+
+
+def rejection_message(message):
+    """Only a bounded venue response message, never a request/exception dump."""
+    if not isinstance(message, str) or not message:
+        return ""
+    if SECRET_KEYS.search(message) or re.search(r"[A-Za-z0-9_+/=-]{40,}|https?://", message):
+        return "平台详情含可能敏感内容，未记录"
+    return " ".join(message.split())[:240]
 
 
 class DisabledTransport:
@@ -235,11 +245,21 @@ class VenueTransport:
     def submit(self, order):
         # The host persists SUBMITTING before entering this method. No retry here.
         signed = self.prepared.pop(order["id"])
-        result = self.client.post_order(signed)
+        try:
+            result = self.client.post_order(signed)
+        except Exception as exc:
+            # Only the SDK's structured HTTP rejection is allowed through the
+            # scrubber. Arbitrary exceptions can contain signed request bodies.
+            from polymarket.errors import RequestRejectedError
+            if isinstance(exc, RequestRejectedError):
+                message = rejection_message(str(exc))
+                raise Rejected("平台HTTP拒绝，须按UNKNOWN核对；" + message) from None
+            raise
         if not result.ok:
-            if result.code == "unknown":
-                raise Rejected("平台返回无法确定是否接受的回执；必须按UNKNOWN核对")
-            return dict(rejected=True, code=result.code)
+            message = rejection_message(getattr(result, "message", ""))
+            if result.code == "unknown" or getattr(result, "order_id", None) or getattr(result, "trade_ids", ()):
+                raise Rejected("平台返回无法确定是否接受的回执；必须按UNKNOWN核对；" + message)
+            return dict(rejected=True, code=result.code, **(dict(message=message) if message else {}))
         return dict(remoteId=str(result.order_id), status=result.status, tradeIds=list(result.trade_ids))
 
     def reconcile(self, order):

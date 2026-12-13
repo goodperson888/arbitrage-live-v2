@@ -5,7 +5,7 @@ from __future__ import annotations
 from decimal import Decimal as D, ROUND_CEILING
 
 from .common import Rejected, dec
-from .liquidity_guard import DEFAULT_USAGE_PCT, VERSION as EXECUTION_VERSION, policy
+from .liquidity_guard import CONFIG_FIELDS, DEFAULT_USAGE_PCT, VERSION as EXECUTION_VERSION, normalize_options, policy
 
 VERSION = 2
 LIMITS = ("allocation", "maxOrder", "maxExposure", "maxDailyLoss", "maxDrawdown")
@@ -19,16 +19,16 @@ LABELS = dict(
 
 
 def normalize_config(current, changes):
-    if not isinstance(changes, dict) or set(changes) - {*LIMITS, "baseAmount", "capitalMode", "maxDepthUsagePct"}:
+    if not isinstance(changes, dict) or set(changes) - {*LIMITS, "baseAmount", "capitalMode", *CONFIG_FIELDS}:
         raise Rejected("配置包含未知字段")
-    result = dict(current)
+    result = normalize_options(current, changes)
     for key, value in changes.items():
-        if key == "capitalMode":
+        if key in CONFIG_FIELDS:
+            continue
+        elif key == "capitalMode":
             if value not in {"custom", "full"}:
                 raise Rejected("资金方案必须为完整计划或自定义限额")
             result[key] = value
-        elif key == "maxDepthUsagePct":
-            result[key] = str(dec(value, minimum=1, maximum=100))
         else:
             result[key] = (
                 None

@@ -42,9 +42,15 @@
 <article class="panel"><h2>当前资金计划与停档原因</h2><p class="muted">日亏以官方结果本地入账的UTC日累计，对应北京时间当日08:00至次日08:00；跨日只更换日亏窗口，不重置倍投。赢后按原规则回首档，不保证整轮回本。</p><div id="capital-plan"></div></article>
 <div class="two-columns"><article class="panel"><h2>运行金额与上限</h2><p class="muted">所有预算含费用。暂停且无未结交易时可修改；未完成轮次不能改变首档。日亏与回撤检查“全部未结风险 + 下一单全损”，超过硬上限即拒绝。</p><form id="config-form" class="config-grid">
 <label>资金运行方案<select name="capitalMode"><option value="custom">自定义硬限额（允许提前停档）</option><option value="full">完整资金计划（保存时检查限额兼容）</option></select><small>完整计划不保证余额、流动性或网络可走完。</small></label>
-<label>首档金额覆盖 / U<input name="baseAmount" type="number" min="0.01" max="1000000" step="0.01" placeholder="留空使用策略包的 1U"><small>首个机会始终按原始1U探测，扩额只检查一次。</small></label>
-<label>盘口占用上限 / %<input name="maxDepthUsagePct" type="number" min="1" max="100" step="0.01" required><small>默认80：100U订单需限价内至少125U累计深度。所有允许卖盘档位合计，预算含费。</small></label>
-<p id="execution-policy-summary" class="muted">FOK整单成交或零成交：可跨策略限价以内的多个卖盘档位，不抬高原限价。整单以签名订单为准，实际支出可能因价格改善、费用与取整低于预算；零成交不计输赢、不补单。盘口余量不保证平台成交，超时仍冻结核对。</p>
+<label>首档含费总预算 / U<input name="baseAmount" type="number" min="0.01" max="1000000" step="0.01" placeholder="留空使用策略包的 1U"><small>本金＋手续费最多为本档预算，不额外加费；1U本金会因预留费用与取整小于1U，平台可能拒绝。原始1U理论信号不变。</small></label>
+<label>最低份额校验<select name="minOrderPolicy"><option value="venue">仅提示，由平台最终判断（允许尝试1U）</option><option value="strict">按盘口元数据在本地严格拦截</option></select><small>仅提示不保证平台接受；仍检查价格tick、精度、余额和硬限额，不自动加额凑份额。</small></label>
+<label>额外盘口余量<select name="depthHeadroomEnabled"><option value="false">关闭，只要求限价内完整深度</option><option value="true">开启，限制盘口占用比例</option></select><small>新配置默认关闭。旧版保存的80%继续保留，需审阅后保存才能关闭。</small></label>
+<label>余量开启时占用上限 / %<input name="maxDepthUsagePct" type="number" min="1" max="100" step="0.01" required><small>80%表示100U订单需至少125U含费深度；关闭余量时此数值不生效。汇总策略限价内全部允许档位。</small></label>
+<label>FOK明确零成交后重试<select name="fokRetryEnabled"><option value="false">关闭，本场同方向只试一次</option><option value="true">开启，同一机会有限重试</option></select><small>默认关闭。开启后属于独立执行选项，与原纸上只试一次存在差异；不重新寻找首次信号。</small></label>
+<label>最大重试次数（不含首次）<input name="fokMaxRetries" type="number" min="0" max="5" step="1" required><small>例如2表示首次加最多2次，总共最多3次；每次金额与倍投档位保持。</small></label>
+<label>重试间隔 / 毫秒<input name="fokRetryIntervalMs" type="number" min="1000" max="10000" step="1000" required><small>按原1秒决策格检查，不承诺精确毫秒调度。</small></label>
+<label>原机会重试有效期 / 毫秒<input name="fokRetryWindowMs" type="number" min="1000" max="10000" step="1000" required><small>从首次意图开始计时，不延长原入场窗口；到期、信号失效、暂停或重启均结束重试。</small></label>
+<p id="execution-policy-summary" class="muted">FOK整单成交或零成交，可跨策略限价内多个档位。只对平台明确的FOK零成交拒单重试；最低金额、余额、签名或本地拦截不触发重试。超时UNKNOWN必须先对账。每次重新核对信号、资金、深度并重新签名；同一机会不同时发送多个订单。所有预算仍含费，不自动开启实盘。</p>
 <label>分配资金上限 / U<input name="allocation" type="number" min="0.01" max="1000000" step="0.01" required><small>本地资金限制，实际余额以平台核对为准。</small></label>
 <label>单笔预算上限 / U<input name="maxOrder" type="number" min="0.01" max="1000000" step="0.01" required></label>
 <label>总风险敞口上限 / U<input name="maxExposure" type="number" min="0.01" max="1000000" step="0.01" required></label>

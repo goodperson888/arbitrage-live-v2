@@ -141,7 +141,7 @@ def test_pinned_sdk_recognizes_official_canceled_placement_without_retry():
     transport = VenueTransport(client=sdk)
     transport.prepare(request())
     result = transport.submit(request())
-    assert result == dict(rejected=True, code="canceled") and len(calls) == 1
+    assert result == dict(rejected=True, code="canceled", message="Order canceled at placement") and len(calls) == 1
     with pytest.raises(KeyError):
         transport.submit(request())
 

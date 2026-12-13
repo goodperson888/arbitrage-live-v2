@@ -32,3 +32,5 @@
 .readiness-panel .muted{line-height:1.8}#readiness-hero p{overflow-wrap:anywhere}
 @media(max-width:1150px){.overview-stack>.panel:last-child{margin-bottom:0}}
 @media(max-width:720px){#feed-overall{margin-left:auto}.overview-stack>.panel>.panel-heading{flex-wrap:wrap}}
+
+#execution-policy-summary{grid-column:1/-1;line-height:1.6}

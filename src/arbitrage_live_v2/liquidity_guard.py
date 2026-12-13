@@ -7,17 +7,53 @@ from decimal import Decimal as D, ROUND_FLOOR
 from .common import Rejected, dec
 from .pricing import fee_per_share
 
-VERSION = 1
+VERSION = 2
 ORDER_TYPE = "FOK"
 DEFAULT_USAGE_PCT = "80"
+DEFAULTS = dict(depthHeadroomEnabled=False, minOrderPolicy="venue", fokRetryEnabled=False,
+                fokMaxRetries=2, fokRetryIntervalMs=1000, fokRetryWindowMs=5000)
+CONFIG_FIELDS = {*DEFAULTS, "maxDepthUsagePct"}
+
+
+def normalize_options(config, changes):
+    result = dict(config)
+    for key in CONFIG_FIELDS & changes.keys():
+        value = changes[key]
+        if key in {"depthHeadroomEnabled", "fokRetryEnabled"}:
+            if type(value) is not bool and value not in ("true", "false"):
+                raise Rejected(f"{key}必须为明确的开启或关闭")
+            result[key] = value is True or value == "true"
+        elif key == "minOrderPolicy":
+            if not isinstance(value, str) or value not in {"strict", "venue"}:
+                raise Rejected("最低份额校验必须为本地严格拦截或仅提示交平台判断")
+            result[key] = value
+        elif key == "maxDepthUsagePct":
+            result[key] = str(dec(value, minimum=1, maximum=100))
+        else:
+            maximum = 5 if key == "fokMaxRetries" else 10000
+            number = dec(value, minimum=0 if key == "fokMaxRetries" else 1000, maximum=maximum)
+            if isinstance(value, bool) or number != int(number):
+                raise Rejected(f"{key}必须为范围内整数")
+            if key != "fokMaxRetries" and int(number) % 1000:
+                raise Rejected("重试间隔和有效期必须为整秒，策略按1秒决策格运行")
+            result[key] = int(number)
+    for key, value in DEFAULTS.items():
+        result.setdefault(key, value)
+    if result["fokRetryEnabled"] and result["fokMaxRetries"] < 1:
+        raise Rejected("开启重试时，最大重试次数至少为1（不含首次）")
+    if result["fokRetryEnabled"] and result["fokRetryWindowMs"] <= result["fokRetryIntervalMs"]:
+        raise Rejected("重试有效期必须大于间隔，否则没有可执行的重试时间")
+    return result
 
 
 def policy(config):
     if config.get("executionPolicyVersion", VERSION) != VERSION:
         raise Rejected("未知实盘执行规则版本，禁止新增订单")
     usage = dec(config.get("maxDepthUsagePct", DEFAULT_USAGE_PCT), minimum=1, maximum=100)
+    options = normalize_options({}, {key: config[key] for key in CONFIG_FIELDS if key in config})
     return dict(version=VERSION, orderType=ORDER_TYPE, depthScope="all_asks_within_cap",
-                maxDepthUsagePct=str(usage), feeIncluded=True)
+                maxDepthUsagePct=str(usage), feeIncluded=True,
+                **{key: options[key] for key in DEFAULTS})
 
 
 def evaluate(levels, budget, cap, fee, config):
@@ -39,15 +75,15 @@ def evaluate(levels, budget, cap, fee, config):
             continue
         capacity += size * (price + fee_per_share(price, rate, exponent))
         count += 1
-    maximum = dec(settings["maxDepthUsagePct"])
+    maximum = dec(settings["maxDepthUsagePct"]) if settings["depthHeadroomEnabled"] else D(100)
     required = budget * 100 / maximum
     allowed = capacity * maximum >= budget * 100
-    result = dict(settings, allowed=allowed, budget=str(budget), cap=str(cap),
+    result = dict(settings, effectiveUsagePct=str(maximum), allowed=allowed, budget=str(budget), cap=str(cap),
                   availableBudget=str(capacity), requiredBudget=str(required), eligibleLevels=count,
                   usagePct=str(budget * 100 / capacity) if capacity else None)
     result["message"] = (
         f"限价{cap}内{count}档累计可承接{capacity:.4f}U（含费）；"
-        f"本单{budget}U，占用上限{maximum}%，需至少{required:.4f}U；"
+        f"本单{budget}U，{'占用上限' + str(maximum) + '%' if settings['depthHeadroomEnabled'] else '额外盘口余量关闭'}，需至少{required:.4f}U；"
         + ("余量通过，FOK整单成交或零成交" if allowed else "盘口余量不足，不签名、不发送")
     )
     return result
@@ -66,12 +102,17 @@ def migrate(store, state):
 
     if state.get("executionPolicyVersion") == VERSION:
         return
-    if state.get("executionPolicyVersion") is not None:
+    if state.get("executionPolicyVersion") not in (None, 1):
         raise Rejected("未知已保存执行规则版本，不能自动重置")
     configs = [state["config"], *(i["config"] for i in state["instances"].values())]
     for config in configs:
         config.setdefault("maxDepthUsagePct", DEFAULT_USAGE_PCT)
-        config.setdefault("executionPolicyVersion", VERSION)
+        # Preserve saved 80% and one-shot behavior. New options require review/save.
+        config.setdefault("depthHeadroomEnabled", True)
+        config.setdefault("minOrderPolicy", "strict")
+        for key, value in DEFAULTS.items():
+            config.setdefault(key, value)
+        config["executionPolicyVersion"] = VERSION
         policy(config)
     for inst in state["instances"].values():
         previous = inst["configHash"]

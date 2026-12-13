@@ -14,7 +14,8 @@
 | `readiness.py` | 同一份结构化执行检查驱动总状态、开启、签名与发送，无网络或策略判断 |
 | `trade_reconciliation.py` | 兼容省略成交关联列表，以回执ID和账户成交核对精确taker订单；失败保持冻结 |
 | `accounting.py` | 实际含费投入、轮次记录、追加式旧账迁移，历史审计不改写 |
-| `order_rules.py` | FAK BUY最小份额、tick与固定SDK精度，独立于1U理论探测 |
+| `order_rules.py` | FOK BUY最低份额严格/提示模式、tick与固定SDK精度，独立于1U理论探测 |
+| `execution_retry.py` | 原机会的有限执行重试；只接受明确FOK零成交，不修改共享首次信号或档位 |
 | `engine.py` | 独立实例、观察状态、风控门、订单关联、成交去重、结算与资金模型反馈 |
 | `transport.py` | 固定官方SDK边界，签名、一次发送、只读核对和显式撤单 |
 | `sdk_compat.py` | 核验本包exe/SDK清单并选择精确版本元数据，兼容覆盖升级残留；源码环境严格检查实际安装版本 |
@@ -40,7 +41,7 @@
 
 资金占用分为未决订单剩余预算、实际持仓成本、官方结果应收权益、平台核对后的可用余额。任何成功确认或结算都会使旧钱包快照过期。新单须同时满足实例可分配资金、近期实际余额/授权、单笔上限、总敞口、当日亏损和已实现回撤限制。外部未纳入账本的订单阻止新增发送。
 
-订单幂等键来自实例ID、marketId与方向。发送状态事务提交后才进入SDK。失败重试只适用于只读查询；POST不会自动重复。相同远端ID不能关联两个本地订单；同一成交ID内容冲突会拒绝记账。
+首次订单幂等键来自实例ID、marketId与方向。发送状态事务提交后才进入SDK，同一签名/POST不会自动重发。显式开启执行规则v2的FOK零成交重试时，用原rootOrderId＋attempt生成新幂等键，保留decisionId、预算、cycleId和档位；每次重新核对信号、资金、深度并重新签名。默认不重试，UNKNOWN只对账；暂停/重启/换场终止原重试计划。相同远端ID不能关联两个本地订单；同一成交ID内容冲突会拒绝记账。
 
 ## 数据与运维
 
@@ -70,7 +71,7 @@ SDK 0.22.0 的 `_create` 是已审查但非稳定公共入口。其`validate_cre
 
 执行循环用单调时钟监控实际完成的决策格；同秒被跳过的轮询不能清除上一轮异常或刷新成功心跳。超过3秒无完成结果或工作线程退出，开启/签名/发送都会拦截。浏览器按本地performance时钟判断5秒状态过期，8秒接口超时；显示未知并禁用开启确认，后台交易状态不能由页面断线推断。
 
-SDK0.21.0至0.22.0的wheel差异共7个Python文件，认证、钱包推导、签名/费用与数值编码相关实现未变；新增盘口sequence支持和canceled下单响应规范化。宿主仍禁用SDK高级place_*入口，POST订单不重试。2026-12-14起官方可能省略associate_trades，宿主同时使用回执tradeIDs，并在缺失/不足时分页查询市场/Token账户成交、按精确taker_order_id及市场/Token/BUY/TAKER核验；最多5000条扫描，超过即拒绝完成对账并继续冻结。
+SDK0.21.0至0.22.0的wheel差异共7个Python文件，认证、钱包推导、签名/费用与数值编码相关实现未变；新增盘口sequence支持和canceled下单响应规范化。宿主仍禁用SDK高级place_*入口；同一POST不重发，v2有限重试只创建经重新核验的新订单。2026-12-14起官方可能省略associate_trades，宿主同时使用回执tradeIDs，并在缺失/不足时分页查询市场/Token账户成交、按精确taker_order_id及市场/Token/BUY/TAKER核验；最多5000条扫描，超过即拒绝完成对账并继续冻结。
 
 - [Polymarket订单生命周期](https://docs.polymarket.com/trading/orders/lifecycle)
 - [Polymarket创建订单](https://docs.polymarket.com/trading/orders/create)

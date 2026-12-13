@@ -88,6 +88,17 @@ def test_local_http_import_preview_activate_config_pause_and_csrf(env):
         final = json.loads(get("/api/state")[1])
         assert not final["liveEnabled"] and final["config"]["baseAmount"] == "2"
         assert final["executionPolicy"]["maxDepthUsagePct"] == "65"
+        options = dict(minOrderPolicy="venue", depthHeadroomEnabled="false", fokRetryEnabled="true",
+                       fokMaxRetries="2", fokRetryIntervalMs="1000", fokRetryWindowMs="5000")
+        draft = post("/api/config/preview", options, token)["result"]
+        assert not draft["saved"] and draft["executionPolicy"]["fokRetryEnabled"] is True
+        assert draft["executionPolicy"]["depthHeadroomEnabled"] is False
+        assert json.loads(get("/api/state")[1])["config"] == final["config"]
+        post("/api/config", options, token)
+        saved = json.loads(get("/api/state")[1])
+        assert not saved["liveEnabled"] and not saved["executionPolicy"]["depthHeadroomEnabled"]
+        assert saved["executionPolicy"]["fokRetryEnabled"] and saved["executionPolicy"]["fokMaxRetries"] == 2
+        assert saved["executionPolicy"]["minOrderPolicy"] == "venue"
         assert final["executionPolicy"]["orderType"] == "FOK"
         assert env.transport.posts == 0
         env.engine.transport = VenueTransport(environ={})

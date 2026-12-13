@@ -9,7 +9,7 @@ from __future__ import annotations
 from . import risk
 from .pricing import fresh
 
-VERSION = 1
+VERSION = 2
 UNRESOLVED = {"INTENT", "PREPARED", "SUBMITTING", "ACKNOWLEDGED", "PARTIAL", "UNKNOWN", "CANCEL_REQUESTED"}
 
 
@@ -119,6 +119,7 @@ def checks(state, inst, snap, now, *, budget, context, order_id=None):
         ("最小订单、精度或深度未通过；" if not executable else "") +
         ("；".join(p["side"] + "：" + p["message"] for p in selected) or "尚无可执行订单预检"),
         "核对预算、最低份额、费用与tick及限价内累计深度；可审阅盘口占用上限，不自动加额")
+    result[-1]["entryOnly"] = True
     if order_id and market:
         spec = bundle["strategy"]["definition"]
         within = spec["minRemaining"] <= (market["endUs"] - now) / 1_000_000 <= spec["maxRemaining"]
@@ -128,13 +129,14 @@ def checks(state, inst, snap, now, *, budget, context, order_id=None):
     return result
 
 
-def failures(items):
-    return [c["message"] for c in items if not c["passed"]]
+def failures(items, *, for_enable=False):
+    return [c["message"] for c in items if not c["passed"] and not (for_enable and c.get("entryOnly"))]
 
 
 def summary(items, state, inst, snap, now, *, live_enabled):
-    blocked = [c for c in items if not c["passed"]]
-    waits = []
+    blocked = [c for c in items if not c["passed"] and not c.get("entryOnly")]
+    entry_blocked = [c for c in items if not c["passed"] and c.get("entryOnly")]
+    waits = ["等待入场条件：" + c["message"] for c in entry_blocked]
     if inst:
         account = inst["account"]
         if account.get("position"):
@@ -149,12 +151,16 @@ def summary(items, state, inst, snap, now, *, live_enabled):
             waits.append(f"等待本场剩余{spec['maxRemaining']}–{spec['minRemaining']}秒入场窗口")
     code = "blocked" if blocked else "live_waiting" if live_enabled else "observe_ready"
     return dict(version=VERSION, status=code, checks=items, blockingCount=len(blocked),
-                blockers=blocked, canEnable=not blocked and not live_enabled,
-                conditionsPassed=not blocked, liveEnabled=live_enabled, atUs=now,
+                blockers=blocked, entryBlockers=entry_blocked, entryBlockingCount=len(entry_blocked),
+                canEnable=not blocked and not live_enabled,
+                conditionsPassed=not blocked and not entry_blocked, liveEnabled=live_enabled, atUs=now,
                 title=("实盘已开启，当前禁止新增交易" if live_enabled else "暂不具备新增实盘条件") if blocked else
+                ("实盘已开启，等待入场条件" if live_enabled else "基础检查通过，等待入场条件") if entry_blocked else
                 "实盘已开启，等待有效策略机会" if live_enabled else "当前档检查通过，仍为观察模式",
                 detail=(f"当前{len(blocked)}项未通过，先处理：{blocked[0]['label']}。{blocked[0]['action']}。"
                         "具体原因见实盘准备检查。") if blocked else
-                "仅核对当前档新增订单，完整资金安排另见资金计划；通过检查不代表出现入场信号或保证成交。",
+                (("实盘已开启；" if live_enabled else "基础条件通过，可明确开启实盘；") +
+                 "当前份额、精度或深度尚不满足，实际下单仍会拦截。"
+                 if entry_blocked else "仅核对当前档新增订单，完整资金安排另见资金计划；通过检查不代表出现入场信号或保证成交。"),
                 waits=waits, signalReason=inst.get("reason", "等待策略判断") if inst else "请先激活策略",
                 meaning="检查使用当前快照，签名前和发送前重新核验；绿色状态不是收益、资金到账或成交保证。")

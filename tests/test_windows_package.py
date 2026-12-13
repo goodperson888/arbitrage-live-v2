@@ -54,6 +54,12 @@ def test_self_check_imports_packaged_dependencies_without_store_or_network(monke
     result = json.loads(capsys.readouterr().out)
     assert result["offline"] and result["sdk"] == "0.22.0" and result["runtime"]["sourceHash"]
     assert result["clockPolicyVersion"] == 2 and result["automaticClockSelfCheck"] is True
+    assert result["readinessPolicyVersion"] == 2
+    assert result["executionPolicy"] == dict(
+        version=2, orderType="FOK", depthScope="all_asks_within_cap", maxDepthUsagePct="80",
+        feeIncluded=True, depthHeadroomEnabled=False, minOrderPolicy="venue", fokRetryEnabled=False,
+        fokMaxRetries=2, fokRetryIntervalMs=1000, fokRetryWindowMs=5000,
+    )
     assert not path.exists()
 
 
