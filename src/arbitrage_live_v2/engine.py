@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from decimal import Decimal as D
 from uuid import uuid4
 
-from . import accounting, capital, risk, order_rules, readiness, liquidity_guard, execution_retry, entry_status, live_control
+from . import __version__, accounting, capital, risk, order_rules, readiness, liquidity_guard, execution_retry, entry_status, live_control
 from .audit import ACCOUNT_FIELDS, decision_evidence, decision_id, evidence_copy, link, snapshot_evidence
 from .common import Rejected, canonical, dec, digest, now_us, safe_error
 from .core import run_config_hash
@@ -117,6 +117,14 @@ class Engine:
                 elif order["status"] in UNRESOLVED:
                     order["status"] = "UNKNOWN"
             self.store.event("PROCESS_STARTED", session=self.session, mode="observe", recovery=True)
+        self.execution_diagnostics = None
+        self._diagnostic_last_us = 0
+        self.diagnostic_error = None
+        try:
+            from .execution_diagnostics import V2ExecutionDiagnostics
+            self.execution_diagnostics = V2ExecutionDiagnostics(self.store)
+        except Exception as exc:
+            self.diagnostic_error = f'执行诊断暂不可用：{type(exc).__name__}'
 
     def _active(self, state):
         if not state["active"]:
@@ -262,7 +270,8 @@ class Engine:
                 raise Rejected("代理配置已变更，请重启应用使新配置同时用于行情和账户")
             self.pause("用户重连公共行情，保持观察模式；未决订单继续核对")
             result = self.feed.request_reconnect()
-            self.store.event("PUBLIC_FEED_RECONNECT_REQUESTED")
+            with self.store.transaction():
+                self.store.event("PUBLIC_FEED_RECONNECT_REQUESTED")
             return result
 
     def pause(self, reason="用户暂停"):
@@ -445,6 +454,16 @@ class Engine:
 
     def tick(self, snapshot=None, now=None):
         now = self.clock() if now is None else now
+        if self.execution_diagnostics is not None and not 0 <= now-self._diagnostic_last_us < 250_000:
+            try:
+                diagnostic = (self.feed.diagnostic_snapshot(now) if hasattr(type(self.feed), 'diagnostic_snapshot') else snapshot)
+                if diagnostic is not None:
+                    self.execution_diagnostics.snapshot(diagnostic, now)
+                self._diagnostic_last_us = now
+            except Exception as exc:
+                self.execution_diagnostics.observer.health.update(
+                    errors=self.execution_diagnostics.observer.health['errors']+1,
+                    error=f'诊断采样：{type(exc).__name__}')
         if now // 1000000 == self._last_grid:
             return False
         self._last_grid = now // 1000000
@@ -687,6 +706,7 @@ class Engine:
             configHash=inst["configHash"],
             session=self.session,
             clockGeneration=snap["feed"].get("timeSync", {}).get("generation", 0),
+            publicGeneration=snap["feed"].get("publicRecovery", {}).get("generation", 0),
         )
         order.update(link(pending))
         if pending.get("comparisonEvidence") is not None:
@@ -796,6 +816,8 @@ class Engine:
             issues.append("实盘授权已撤销或策略已切换")
         if order.get("clockGeneration", 0) != snap["feed"].get("timeSync", {}).get("generation", 0):
             issues.append("应用时间基准已重新校准；旧订单意图失效，等待新行情与新机会")
+        if order.get("publicGeneration", 0) != snap["feed"].get("publicRecovery", {}).get("generation", 0):
+            issues.append("公共连接已重建；旧订单意图失效，等待新行情与新机会")
         if order.get("executionPolicy") != liquidity_guard.policy(inst["config"]):
             issues.append("执行规则或盘口占比配置已改变；旧意图不再发送")
         if order.get("retryContext"):
@@ -1226,7 +1248,7 @@ class Engine:
         issues = readiness.failures(checks)
         status = readiness.summary(checks, state, inst, snap, now, live_enabled=self.live_enabled)
         return dict(
-            version="0.2.15",
+            version=__version__,
             network=self.network_settings.snapshot() if self.network_settings else None,
             session=self.session,
             liveEnabled=self.live_enabled,
@@ -1265,6 +1287,8 @@ class Engine:
             execution=self.execution_status(state, snap.get("market")),
             executionPolicy=liquidity_guard.policy(inst["config"] if inst else state["config"]),
             error=self.error,
+            executionDiagnostics=(self.execution_diagnostics.observer.status() if self.execution_diagnostics
+                                  else dict(status='error', error=self.diagnostic_error, complete=False)),
         )
 
     def close(self):
@@ -1274,6 +1298,8 @@ class Engine:
         self.pool.shutdown(wait=True, cancel_futures=True)
         self.read_pool.shutdown(wait=True, cancel_futures=True)
         self.metadata_pool.shutdown(wait=True, cancel_futures=True)
+        if self.execution_diagnostics is not None:
+            self.execution_diagnostics.close()
         if hasattr(type(self.transport), "close"):
             self.transport.close()
         if self.network_settings:

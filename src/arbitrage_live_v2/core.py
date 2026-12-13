@@ -5,6 +5,7 @@ import os
 import sys
 from pathlib import Path
 
+from . import __version__
 from .common import Rejected, digest, reject_secrets, strict_json
 
 
@@ -118,7 +119,7 @@ class PortableCore:
             error=error,
             path=str(self.directory) if self.directory else None,
             runtime=self.descriptor,
-            host="0.2.15",
+            host=__version__,
             contract="strategy_bundle_v1",
         )
 

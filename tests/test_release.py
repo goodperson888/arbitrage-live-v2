@@ -5,6 +5,7 @@ import subprocess
 import sys
 import zipfile
 
+from arbitrage_live_v2 import __version__
 from conftest import NOW, bundle, snapshot
 
 
@@ -27,6 +28,7 @@ def test_release_hashes_and_offline_activation_without_research_or_site_packages
         archive.extractall(extract)
     release = extract / "arbitrage-live-v2"
     manifest = json.loads((release / "manifest.json").read_bytes())
+    assert manifest["version"] == env.engine.state()["version"] == env.core.status["host"] == __version__
     actual = {p.relative_to(release).as_posix() for p in release.rglob("*") if p.is_file()}
     assert actual == set(manifest["contents"]) | {"manifest.json"}
     for name, expected in manifest["contents"].items():
@@ -39,6 +41,8 @@ def test_release_hashes_and_offline_activation_without_research_or_site_packages
     }
     assert research == {"__init__.py", "portable_strategy/README.md"} | {
         "portable_strategy/" + name for name in env.core.bundle.HASHED_RUNTIME_FILES
+    } | {
+        'execution_telemetry/' + name for name in ('__init__.py', 'contract.py', 'storage.py', 'observer.py')
     }
     assert manifest["runtime"] == env.core.descriptor
     fixture = tmp_path / "synthetic.json"

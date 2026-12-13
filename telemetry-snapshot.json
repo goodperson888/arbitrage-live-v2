@@ -1,0 +1,9 @@
+{
+  "authority": "arbitrage-research/src/arb_research/execution_telemetry",
+  "files": {
+    "__init__.py": "f0982242fe72da27a8053f213bf4cb012081760a1f1704bb5eec6da7a2047b9e",
+    "contract.py": "7814048e9cf6b2cef31a1efbc95d375681fadc1f812386f35c6c7fbc0df29eb9",
+    "storage.py": "ec93818430b6c50ea9da17fe31c47d1aded31b1cd311c58aca3ea7bcfd42351b",
+    "observer.py": "610bdf33ee5577508fb3ce7f34761fb3b7dc21d4073e9d83fab98f971a6f9d95"
+  }
+}

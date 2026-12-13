@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+from . import __version__
 from .core import PortableCore
 from .book_freshness import POLICY_VERSION
 from .application_clock import ApplicationClock
@@ -10,6 +11,7 @@ from .readiness import VERSION as READINESS_VERSION
 from .liquidity_guard import policy as execution_policy
 from .entry_status import VERSION as ENTRY_STATUS_VERSION
 from .live_control import VERSION as LIVE_CONTROL_VERSION
+from .feed_recovery import VERSION as RECOVERY_VERSION, PublicRecovery
 
 
 def check():
@@ -44,8 +46,16 @@ def check():
     calibrated = clock.calibrate(evaluate(samples,at_us=1_000_000_000))
     if calibrated["status"] != "synced" or clock.now_us() != 1_000_629_000 or calibrated["uncertaintyUs"] != 102000:
         raise RuntimeError("Automatic application clock self-check failed")
+    ticks = [0]
+    recovery = PublicRecovery(monotonic=lambda: ticks[0])
+    recovery.session_started()
+    for _ in range(3):
+        recovery.observe("binance", failure=dict(failureCode="timeout"))
+    ticks[0] = 60
+    if recovery.due() != "binance_transport":
+        raise RuntimeError("Public connection recovery self-check failed")
     return dict(
-        application="arbitrage-live-v2", version="0.2.15", runtime=core.descriptor, sdk=sdk, offline=True,
+        application="arbitrage-live-v2", version=__version__, runtime=core.descriptor, sdk=sdk, offline=True,
         bookFreshnessPolicyVersion=POLICY_VERSION,
         clockPolicyVersion=CLOCK_POLICY_VERSION, automaticClockSelfCheck=True,
         credentialBootstrapPolicyVersion=1,
@@ -55,6 +65,7 @@ def check():
         tradeReconciliationPolicyVersion=1,
         sdkMetadataPolicyVersion=1,
         publicFeedPolicyVersion=1,
+        publicRecoveryPolicyVersion=RECOVERY_VERSION,
         executionTimingPolicyVersion=EXECUTION_VERSION,
         executionPolicy=execution_policy({}),
         sdkMetadata=sdk_status(),

@@ -15,6 +15,7 @@ from .sdk_compat import status as sdk_status
 from .book_freshness import POLICY_VERSION, REASONS as BOOK_REASONS
 from .time_sync import REASONS
 from .feed_health import POLICY_VERSION as HEALTH_POLICY_VERSION, connectivity, public_channel
+from .feed_recovery import public_view as recovery_view
 from .live_control import snapshot as live_control_snapshot
 
 SAMPLE_INTS = ("beforeUs", "afterUs", "remoteUs", "precisionUs", "rttUs", "offsetUs",
@@ -156,6 +157,7 @@ def report(engine):
                 publicFeedPolicyVersion=HEALTH_POLICY_VERSION,
                 publicConnectionTest=connection_test,
                 publicReconnect=integer_fields(snap["feed"].get("publicReconnect", {}), ("requests", "requestedUs")),
+                publicRecovery=recovery_view(snap["feed"].get("publicRecovery", {})),
                 connectivity=connectivity(channels, clock, online=snap["feed"].get("status") != "offline"),
                 marketTiming=market_timing,
                 execution=engine.execution_status(market=snap.get("market")),

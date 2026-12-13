@@ -66,6 +66,8 @@ async def _check(address, websocket_url, downloads, version):
                 raise RuntimeError("Browser displayed a stale or missing runtime version")
             if not await evaluate("document.getElementById('execution-policy-summary').textContent.includes('FOK') && document.querySelector('[name=maxDepthUsagePct]').value==='80'"):
                 raise RuntimeError("Browser did not show FOK and saved aggregate depth headroom")
+            if not await evaluate("document.getElementById('public-recovery').textContent.includes('公共连接自动恢复') && document.getElementById('public-recovery-history')!==null"):
+                raise RuntimeError("Browser did not show public connection recovery")
             await evaluate("document.getElementById('export-diagnostics').click(); true")
             while not await evaluate("!document.getElementById('diagnostics-download').hidden"):
                 if time.monotonic() > deadline:
@@ -86,8 +88,10 @@ async def _check(address, websocket_url, downloads, version):
             if (len(body) < 1000 or value != json.loads(preview) or value["application"] != "arbitrage-live-v2"
                     or value["version"] != version or value["liveEnabled"]):
                 raise RuntimeError("Browser downloaded an empty or inconsistent diagnostic report")
+            if value.get("publicRecovery", {}).get("version") != 1:
+                raise RuntimeError("Browser diagnostic report is missing public recovery evidence")
             return dict(completed=True, bytes=len(body), localHttpAttachment=True, matchesPreview=True,
-                        renderedVersion=True, fokDepthPolicy=True)
+                        renderedVersion=True, fokDepthPolicy=True, publicRecovery=True)
         finally:
             try:
                 await call("Browser.close")

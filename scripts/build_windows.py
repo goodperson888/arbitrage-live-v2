@@ -33,6 +33,7 @@ from arbitrage_live_v2.liquidity_guard import policy as execution_policy  # noqa
 from arbitrage_live_v2.readiness import VERSION as READINESS_VERSION  # noqa: E402
 from arbitrage_live_v2.entry_status import VERSION as ENTRY_STATUS_VERSION  # noqa: E402
 from arbitrage_live_v2.live_control import VERSION as LIVE_CONTROL_VERSION  # noqa: E402
+from arbitrage_live_v2.feed_recovery import VERSION as RECOVERY_VERSION  # noqa: E402
 
 
 def archive_release(folder, output):
@@ -87,6 +88,8 @@ def smoke_test(executable, descriptor):
         raise RuntimeError("Frozen distribution is missing the entry explanation")
     if health.get("liveControlPolicyVersion") != LIVE_CONTROL_VERSION:
         raise RuntimeError("Frozen distribution is missing persisted live stop evidence")
+    if health.get("publicRecoveryPolicyVersion") != RECOVERY_VERSION:
+        raise RuntimeError("Frozen distribution is missing public connection recovery")
     with tempfile.TemporaryDirectory(prefix="arb-v2-exe-smoke-") as temp:
         for attempt in range(2):
             process = subprocess.Popen(
@@ -162,6 +165,8 @@ def smoke_test(executable, descriptor):
                     raise RuntimeError("Frozen book diagnostic evidence is missing")
                 if diagnostic.get("publicFeedPolicyVersion") != 1 or "publicConnectionTest" not in diagnostic or "marketTiming" not in diagnostic:
                     raise RuntimeError("Frozen public connection diagnostic evidence is missing")
+                if diagnostic.get("publicRecovery", {}).get("version") != RECOVERY_VERSION:
+                    raise RuntimeError("Frozen public recovery diagnostic evidence is missing")
                 if (diagnostic.get("execution", {}).get("policyVersion") != 1
                         or diagnostic["execution"].get("sampleScope") != "current-process"
                         or diagnostic["execution"].get("sampleCount") != 0):
@@ -221,6 +226,7 @@ def smoke_test(executable, descriptor):
         diagnosticAttachment=True, localDiagnosticFile=True, notepadTextEncoding="UTF-8 BOM CRLF", nativeBrowserDownload=browser_check,
         clockPolicyVersion=CLOCK_POLICY_VERSION, automaticClockSelfCheck=health["automaticClockSelfCheck"],
         publicFeedPolicyVersion=health["publicFeedPolicyVersion"],
+        publicRecoveryPolicyVersion=RECOVERY_VERSION,
         executionTimingPolicyVersion=health["executionTimingPolicyVersion"],
         executionPolicy=health["executionPolicy"],
         readinessPolicyVersion=READINESS_VERSION,
@@ -296,6 +302,8 @@ def build():
             "polymarket",
             "--collect-submodules",
             "websockets",
+            "--collect-submodules",
+            "arb_research.execution_telemetry",
             "--hidden-import",
             "eth_hash.backends.pycryptodome",
             "--copy-metadata",

@@ -43,8 +43,11 @@ def checks(state, inst, snap, now, *, budget, context, order_id=None):
         "已激活独立实盘实例" if inst else "未激活策略", "导入并激活策略，或继续已有实例", "strategy")
     cfg = inst["config"] if inst else state["config"]
     online = snap["feed"].get("status") != "offline"
-    add("public", "公共行情运行", online,
+    recovering = snap["feed"].get("publicRecovery", {}).get("awaitingEvidence") is True
+    add("public", "公共行情运行", online and not recovering,
+        "公共连接正在恢复，等待新的校时、当前市场、盘口、费率和现货证据" if recovering else
         "公共行情已启动，数据仍逐项核对" if online else "公共行情未启动，当前为离线模式",
+        "等待公共连接自动恢复，持续失败时查看连接诊断" if recovering else
         "使用带公共行情的启动入口重新打开应用")
     market, sync = snap.get("market"), snap["feed"].get("timeSync", {})
     add("market", "当前五分钟市场", market and market["startUs"] <= now < market["endUs"],

@@ -15,6 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT / "src"))
+from arbitrage_live_v2 import __version__  # noqa: E402
 from arbitrage_live_v2.common import canonical  # noqa: E402
 from arbitrage_live_v2.core import PortableCore  # noqa: E402
 
@@ -40,10 +41,12 @@ def build(output: Path, core_dir=None):
         )
         for name in core.bundle.HASHED_RUNTIME_FILES:
             shutil.copyfile(core.directory / name, target / name)
+        shutil.copytree(ROOT/'src/arb_research/execution_telemetry', target.parent/'execution_telemetry',
+                        ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
         readme = core.directory / "README.md"
         if readme.exists():
             shutil.copyfile(readme, target / "README.md")
-        for name in ("pyproject.toml", "launch.py", "README.md", "requirements-live.lock", "core-snapshot.json"):
+        for name in ("pyproject.toml", "launch.py", "README.md", "requirements-live.lock", "core-snapshot.json", "telemetry-snapshot.json"):
             shutil.copyfile(ROOT / name, stage / name)
         shutil.copytree(ROOT / "docs", stage / "docs")
         contract = core.directory.parents[2] / "docs/integration/strategy_bundle_v1.md"
@@ -68,7 +71,7 @@ def build(output: Path, core_dir=None):
             raise RuntimeError("Core changed during build; no release was produced")
         manifest = dict(
             application="arbitrage-live-v2",
-            version="0.2.15",
+            version=__version__,
             runtime=descriptor,
             contents={
                 p.relative_to(stage).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()

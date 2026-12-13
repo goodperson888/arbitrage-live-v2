@@ -87,6 +87,23 @@ function markStateStale(){
   if($('#live-dialog').open)$('#live-error').textContent='状态已过期，请恢复控制台连接后重新核对。';
 }
 function connectionText(p){return p?.mode==='direct'?'直连（不使用代理）':p?.proxyUrl||'未配置';}
+function renderRecovery(){
+  const box=$('#public-recovery'),history=$('#public-recovery-history-list'),r=state.feed.publicRecovery;
+  if(!box||!history)return;box.replaceChildren();history.replaceChildren();if(!r)return;
+  const labels={offline:'未启动',monitoring:'监控中',retrying:'连接失败，自动重试中',cooldown:'重试中，等待重建冷却',rebuilding:'正在关闭旧连接并重建',verifying:'已重建，等待新行情证据',recovered:'连接证据已恢复'};
+  kv(box,'公共连接自动恢复',labels[r.status]||'检查中',['monitoring','recovered'].includes(r.status)?'positive':'warning');
+  kv(box,'自动重建 / 已验证恢复',`${r.automaticAttempts||0} 次 / ${r.recoveries||0} 次（本次进程）`);
+  if(r.failures?.length){const longest=Math.max(...r.failures.map(x=>x.durationSeconds||0));kv(box,'持续网络失败',`${longest} 秒；至少 ${r.failureThresholdSeconds} 秒且同一通道连续 ${r.minimumFailures} 次失败后重建`,'warning');}
+  if(r.status==='cooldown')kv(box,'距下次允许重建',`${r.cooldownRemainingSeconds} 秒；期间继续普通重试`,'warning');
+  if(r.awaitingEvidence)box.append(el('p','恢复证据未齐，禁止新增订单；原实例、档位与未决订单保留。','network-error'));
+  const results={rebuilding:'重建中',verifying:'等待新证据',recovered:'连接证据恢复',failed:'仍未恢复，进入下一次重建',interrupted:'被手动重连替代',stopped:'进程停止时尚未恢复'};
+  if(!r.recent?.length)empty(history,'本次进程尚无公共连接重建记录。');
+  for(const item of [...(r.recent||[])].reverse()){
+    const row=el('div',undefined,'network-channel');kv(row,item.source==='automatic'?'自动重建':'手动重连',results[item.result]||'检查中',item.result==='recovered'?'positive':'warning');
+    kv(row,'原因',item.reason||item.reasonCode);kv(row,'开始时间',time(item.requestedUs));
+    if(item.finishedUs)kv(row,'结束 / 持续时间',`${time(item.finishedUs)} / ${(item.durationMs/1000).toFixed(1)} 秒`);history.append(row);
+  }
+}
 function renderFeed(){
   const p=$('#feed-status');p.replaceChildren();const sync=state.feed.timeSync;$('#reconnect-public').disabled=state.feed.status==='offline'||Boolean(state.network?.restartRequired);
   kv(p,'应用自动校时（不修改系统时间）',({synced:sync.applied?'已自动补偿':'误差在上限内',expired:'已过期',unsynced:'未就绪',skewed:'时钟偏差',unreliable:'校时证据不可靠'})[sync.status]||'未就绪',sync.status==='synced'?'positive':'warning');
@@ -119,9 +136,12 @@ function renderFeed(){
     if(v?.phase)kv(row,'当前阶段',({clock_request:'公开校时请求',seed_candles:'加载已收盘K线',market_lookup:'查询当前五分钟市场',fee_metadata:'查询当前市场费用',stream_connect:'建立行情流连接',stream_receive:'接收行情流',settlement_query:'核验官方结算',waiting:'等待下一次检查'})[v.phase]||'等待');if(v?.error&&v.status!=='idle')row.append(el('p',v.error,'network-error'));if(v?.lastSuccessUs)kv(row,'最近成功响应',time(v.lastSuccessUs));if(v?.consecutiveFailures)kv(row,'连续失败 / 尝试次数',`${v.consecutiveFailures} / ${v.attempts||'—'}`);if(v?.nextRetryUs&&v.nextRetryUs>state.atUs)kv(row,'计划重试',`${Math.ceil((v.nextRetryUs-state.atUs)/1e6)} 秒后`);health.append(row);
   }
   const gates=$('#gates');gates.replaceChildren();(state.gates.length?state.gates:['执行条件已通过；仍需明确开启实盘']).forEach(x=>gates.append(el('li',x)));
+  renderRecovery();
 }
 function renderExecution(){
   const p=$('#execution-status'),t=$('#execution-timings'),x=state.execution;p.replaceChildren();t.replaceChildren();
+  const d=state.executionDiagnostics;
+  if(d){kv(p,'执行质量记录',d.complete===false?'记录不完整，请查看诊断':d.status==='ready'?'正在积累新增数据':'等待诊断就绪',d.complete===false?'warning':'');if(d.error)p.append(el('p',d.error,'network-error'));kv(p,'诊断说明','独立索引；不改变交易和倍投。纸上程序关联本机V2日志后可展开查看。');}
   if(!x){empty(p,'当前版本尚无耗时证据');return;}
   const m=x.metadata||{};kv(p,'公开市场参数预热',({waiting:'等待当前市场',loading:'正在查询公开参数',ready:'已预热（发送前仍重新核验）',expired:'已过期，等待刷新',failed:'查询失败，冷缓存走SDK原校验',unavailable:'当前通道不支持'})[m.status]||'等待');
   if(Number.isInteger(m.ageUs))kv(p,'预热参数年龄',`${(m.ageUs/1e6).toFixed(1)} 秒`);

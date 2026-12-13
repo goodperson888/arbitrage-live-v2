@@ -12,7 +12,8 @@ from .application_clock import ApplicationClock
 from .book_freshness import REASONS as BOOK_REASONS, VERIFY_INTERVAL_SECONDS, decision_book, snapshot_proof
 from .network import connection_error
 from .feed_health import connectivity, failure_info
-from .pricing import parse_fee
+from .feed_recovery import CHECK_SECONDS, PublicRecovery, VERSION as RECOVERY_VERSION, public_view
+from .pricing import fresh, parse_fee
 from .time_sync import evaluate, sample
 
 MINUTE = 60000000
@@ -143,6 +144,7 @@ class Feed:
         self.lock = threading.RLock()
         self.time_basis = time_basis or ApplicationClock()
         self.market, self.books, self.spot, self.opens, self.fee = None, {}, None, {}, None
+        self.diagnostic_bids = {}
         self.labels, self.health = {}, {}
         self.book_revisions, self.book_checks = {}, {}
         self.clock = dict(status="unsynced", atUs=0, uncertaintyUs=1000000)
@@ -152,15 +154,23 @@ class Feed:
         self.loop = self.reconnect_event = None
         self.reconnect_requests = 0
         self.last_reconnect_us = 0
+        self.recovery = PublicRecovery()
+
+    def _reset_public_evidence(self):
+        """Called under lock; retain features, time basis and all durable state."""
+        self.market, self.books, self.spot, self.opens, self.fee = None, {}, None, {}, None
+        self.diagnostic_bids = {}
+        self.book_revisions, self.book_checks = {}, {}
+        self.clock.update(status="unsynced", reason="unavailable", atUs=self.now_us(),
+                          detail="公共连接重建中，等待新的校时、市场与完整行情证据")
 
     def request_reconnect(self):
         """Recreate public clients only; called after the host revokes live sends."""
         with self.lock:
             if not self.running or not self.loop or not self.loop.is_running() or not self.reconnect_event:
                 raise Rejected("公共行情线程未运行，请用公共行情入口重新启动应用")
-            self.market, self.books, self.spot, self.opens, self.fee = None, {}, None, {}, None
-            self.book_revisions, self.book_checks = {}, {}
-            self.clock.update(status="unsynced", reason="unavailable", detail="公共行情重连中，等待新的校时与行情证据")
+            self._reset_public_evidence()
+            self.recovery.begin("manual", "manual", self.now_us())
             self.reconnect_requests += 1
             self.last_reconnect_us = self.now_us()
             self.loop.call_soon_threadsafe(self.reconnect_event.set)
@@ -179,6 +189,7 @@ class Feed:
                 value.update(failure, lastFailureUs=value["atUs"],
                              consecutiveFailures=value.get("consecutiveFailures", 0) + 1)
             self.health[name] = value
+            self.recovery.observe(name, success=success, failure=failure)
 
     def _phase(self, name, phase):
         with self.lock:
@@ -206,6 +217,7 @@ class Feed:
                         bookVerification=self.book_checks,
                         connectivity=connectivity(health, clock, online=self.running),
                         publicReconnect=dict(requests=self.reconnect_requests, requestedUs=self.last_reconnect_us),
+                        publicRecovery=public_view(self.recovery.snapshot()),
                     ),
                     data=self.features.snapshot() if self.features else dict(rows={}, ema={}, five={}),
                     fee=self.fee,
@@ -213,6 +225,22 @@ class Feed:
                     health=health,
                 )
             )
+
+    def _diagnostic_books(self):
+        result = {}
+        for side, ask in self.books.items():
+            bid = self.diagnostic_bids.get(side) or {}
+            if bid.get('tokenId') != ask.get('tokenId'):
+                bid = {}
+            result[side] = dict(ask, bids=bid.get('bids', []),
+                                bidSourceUs=bid.get('sourceUs'), bidReceivedUs=bid.get('receivedUs'))
+        return result
+
+    def diagnostic_snapshot(self, now=None):
+        now = self.now_us() if now is None else now
+        with self.lock:
+            return deepcopy(dict(market=self.market, books=self._diagnostic_books(),
+                feed=dict(timeSync=self.time_basis.view(self.clock, at_us=now)), labels=self.labels))
 
     def book_event(self, raw, received=None, *, receipt_kind="market_stream"):
         received = self.now_us() if received is None else received
@@ -239,6 +267,23 @@ class Feed:
                     outcome = next((s for s, t in self.market["tokenByOutcome"].items() if t == token), None)
                     if not outcome:
                         continue
+                    # This independent view never refreshes asks or their verification.
+                    old_bid = self.diagnostic_bids.get(outcome)
+                    if (kind == 'book' or change.get('side') == 'BUY') and (not old_bid or source >= old_bid['sourceUs']):
+                        if kind == 'book':
+                            bids = {str(dec(v['price'])): str(dec(v['size'], minimum=0)) for v in event.get('bids', [])}
+                        elif old_bid:
+                            bids = dict(old_bid['bids'])
+                            price, size = str(dec(change['price'])), dec(change['size'], minimum=0)
+                            if size:
+                                bids[price] = str(size)
+                            else:
+                                bids.pop(price, None)
+                        else:
+                            bids = None  # A delta cannot reconstruct an unknown base.
+                        if bids is not None:
+                            self.diagnostic_bids[outcome] = dict(bids=sorted(bids.items(), key=lambda x: dec(x[0]), reverse=True),
+                                tokenId=token, sourceUs=source, receivedUs=received)
                     old = self.books.get(outcome)
                     if old and source < old["sourceUs"]:
                         continue
@@ -313,6 +358,7 @@ class Feed:
             clock = self.time_basis.calibrate(measurement)
             if clock["generation"] != previous:
                 self.market, self.books, self.spot, self.opens, self.fee = None, {}, None, {}, None
+                self.diagnostic_bids = {}
                 self.book_revisions, self.book_checks = {}, {}
                 self.features = Features(self.core) if not self.core.error else None
             clock["history"] = (self.clock.get("history", []) + [deepcopy(clock)])[-12:]
@@ -431,6 +477,7 @@ class Feed:
             if generation != self.time_basis.generation:
                 return
             self.market, self.books, self.fee = market, {}, fee
+            self.diagnostic_bids = {}
             self.book_revisions, self.book_checks = {}, {}
             self._health("polymarket_fee", "ready", success=True, phase="fee_metadata")
         url = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
@@ -460,7 +507,7 @@ class Feed:
                     except asyncio.TimeoutError:
                         pass
                     if self.now_us() - last_message > 12000000:
-                        raise Rejected("盘口流心跳超时，需要重新建立完整盘口")
+                        raise TimeoutError("盘口流心跳超时，需要重新建立完整盘口")
                     if self.now_us() - last_ping >= 5000000:
                         await ws.send("PING")
                         last_ping = self.now_us()
@@ -489,6 +536,9 @@ class Feed:
             response.raise_for_status()
             raw = response.json()
             with self.lock:
+                if self.market is not market:
+                    return
+                self.recovery.observe("book_snapshot_" + side.lower(), success=True)
                 proof = snapshot_proof(raw, response.headers, market=market, token=token,
                                        before_us=before, after_us=after, elapsed_us=elapsed, clock=self.time_basis.view(self.clock, at_us=after))
                 if self.market is not market or self.stop_event.is_set():
@@ -512,6 +562,7 @@ class Feed:
         except Exception as exc:
             with self.lock:
                 if self.market is market:
+                    self.recovery.observe("book_snapshot_" + side.lower(), failure=failure_info(exc))
                     confirmed = self.book_checks.get(side, {}).get("lastConfirmedUs", 0)
                     code = getattr(exc, "reason_code", "shape" if isinstance(exc, (Rejected, ValueError, KeyError, TypeError)) else "request")
                     message = BOOK_REASONS.get(code, BOOK_REASONS["shape"]) if isinstance(exc, (Rejected, ValueError, KeyError, TypeError)) else connection_error(exc, self.proxy)
@@ -564,6 +615,47 @@ class Feed:
         self._health("polymarket_settlement", "ready" if checked else "idle", success=checked, phase="waiting")
         await asyncio.sleep(5)
 
+    def _recovery_evidence_ready(self):
+        """Public transport recovery only; all trading gates still apply."""
+        now = self.now_us()
+        clock = self.time_basis.view(self.clock, at_us=now)
+        return bool(clock["status"] == "synced" and self.market
+                    and self.market["startUs"] <= now < self.market["endUs"]
+                    and self.fee and 0 <= now - self.fee["atUs"] <= 30_000_000
+                    and self.spot and fresh(self.spot, now)
+                    and all(self.books.get(side) and fresh(self.books[side], now) for side in ("UP", "DOWN")))
+
+    def _flush_recovery_events(self):
+        with self.lock:
+            events = self.recovery.take_events()
+        # Never acquire Store's lock while holding Feed's lock: the engine takes
+        # those locks in the opposite order. These events contain no ledger data.
+        if events:
+            with self.store.transaction():
+                for event in events:
+                    kind = "PUBLIC_FEED_RECOVERY_STARTED" if event["result"] == "rebuilding" else "PUBLIC_FEED_RECOVERY_RESULT"
+                    self.store.event(kind, at_us=event.get("finishedUs", event["requestedUs"]),
+                                     recoveryVersion=RECOVERY_VERSION, **event)
+
+    async def _monitor_recovery(self):
+        while not self.stop_event.is_set():
+            with self.lock:
+                if (self.recovery.active and self.recovery.active["result"] == "verifying"
+                        and self._recovery_evidence_ready()):
+                    self.recovery.recovered(self.now_us())
+                reason = self.recovery.due()
+                if reason:
+                    self.recovery.begin("automatic", reason, self.now_us())
+                    self._reset_public_evidence()
+                    self.reconnect_event.set()
+            self._flush_recovery_events()
+            if self.reconnect_event.is_set():
+                return
+            try:
+                await asyncio.wait_for(self.reconnect_event.wait(), timeout=CHECK_SECONDS)
+            except asyncio.TimeoutError:
+                pass
+
     async def run(self):
         import httpx
 
@@ -574,6 +666,15 @@ class Feed:
         try:
             while not self.stop_event.is_set():
                 self.reconnect_event.clear()
+                with self.lock:
+                    # Join/close the old tasks before the next iteration. Clear
+                    # once more so late old-generation data cannot be reused.
+                    self._reset_public_evidence()
+                    self.recovery.session_started()
+                    for value in self.health.values():
+                        value.update(status="pending", consecutiveFailures=0)
+                        for key in ("failureCode", "httpStatus", "error", "nextRetryUs"):
+                            value.pop(key, None)
                 async with httpx.AsyncClient(
                     proxy=self.proxy, timeout=8, follow_redirects=False, trust_env=False
                 ) as self.http:
@@ -587,9 +688,11 @@ class Feed:
                         )
                     ]
                     stop_wait = asyncio.create_task(self.stop_event.wait())
-                    restart_wait = asyncio.create_task(self.reconnect_event.wait())
+                    restart_wait = asyncio.create_task(self._monitor_recovery())
                     try:
                         await asyncio.wait((stop_wait, restart_wait), return_when=asyncio.FIRST_COMPLETED)
+                        if restart_wait.done():
+                            restart_wait.result()
                     finally:
                         for task in (*tasks, stop_wait, restart_wait):
                             task.cancel()
@@ -597,3 +700,6 @@ class Feed:
         finally:
             self.running = False
             self.loop = None
+            with self.lock:
+                self.recovery.stopped(self.now_us())
+            self._flush_recovery_events()
