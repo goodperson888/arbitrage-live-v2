@@ -2,6 +2,10 @@
 
 仓库使用 GitHub Actions 的 **Build Windows (manual)** 流水线，只接受 `workflow_dispatch` 手动触发。推送代码、推送标签和提交 PR 均不会自动打包，也不会自动创建 Release。工作流文件必须先存在于仓库默认分支，Actions 页面才会显示手动入口。
 
+2026-12-14 已发布 [v0.2.21](https://github.com/goodperson888/arbitrage-live-v2/releases/tag/v0.2.21)。[手动构建 49268811860](https://github.com/goodperson888/arbitrage-live-v2/actions/runs/49268811860) 使用提交 `19db79d8d476d94a62abf54336c1557a1fe3ff7e`。本地 770 项通过，Windows 769 项通过、1 项跳过。已用模拟行情复现两侧推送落后快照 10.826 秒和 10.974 秒的场景。新版本在两种情况下都采纳了较新的完整快照。未连接真实账户，未发真实订单。
+
+盘口与公共恢复策略版本均为 2。Edge 诊断下载 3,922 字节，与页面预览一致。已从固定下载地址匿名取回四个附件并核验文件清单及校验值。Windows 包共 23,345,414 字节，SHA-256 为 `8bc5d59ed62720572f3e2f20a73a51d0266048d032a2619ccf685cff082ad083`。
+
 2026-12-14 已发布 [v0.2.20](https://github.com/goodperson888/arbitrage-live-v2/releases/tag/v0.2.20)。[手动构建 49258083407](https://github.com/goodperson888/arbitrage-live-v2/actions/runs/49258083407) 使用提交 `a73bac7034f032b2864b8f5860167c4d68e83c1f`。本地 752 项通过，Windows 751 项通过、1 项跳过。EXE 账户恢复策略版本 2、Edge 下载与覆盖升级自检通过。公开固定链接已重新下载并逐文件核验，Windows 包共 23,338,370 字节，SHA-256 为 `195e115ba9dd75609dd97c95d3425fdc3275e7e3b82be4a1c3628ad0f493d615`。
 
 新版修复两种存款钱包的订单 signer 与登录账户不同导致的误判。使用 SDK 0.22.0 生成模拟订单字段，覆盖旧账本、原账户只读恢复、复核、错账户拒绝、持仓及外部挂单。账户指纹格式仍为版本 1。未使用真实账户或发送订单。升级后保留 data，在观察模式下用原登录账户和原交易钱包选择“仅恢复已有API”。请先核实平台无本单成交和扣款，再复核历史金额拒单。
