@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from decimal import Decimal as D, ROUND_CEILING
+from decimal import Decimal as D, ROUND_CEILING, ROUND_FLOOR
 
 from .common import Rejected, dec
+from . import amounts
 from .liquidity_guard import CONFIG_FIELDS, DEFAULT_USAGE_PCT, VERSION as EXECUTION_VERSION, normalize_options, policy
 
 VERSION = 2
@@ -19,12 +20,15 @@ LABELS = dict(
 
 
 def normalize_config(current, changes):
-    if not isinstance(changes, dict) or set(changes) - {*LIMITS, "baseAmount", "capitalMode", *CONFIG_FIELDS}:
+    if not isinstance(changes, dict) or set(changes) - {*LIMITS, "baseAmount", "capitalMode", "amountMode", *CONFIG_FIELDS}:
         raise Rejected("配置包含未知字段")
     result = normalize_options(current, changes)
     for key, value in changes.items():
         if key in CONFIG_FIELDS:
             continue
+        elif key == "amountMode":
+            amounts.mode(dict(amountMode=value))
+            result[key] = value
         elif key == "capitalMode":
             if value not in {"custom", "full"}:
                 raise Rejected("资金方案必须为完整计划或自定义限额")
@@ -36,6 +40,9 @@ def normalize_config(current, changes):
                 else str(dec(value, minimum="0.01", maximum="1000000"))
             )
     result.setdefault("capitalMode", "custom")
+    result.setdefault("amountMode", "total")
+    result["amountPolicyVersion"] = amounts.VERSION
+    amounts.mode(result)
     result.setdefault("maxDepthUsagePct", DEFAULT_USAGE_PCT)
     result["executionPolicyVersion"] = EXECUTION_VERSION
     policy(result)
@@ -45,14 +52,27 @@ def normalize_config(current, changes):
     return result
 
 
-def build_plan(bundle, config, account=None):
+def build_plan(bundle, config, account=None, *, fee=None, cap=None):
     sizing, account = bundle["sizing"], account or {}
     base = dec(config.get("baseAmount") or sizing["baseAmount"])
     count, multiplier = sizing["maxLevels"], dec(sizing["multiplier"])
     step = int(account.get("step", 0))
-    rows, total = [], D(0)
+    principal_mode = amounts.mode(config) == "principal"
+    ready = not principal_mode or bool(fee and cap)
+    if principal_mode and ready:
+        try:
+            amounts.plan(base, cap, fee)
+        except (Rejected, KeyError, TypeError):
+            ready = False
+    rows, total, principal_total, fee_total = [], D(0), D(0), D(0)
     for k in range(count):
         amount = base * multiplier**k
+        detail = amounts.plan(amount, cap, fee) if principal_mode and ready else {}
+        nominal = amount
+        principal = nominal.quantize(D(".01"), rounding=ROUND_FLOOR) if principal_mode else nominal
+        amount = dec(detail.get("budget", principal))
+        principal_total += principal
+        fee_total += dec(detail.get("feeReserve", "0"))
         total += amount
         requirements = dict(
             allocation=total, maxOrder=amount, maxExposure=amount, maxDailyLoss=total, maxDrawdown=total
@@ -63,6 +83,9 @@ def build_plan(bundle, config, account=None):
                 level=k + 1,
                 step=k,
                 budget=str(amount),
+                nominalAmount=str(nominal),
+                principal=str(principal) if principal_mode else None,
+                feeReserve=detail.get("feeReserve"),
                 cumulative=str(total),
                 blockingFields=blocked,
                 blockingLabels=[LABELS[k] for k in blocked],
@@ -83,27 +106,42 @@ def build_plan(bundle, config, account=None):
                     message=f"{LABELS[key]}上限 {config[key]}U 将在第{hit['level']}档阻断",
                 )
             )
-    next_budget = base * multiplier**step if 0 <= step < count and not failed else D(0)
+    if not ready:
+        conflicts.append(dict(field="fee", label="手续费预留", firstBlockedLevel=1,
+                              message="缺少新鲜费率或合法tick，金额仅为本金下界；完整资金计划尚不可确认"))
+    next_amount = base * multiplier**step if 0 <= step < count and not failed else D(0)
+    next_budget = dec(rows[step]["budget"]) if 0 <= step < count and not failed else D(0)
     return dict(
         version=VERSION,
         mode=sizing["mode"],
         baseAmount=str(base),
         multiplier=str(multiplier),
         maxLevels=count,
-        feeIncluded=True,
+        feeIncluded=not principal_mode,
+        amountMode=amounts.mode(config),
+        amountPolicyVersion=amounts.VERSION,
+        amountsReady=ready,
+        principalRound=str(principal_total),
+        feeReserveRound=str(fee_total) if ready and principal_mode else None,
         levels=rows,
-        maxOrder=str(base * multiplier ** (count - 1)),
+        maxOrder=rows[-1]["budget"],
         fullRound=str(total),
         currentStep=step,
         currentLevel=None if failed else step + 1,
         nextBudget=str(next_budget),
+        nextAmount=str(next_amount),
+        nextPrincipal=rows[step]["principal"] if 0 <= step < count and not failed else "0",
+        nextFeeReserve=rows[step]["feeReserve"] if 0 <= step < count and not failed else "0",
         remainingWorst=str(remaining if not failed else D(0)),
         fullCompatible=not conflicts,
         conflicts=conflicts,
-        firstBlockedLevel=first,
-        coveredLevels=(first - 1) if first else count,
+        firstBlockedLevel=first if ready else 1,
+        coveredLevels=((first - 1) if first else count) if ready else 0,
         failureStopped=failed,
-        meaning="全部预算含费用；完整计划仅表示限额兼容，不保证余额、流动性或网络可走完",
+        meaning=("各档为签名本金上限，手续费另留，总风险上限包含两者；最终份额按本金/限价取整，"
+                 "成交价格更低时实际本金可能更少，不花掉剩余金额追买。手续费预留按当前费率与限价保守向上取分，"
+                 "实际仅扣确认成交及费用，费率变化会重新检查。" if principal_mode else "全部预算含费用。")
+                + "完整计划仅表示限额兼容，不保证余额、流动性或网络可走完",
     )
 
 
@@ -126,6 +164,7 @@ def suggestion(plan, config, projection, *, committed_current=False):
     )
     return dict(
         baseAmount=config.get("baseAmount"),
+        amountMode=amounts.mode(config),
         capitalMode="full",
         **{
             key: str(max(dec(config[key]), amount).quantize(D(".01"), rounding=ROUND_CEILING))

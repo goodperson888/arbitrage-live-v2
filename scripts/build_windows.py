@@ -34,6 +34,7 @@ from arbitrage_live_v2.readiness import VERSION as READINESS_VERSION  # noqa: E4
 from arbitrage_live_v2.entry_status import VERSION as ENTRY_STATUS_VERSION  # noqa: E402
 from arbitrage_live_v2.live_control import VERSION as LIVE_CONTROL_VERSION  # noqa: E402
 from arbitrage_live_v2.feed_recovery import VERSION as RECOVERY_VERSION  # noqa: E402
+from arbitrage_live_v2.entry_audit import VERSION as ENTRY_AUDIT_VERSION  # noqa: E402
 
 
 def archive_release(folder, output):
@@ -86,6 +87,10 @@ def smoke_test(executable, descriptor):
         raise RuntimeError("Frozen distribution is missing the current enable/entry checks")
     if health.get("entryStatusPolicyVersion") != ENTRY_STATUS_VERSION:
         raise RuntimeError("Frozen distribution is missing the entry explanation")
+    if health.get("entryAuditPolicyVersion") != ENTRY_AUDIT_VERSION:
+        raise RuntimeError("Frozen distribution is missing bounded entry audit evidence")
+    if health.get("amountPolicyVersion") != 1 or health.get("principalAmountSelfCheck") is not True:
+        raise RuntimeError("Frozen distribution is missing principal plus fee reserve checks")
     if health.get("liveControlPolicyVersion") != LIVE_CONTROL_VERSION:
         raise RuntimeError("Frozen distribution is missing persisted live stop evidence")
     if health.get("publicRecoveryPolicyVersion") != RECOVERY_VERSION:
@@ -167,6 +172,8 @@ def smoke_test(executable, descriptor):
                     raise RuntimeError("Frozen public connection diagnostic evidence is missing")
                 if diagnostic.get("publicRecovery", {}).get("version") != RECOVERY_VERSION:
                     raise RuntimeError("Frozen public recovery diagnostic evidence is missing")
+                if diagnostic.get("entryDecision", {}).get("version") != ENTRY_AUDIT_VERSION:
+                    raise RuntimeError("Frozen diagnostic is missing anonymous entry evidence")
                 if (diagnostic.get("execution", {}).get("policyVersion") != 1
                         or diagnostic["execution"].get("sampleScope") != "current-process"
                         or diagnostic["execution"].get("sampleCount") != 0):
@@ -231,6 +238,9 @@ def smoke_test(executable, descriptor):
         executionPolicy=health["executionPolicy"],
         readinessPolicyVersion=READINESS_VERSION,
         entryStatusPolicyVersion=ENTRY_STATUS_VERSION,
+        entryAuditPolicyVersion=ENTRY_AUDIT_VERSION,
+        amountPolicyVersion=health["amountPolicyVersion"],
+        principalAmountSelfCheck=health["principalAmountSelfCheck"],
         liveControlPolicyVersion=LIVE_CONTROL_VERSION,
     )
 

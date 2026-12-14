@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .common import Rejected, canonical, digest, now_us
+from .entry_audit import VIEWS
 
 ENTITY_KINDS = ("bundles", "instances", "orders", "fills", "positions", "cycles")
 OPEN_ORDERS = ("INTENT", "PREPARED", "SUBMITTING", "ACKNOWLEDGED", "PARTIAL", "UNKNOWN", "CANCEL_REQUESTED")
@@ -35,6 +36,8 @@ def initial_state():
             maxWalletAgeUs=15000000,
             baseAmount=None,
             capitalMode="custom",
+            amountMode="total",
+            amountPolicyVersion=1,
             riskVersion=2,
             maxDepthUsagePct="80",
             executionPolicyVersion=2,
@@ -225,15 +228,21 @@ class Store:
         hashed = digest(dict(seq=seq, atUs=at, type=kind, details=details, previousHash=previous))
         self.db.execute("INSERT INTO events VALUES(?,?,?,?,?,?)", (seq, at, kind, body, previous, hashed))
 
-    def events(self, limit=100, *, important=False, before_seq=None):
+    def events(self, limit=100, *, important=False, before_seq=None, view=None):
         if type(limit) is not int or not 1 <= limit <= 500:
             raise Rejected("limit必须为1至500的整数")
         if before_seq is not None and (type(before_seq) is not int or not 0 <= before_seq <= 9223372036854775807):
             raise Rejected("beforeSeq必须是非负整数")
+        if view not in (None, 'all', 'important', *VIEWS):
+            raise Rejected("未知事件分类")
         with self.lock:
             conditions, params = ["seq < ?"], [before_seq if before_seq is not None else 9223372036854775807]
-            if important:
+            if important or view == 'important':
                 conditions.append("kind NOT IN ('WALLET_RECONCILED','WALLET_SAMPLE_SUPERSEDED','PROBE_SEEN','OBSERVED_INTENT')")
+            if view in VIEWS:
+                kinds = VIEWS[view]
+                conditions.append("kind IN (" + ','.join('?' for _ in kinds) + ")")
+                params.extend(kinds)
             rows = self.db.execute(
                 "SELECT seq,at_us,kind,body,hash FROM events WHERE " + " AND ".join(conditions) + " ORDER BY seq DESC LIMIT ?",
                 (*params, min(500, max(1, limit))),

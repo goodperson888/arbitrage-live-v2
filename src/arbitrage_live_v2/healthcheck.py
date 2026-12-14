@@ -12,6 +12,8 @@ from .liquidity_guard import policy as execution_policy
 from .entry_status import VERSION as ENTRY_STATUS_VERSION
 from .live_control import VERSION as LIVE_CONTROL_VERSION
 from .feed_recovery import VERSION as RECOVERY_VERSION, PublicRecovery
+from .entry_audit import VERSION as ENTRY_AUDIT_VERSION
+from . import amounts
 
 
 def check():
@@ -54,6 +56,9 @@ def check():
     ticks[0] = 60
     if recovery.due() != "binance_transport":
         raise RuntimeError("Public connection recovery self-check failed")
+    amount = amounts.plan("1", ".5", dict(rate=".07", exponent="1", tickSize=".01"))
+    if amount["principal"] != "1.00" or amount["budget"] != "1.04":
+        raise RuntimeError("Principal plus fee reserve self-check failed")
     return dict(
         application="arbitrage-live-v2", version=__version__, runtime=core.descriptor, sdk=sdk, offline=True,
         bookFreshnessPolicyVersion=POLICY_VERSION,
@@ -61,6 +66,8 @@ def check():
         credentialBootstrapPolicyVersion=1,
         readinessPolicyVersion=READINESS_VERSION,
         entryStatusPolicyVersion=ENTRY_STATUS_VERSION,
+        entryAuditPolicyVersion=ENTRY_AUDIT_VERSION,
+        amountPolicyVersion=amounts.VERSION, principalAmountSelfCheck=True,
         liveControlPolicyVersion=LIVE_CONTROL_VERSION,
         tradeReconciliationPolicyVersion=1,
         sdkMetadataPolicyVersion=1,

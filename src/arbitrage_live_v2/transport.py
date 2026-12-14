@@ -20,6 +20,26 @@ def rejection_message(message):
     return " ".join(message.split())[:240]
 
 
+def definite_amount_rejection(exc):
+    """Only this complete HTTP400 validation response proves a new order rejected."""
+    from polymarket.errors import RequestRejectedError
+
+    if (not isinstance(exc, RequestRejectedError) or exc.status != 400
+            or exc.code is not None or exc.restriction is not None):
+        return None
+    if len(str(exc)) > 240:
+        return None
+    match = re.fullmatch(
+        r"invalid amount for a marketable BUY order \(\$(\d+(?:\.\d+)?)\), min size: (\d+(?:\.\d+)?)",
+        str(exc).strip(),
+    )
+    if not match or not D(match[1]) < D(match[2]) or D(match[2]) <= 0:
+        return None
+    return dict(rejected=True, code="market_buy_minimum", message=rejection_message(str(exc)),
+                rejectionEvidence=dict(source="venue_http_400_amount_validation", httpStatus=400,
+                                       principal=match[1], minimumPrincipal=match[2]))
+
+
 class DisabledTransport:
     real = False
     connected = False
@@ -252,6 +272,9 @@ class VenueTransport:
             # scrubber. Arbitrary exceptions can contain signed request bodies.
             from polymarket.errors import RequestRejectedError
             if isinstance(exc, RequestRejectedError):
+                definite = definite_amount_rejection(exc)
+                if definite:
+                    return definite
                 message = rejection_message(str(exc))
                 raise Rejected("平台HTTP拒绝，须按UNKNOWN核对；" + message) from None
             raise

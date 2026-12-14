@@ -148,3 +148,32 @@ def test_important_http_query_pages_before_routine_noise_and_rejects_bad_cursor(
         server.shutdown()
         server.server_close()
         thread.join(timeout=3)
+
+
+def test_entry_http_query_uses_category_before_paging_and_preserves_after_seq(env):
+    with env.store.transaction():
+        env.store.event('ORDER_ACK', status='REJECTED', reason='synthetic minimum')
+        old = env.store.events(1)[0]
+        for _ in range(125):
+            env.store.event('WALLET_RECONCILED')
+            env.store.event('DATA_GAP')
+        env.store.event('ENTRY_CHECK', code='probe')
+    server = make_server(env.engine, port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f'http://127.0.0.1:{server.server_port}'
+    try:
+        with urlopen(base + '/api/events?view=entry&limit=1', timeout=3) as response:
+            first = json.load(response)[0]
+        assert first['type'] == 'ENTRY_CHECK'
+        with urlopen(base + f'/api/events?view=entry&limit=1&beforeSeq={first["seq"]}', timeout=3) as response:
+            assert json.load(response) == [old]
+        with urlopen(base + f'/api/events?afterSeq={old["seq"]}&limit=1', timeout=3) as response:
+            assert json.load(response)['items'][0]['type'] == 'WALLET_RECONCILED'
+        with pytest.raises(HTTPError) as error:
+            urlopen(base + '/api/events?view=invalid', timeout=3)
+        assert error.value.code == 400
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)

@@ -36,7 +36,7 @@ def schedule(order, inst, now, session):
     return dict(orderId=order["id"], rootOrderId=order.get("rootOrderId", order["id"]),
                 attempt=attempt + 1, dueUs=due, expiresUs=deadline, session=session,
                 configHash=inst["configHash"], cycleId=inst["account"]["cycleId"],
-                step=inst["account"]["step"], budget=order["budget"]), None
+                step=inst["account"]["step"], budget=order.get("nominalAmount", order["budget"])), None
 
 
 def validate(retry, order, inst, snap, now, session, core, spec, trail, *, order_id=None):
@@ -77,7 +77,8 @@ def validate(retry, order, inst, snap, now, session, core, spec, trail, *, order
 
 def intent(order, retry, now):
     """Same strategy intent/budget; a new local send attempt gets fresh signing."""
-    result = dict(market=deepcopy(order["market"]), side=order["side"], budget=order["budget"],
+    result = dict(market=deepcopy(order["market"]), side=order["side"],
+                  budget=order.get("nominalAmount", order["budget"]),
                   cap=order["strategyCap"], decisionUs=order.get("decisionUs", order["createdUs"]),
                   dueUs=now, features=deepcopy(order.get("features", {})),
                   decisionId=order.get("decisionId"), retryOf=order["id"],

@@ -17,6 +17,7 @@ from .time_sync import REASONS
 from .feed_health import POLICY_VERSION as HEALTH_POLICY_VERSION, connectivity, public_channel
 from .feed_recovery import public_view as recovery_view
 from .live_control import snapshot as live_control_snapshot
+from .entry_audit import public_report as entry_report
 
 SAMPLE_INTS = ("beforeUs", "afterUs", "remoteUs", "precisionUs", "rttUs", "offsetUs",
                "offsetLowerUs", "offsetUpperUs", "uncertaintyUs", "httpStatus")
@@ -164,4 +165,5 @@ def report(engine):
                 channels=channels, bookTiming=books, bookFreshnessPolicyVersion=POLICY_VERSION,
                 liveEnabled=engine.live_enabled is True,
                 liveControl=live_control_snapshot(engine.store, engine.live_enabled),
-                scope="public-feed-anonymous-execution-timing-and-allowlisted-stop-codes; excludes credentials, wallet, order-identities, positions, paths and raw audit payloads")
+                entryDecision=entry_report(engine.store),
+                scope="public-feed-anonymous-entry-checks-execution-timing-and-stop-codes; excludes credentials, wallet, order-identities, positions, paths and raw audit payloads")

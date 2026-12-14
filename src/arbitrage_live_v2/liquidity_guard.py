@@ -47,16 +47,20 @@ def normalize_options(config, changes):
 
 
 def policy(config):
+    from . import amounts
     if config.get("executionPolicyVersion", VERSION) != VERSION:
         raise Rejected("未知实盘执行规则版本，禁止新增订单")
     usage = dec(config.get("maxDepthUsagePct", DEFAULT_USAGE_PCT), minimum=1, maximum=100)
     options = normalize_options({}, {key: config[key] for key in CONFIG_FIELDS if key in config})
-    return dict(version=VERSION, orderType=ORDER_TYPE, depthScope="all_asks_within_cap",
+    result = dict(version=VERSION, orderType=ORDER_TYPE, depthScope="all_asks_within_cap",
                 maxDepthUsagePct=str(usage), feeIncluded=True,
                 **{key: options[key] for key in DEFAULTS})
+    if amounts.mode(config) == "principal":
+        result.update(amountMode="principal", amountPolicyVersion=amounts.VERSION, feeIncluded=False)
+    return result
 
 
-def evaluate(levels, budget, cap, fee, config):
+def evaluate(levels, budget, cap, fee, config, *, quantity=None):
     """Fee-inclusive capacity across every eligible ask; prices above cap never count.
 
     This is additional execution headroom, not a smaller order or a change to the
@@ -70,12 +74,23 @@ def evaluate(levels, budget, cap, fee, config):
         price, size = dec(raw_price), dec(raw_size)
         if not (0 < price <= cap and size > 0):
             continue
-        size = size.quantize(D(".01"), rounding=ROUND_FLOOR)
+        size = size if quantity is not None else size.quantize(D(".01"), rounding=ROUND_FLOOR)
         if not size:
             continue
-        capacity += size * (price + fee_per_share(price, rate, exponent))
+        capacity += size if quantity is not None else size * (price + fee_per_share(price, rate, exponent))
         count += 1
     maximum = dec(settings["maxDepthUsagePct"]) if settings["depthHeadroomEnabled"] else D(100)
+    if quantity is not None:
+        quantity = dec(quantity, minimum=".000001")
+        required = quantity * 100 / maximum
+        allowed = capacity * maximum >= quantity * 100
+        return dict(settings, allowed=allowed, budget=str(budget), cap=str(cap),
+                    quantity=str(quantity), availableShares=str(capacity), requiredShares=str(required),
+                    effectiveUsagePct=str(maximum), eligibleLevels=count,
+                    usagePct=str(quantity * 100 / capacity) if capacity else None,
+                    message=f"限价{cap}内{count}档共{capacity:.6f}份；最终签名{quantity}份，"
+                            f"需至少{required:.6f}份（占用上限{maximum}%）；"
+                            + ("完整深度通过，FOK整单成交或零成交" if allowed else "盘口余量不足，不签名、不发送"))
     required = budget * 100 / maximum
     allowed = capacity * maximum >= budget * 100
     result = dict(settings, effectiveUsagePct=str(maximum), allowed=allowed, budget=str(budget), cap=str(cap),
@@ -89,8 +104,8 @@ def evaluate(levels, budget, cap, fee, config):
     return result
 
 
-def require(levels, budget, cap, fee, config):
-    result = evaluate(levels, budget, cap, fee, config)
+def require(levels, budget, cap, fee, config, *, quantity=None):
+    result = evaluate(levels, budget, cap, fee, config, quantity=quantity)
     if not result["allowed"]:
         raise Rejected(result["message"])
     return result

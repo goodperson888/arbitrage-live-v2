@@ -100,6 +100,18 @@ def test_local_http_import_preview_activate_config_pause_and_csrf(env):
         assert saved["executionPolicy"]["fokRetryEnabled"] and saved["executionPolicy"]["fokMaxRetries"] == 2
         assert saved["executionPolicy"]["minOrderPolicy"] == "venue"
         assert final["executionPolicy"]["orderType"] == "FOK"
+        principal = post("/api/config/preview", dict(amountMode="principal"), token)["result"]
+        assert principal["plan"]["amountMode"] == "principal"
+        assert principal["plan"]["nextAmount"] == "2"
+        assert principal["plan"]["nextBudget"] == "2.08"
+        assert principal["executionPreview"][0]["details"]["principal"] == "2.00"
+        assert json.loads(get("/api/state")[1])["config"]["amountMode"] == "total"
+        post("/api/config", dict(amountMode="principal"), token)
+        updated = json.loads(get("/api/state")[1])
+        assert updated["config"]["amountMode"] == "principal" and not updated["liveEnabled"]
+        assert updated["capital"]["plan"]["nextBudget"] == "2.08"
+        assert updated["config"]["maxOrder"] == saved["config"]["maxOrder"]
+        assert updated["capital"]["plan"]["amountPolicyVersion"] == 1
         assert env.transport.posts == 0
         env.engine.transport = VenueTransport(environ={})
         synthetic = dict(API_SECRET="synthetic-http-only-secret")

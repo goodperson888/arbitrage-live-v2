@@ -126,7 +126,7 @@ def _strategy(result, runtime, state, inst, snap, now, ready):
     result["candidates"] = candidates
     selected = next((p for p in candidates if p["side"] == result["side"]), None)
     result["groups"].append(group("order", "实际方向的订单条件", [
-        item("selected_order", "份额、精度、含费预算与限价内完整深度",
+        item("selected_order", "份额、精度、本金与费用及限价内完整深度",
              "waiting" if not selected else "passed" if selected["allowed"] else "unmet",
              f"{selected['side']}：{selected['message']}" if selected else
              "等待实际方向；下方UP/DOWN是备选预检，不要求两侧同时通过")]))

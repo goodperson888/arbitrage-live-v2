@@ -12,8 +12,9 @@ from decimal import Decimal as D, ROUND_FLOOR
 from .common import Rejected, dec, digest
 from .pricing import fee_per_share
 from . import liquidity_guard
+from . import amounts
 
-SHARE_DECIMALS = {D(".1"): 3, D(".01"): 4, D(".005"): 5, D(".0025"): 6, D(".001"): 5, D(".0001"): 6}
+SHARE_DECIMALS = amounts.SHARE_DECIMALS
 
 
 def constraints(fee, book, config=None):
@@ -51,6 +52,14 @@ def check(budget, cap, quote, rules, *, encoded=None):
     requested = dec(quote["principal"]).quantize(D(".01"), rounding=ROUND_FLOOR)
     # Same fee guard as the pinned SDK; max_spend already includes the fee.
     amount = min(requested, budget / (1 + unit / cap)).quantize(D(".01"), rounding=ROUND_FLOOR)
+    extra = {}
+    if quote.get("amountMode") == "principal":
+        extra = amounts.plan(quote["nominalAmount"], cap, rules)
+        if (budget != dec(extra["budget"]) or requested != dec(extra["principal"])
+                or quote.get("feeReserve") != extra["feeReserve"]):
+            raise Rejected("本金与手续费预留不一致；禁止缩减本金或突破已审阅总上限")
+        if amount != requested:
+            raise Rejected("手续费预留不足以保留签名本金；不自动减额或增加总上限")
     shares = (amount / cap).quantize(D(10) ** -SHARE_DECIMALS[tick], rounding=ROUND_FLOOR)
     if encoded is not None:
         maker, taker = encoded
@@ -63,16 +72,20 @@ def check(budget, cap, quote, rules, *, encoded=None):
     warnings = []
     if shares < minimum:
         message = (
-            f"FOK编码份额 {shares} 小于CLOB最小 {minimum} 份；预算{budget}U含费，"
+            f"FOK编码份额 {shares} 小于CLOB最小 {minimum} 份；总支出上限{budget}U，"
             f"费前本金仅{amount}U。需满足取整后本金/限价≥{minimum}份；请审阅首档，不自动加额"
         )
         if rules.get("minOrderPolicy", "strict") == "strict":
-            raise Rejected(message)
+            failure = Rejected(message)
+            failure.order_details = dict(budget=str(budget), principal=str(amount), shares=str(shares),
+                                         rules=rules, feeIncluded=not bool(extra), minimumWarnings=[])
+            failure.order_details.update(extra)
+            raise failure
         warnings.append(
             f"盘口元数据标注最小{minimum}份；本次FOK编码{shares}份，含费预算{budget}U，"
             f"费前本金{amount}U；当前仅提示，由平台/SDK最终判断，可能拒单，不自动加额"
         )
-    return dict(
+    result = dict(
         version=1,
         rulesHash=digest(rules),
         principal=str(amount),
@@ -84,6 +97,8 @@ def check(budget, cap, quote, rules, *, encoded=None):
         minimumWarnings=warnings,
         rules=rules,
     )
+    result.update(extra)
+    return result
 
 
 def execution_cap(strategy_cap, rules):
@@ -96,7 +111,7 @@ def execution_cap(strategy_cap, rules):
 
 
 def preview(snap, now, budget, strategy_cap, max_book_age, config=None):
-    from .pricing import fresh, quote_budget
+    from .pricing import fresh
 
     results = []
     for side in ("UP", "DOWN"):
@@ -110,11 +125,13 @@ def preview(snap, now, budget, strategy_cap, max_book_age, config=None):
                 raise Rejected("等待新鲜盘口")
             rules = constraints(fee, book, config)
             cap = execution_cap(strategy_cap, rules)
-            quote = quote_budget(book["asks"], budget, cap, rate=fee["rate"], exponent=fee["exponent"])
+            quote = amounts.quote(book["asks"], budget, cap, rules, config or {})
             if not quote:
                 raise Rejected("合法tick限价内完整预算深度不足")
-            details = check(budget, cap, quote, rules)
-            liquidity = liquidity_guard.evaluate(book["asks"], budget, cap, fee, config or {})
+            total = quote.get("budget", budget)
+            details = check(total, cap, quote, rules)
+            liquidity = liquidity_guard.evaluate(book["asks"], total, cap, fee, config or {},
+                                                  quantity=quote.get("shares"))
             results.append(
                 dict(
                     side=side,
@@ -126,5 +143,8 @@ def preview(snap, now, budget, strategy_cap, max_book_age, config=None):
                 )
             )
         except Rejected as exc:
-            results.append(dict(side=side, allowed=False, message=str(exc)))
+            result = dict(side=side, allowed=False, message=str(exc))
+            if getattr(exc, "order_details", None):
+                result["details"] = exc.order_details
+            results.append(result)
     return results

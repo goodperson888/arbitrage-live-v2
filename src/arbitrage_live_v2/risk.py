@@ -133,16 +133,17 @@ def project(state, inst, now, budget, *, order_id=None):
     )
 
 
-def report(state, inst, bundle, now):
+def report(state, inst, bundle, now, *, fee=None, cap=None):
     inst = dict(inst, config=effective_config(state, inst))
-    plan = build_plan(bundle, inst["config"], inst["account"])
+    plan = build_plan(bundle, inst["config"], inst["account"], fee=fee, cap=cap)
     account = inst["account"]
     pending_id = (account.get("pending") or {}).get("orderId") or account.get("position")
-    projection = project(state, inst, now, plan["nextBudget"], order_id=pending_id)
+    committed = state["orders"].get(pending_id) or {}
+    projection = project(state, inst, now, committed.get("budget", plan["nextBudget"]), order_id=pending_id)
     base_projection = project(state, inst, now, "0", order_id=pending_id)
     waiting = bool(account.get("pending") or account.get("position"))
     coverage, cumulative, blocked = None, D(0), []
-    if not waiting and not plan["failureStopped"]:
+    if not waiting and not plan["failureStopped"] and plan["amountsReady"]:
         coverage = plan["currentStep"]
         for row in plan["levels"][plan["currentStep"] :]:
             cumulative += dec(row["budget"])
@@ -161,12 +162,13 @@ def report(state, inst, bundle, now):
                 break
             coverage = row["level"]
     suggested = suggestion(plan, inst["config"], base_projection, committed_current=waiting)
-    suggestion_available = all(dec(suggested[key]) <= 1000000 for key in LABELS)
+    suggestion_available = plan["amountsReady"] and all(dec(suggested[key]) <= 1000000 for key in LABELS)
     return dict(
         suggestionAvailable=suggestion_available,
         suggestionUnavailableReason=None
         if suggestion_available
-        else "完整计划所需额度超过本机配置允许范围100万U；请审阅首档或选择自定义提前停止",
+        else ("等待新鲜费用与合法tick后才能预填含手续费的完整计划" if not plan["amountsReady"] else
+              "完整计划所需额度超过本机配置允许范围100万U；请审阅首档或选择自定义提前停止"),
         plan=plan,
         projection=projection,
         coverageThroughLevel=coverage,
