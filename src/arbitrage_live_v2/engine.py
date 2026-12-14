@@ -322,8 +322,8 @@ class Engine:
             known = {o.get("remoteId") for o in state["orders"].values()}
             external = [o for o in opens if o["remoteId"] not in known]
             state["wallet"] = dict(wallet, externalOrders=external)
-            if self._identity():
-                state["accountIdentity"] = self._identity()
+            if proof := self._identity():
+                state["accountIdentity"] = proof.owner
             self.store.event(
                 "WALLET_RECONCILED",
                 balance=wallet["balance"],
@@ -362,7 +362,7 @@ class Engine:
 
     def _credentials_changed(self, state, event, identity=None):
         external = state["wallet"].get("externalOrders", [])
-        state["accountIdentity"] = identity
+        state["accountIdentity"] = identity.owner if identity else None
         self._invalidate_wallet(state)
         state["wallet"] = dict(balance=None, allowance=None, atUs=0, status="等待只读核对", externalOrders=external)
         self.store.event(event, accountContinuityVersion=recovery.VERSION)

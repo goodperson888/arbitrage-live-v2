@@ -5,11 +5,12 @@ orders never prove zero fill. Legacy text can only nominate an operator review.
 """
 
 import re
+from dataclasses import dataclass
 from decimal import Decimal as D
 
 from .common import Rejected, dec, digest
 
-VERSION = 1
+VERSION = 2
 OPEN = {"INTENT", "PREPARED", "SUBMITTING", "ACKNOWLEDGED", "PARTIAL", "UNKNOWN", "CANCEL_REQUESTED"}
 CONFIRMATION = "确认平台无此单成交，复核历史金额拒单"
 PREFIX = "平台HTTP拒绝，须按UNKNOWN核对；"
@@ -24,7 +25,32 @@ class RecoveryError(Rejected):
 def identity(maker, signer):
     if not all(isinstance(v, str) and re.fullmatch(r"0x[0-9a-fA-F]{40}", v) for v in (maker, signer)):
         return None
-    return dict(version=VERSION, fingerprint=digest(dict(chainId=137, maker=maker.lower(), signer=signer.lower())))
+    return dict(version=1, fingerprint=digest(dict(chainId=137, maker=maker.lower(), signer=signer.lower())))
+
+
+@dataclass(frozen=True)
+class AccountProof:
+    # Only owner is stored at account level. The wire identity is for orders only.
+    owner: dict
+    wire: dict | None
+    maker: str
+    signer_type: int | None
+
+
+def account_proof(maker, owner):
+    from polymarket._internal.wallet import signature_type_for, try_classify_wallet_type
+    from polymarket.clients.secure import get_environment_config
+    from polymarket.environments import PRODUCTION
+
+    config = get_environment_config(PRODUCTION)
+    if config.chain_id != 137 or not identity(maker, owner):
+        raise Rejected("无法核验原交易钱包与签名账户，请检查本机凭据")
+    # classify_account falls back to SESSION_KEY for arbitrary pairs. Only a
+    # locally derived OWNER wallet is valid proof for recovering old orders.
+    kind = try_classify_wallet_type(signer=owner, wallet=maker, config=config.wallet_derivation)
+    typ = signature_type_for(kind) if kind else None
+    wire = identity(maker, maker if typ == 3 else owner) if kind else None
+    return AccountProof(identity(maker, owner), wire, maker.lower(), typ)
 
 
 def order_identity(order):
@@ -46,14 +72,25 @@ def require_same_account(state, candidate):
     external = state["wallet"].get("externalOrders")
     if not orders and not positions and not external:
         return False
-    required = [order_identity(o) for o in orders]
-    required += [order_identity(state["orders"].get(p.get("orderId"), {})) for p in positions]
-    if external:
-        required.append(state.get("accountIdentity"))
-    if not candidate or not required or any(v is None for v in required):
-        raise Rejected("存在未决订单或未结算持仓，不能更换交易账户；原账户证据不完整，无法确认同一账户，保持冻结")
-    if any(v != candidate for v in required):
-        raise Rejected("存在未决订单或未结算持仓，不能更换交易账户；只能恢复原签名账户及原交易钱包")
+    required = orders + [state["orders"].get(p.get("orderId"), {}) for p in positions]
+    missing = "存在未决订单或未结算持仓，不能更换交易账户。原账户证据不完整，保持冻结"
+    mismatch = "只能恢复原签名账户及原交易钱包。"
+    if not candidate or (external and not state.get("accountIdentity")):
+        raise Rejected(missing)
+    for order in required:
+        recorded = order_identity(order)
+        if not recorded:
+            raise Rejected(missing)
+        prepared = order.get("prepared") or {}
+        maker = prepared.get("maker")
+        if maker and (not isinstance(maker, str) or maker.lower() != candidate.maker):
+            raise RecoveryError("wallet_mismatch", mismatch + "交易钱包与未结订单不同，请填写原 Polymarket 官网交易钱包地址")
+        if not candidate.wire or recorded != candidate.wire:
+            raise RecoveryError("signer_mismatch", mismatch + "无法核验原签名账户，请检查登录该钱包的 OKX 等 EVM 账户是否选对")
+        if "orderSignerType" in prepared and prepared["orderSignerType"] != candidate.signer_type:
+            raise RecoveryError("signer_type_conflict", mismatch + "订单签名类型冲突，保持冻结，请核验原账本")
+    if external and (not candidate.wire or state["accountIdentity"] != candidate.owner):
+        raise RecoveryError("external_account_mismatch", mismatch + "外部挂单的原账户与当前账户不一致，保持冻结")
     return True
 
 

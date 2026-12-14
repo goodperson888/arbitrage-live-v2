@@ -94,7 +94,7 @@ class VenueTransport:
             signer = Account.from_key(merged["PRIVATE_KEY"]).address
         except Exception:
             raise Rejected("无法核验签名账户，请使用完整安装包并核对本地私钥") from None
-        return recovery.identity(merged["WALLET"], signer)
+        return recovery.account_proof(merged["WALLET"], signer)
 
     def bootstrap_values(self, values):
         if not isinstance(values, dict) or set(values) - {"PRIVATE_KEY", "WALLET"}:
@@ -265,6 +265,7 @@ class VenueTransport:
             salt=str(signed.salt),
             maker=str(signed.maker),
             signer=str(signed.signer),
+            orderSignerType=int(signed.signature_type),
             makerAmount=str(signed.maker_amount),
             takerAmount=str(signed.taker_amount),
             createdUs=self.clock(),

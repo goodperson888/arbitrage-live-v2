@@ -12,12 +12,17 @@ from arbitrage_live_v2.transport import VenueTransport
 from conftest import bundle
 
 
-def test_http_same_account_restore_and_explicit_legacy_review_preserve_step(env, monkeypatch):
+@pytest.mark.parametrize("kind", ["eoa", "uups_deposit", "beacon_deposit"])
+def test_http_same_account_restore_and_explicit_legacy_review_preserve_step(env, monkeypatch, kind):
     from urllib.request import build_opener, ProxyHandler
-    from test_account_recovery import CREDS, Reader, pending
+    from test_account_recovery import CREDS, Reader, pending, sdk_pending
     from arbitrage_live_v2.recovery import CONFIRMATION
 
-    key, instance, before, transport = pending(env)
+    if kind == "eoa":
+        key, instance, before, transport = pending(env)
+        creds = CREDS
+    else:
+        key, instance, before, transport, creds = sdk_pending(env, kind)
     reader = Reader()
     monkeypatch.setattr(transport, "_reader", lambda: reader)
     server = make_server(env.engine, port=0)
@@ -41,7 +46,7 @@ def test_http_same_account_restore_and_explicit_legacy_review_preserve_step(env,
             post("/api/orders/reconcile", dict(orderId=key))
         assert error.value.code == 400
         assert "尚未恢复原账户" in json.loads(error.value.read())["error"]
-        assert post("/api/credentials", CREDS)["ok"]
+        assert post("/api/credentials", creds)["ok"]
         request = dict(orderId=key, confirmation=CONFIRMATION)
         with pytest.raises(HTTPError) as error:
             post("/api/orders/review-legacy-rejection", request, csrf=False)

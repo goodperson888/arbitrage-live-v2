@@ -106,9 +106,14 @@ def test_same_account_restoration_works_for_confirmed_open_position(env):
         env.engine.configure_credentials(dict(clear=True))
 
 
-def test_pending_bootstrap_uses_recover_only_and_never_creates_api(env, monkeypatch):
-    key, instance, before, transport = pending(env)
-    request = dict(PRIVATE_KEY=PRIVATE, WALLET=WALLET, confirmation=CONFIRMATION)
+@pytest.mark.parametrize("kind", ["eoa", "uups_deposit", "beacon_deposit"])
+def test_pending_bootstrap_uses_recover_only_and_never_creates_api(env, monkeypatch, kind):
+    if kind == "eoa":
+        key, instance, before, transport = pending(env)
+        creds = CREDS
+    else:
+        key, instance, before, transport, creds = sdk_pending(env, kind, saved=True)
+    request = dict(PRIVATE_KEY=PRIVATE, WALLET=creds["WALLET"], confirmation=CONFIRMATION)
     with pytest.raises(Rejected, match="仅恢复已有API"):
         env.engine.account_setup.start(dict(request, mode="create_or_recover"))
     calls = []
@@ -306,3 +311,81 @@ def test_manual_restore_never_writes_private_or_api_credentials_to_disk(env):
     body = b"".join(p.read_bytes() for p in env.store.directory.iterdir() if p.is_file() and p.name != "writer.lock")
     for secret in (PRIVATE, CREDS["API_SECRET"], CREDS["API_KEY"], CREDS["API_PASSPHRASE"]):
         assert secret.encode() not in body
+
+
+def sdk_pending(env, kind, *, saved=False):
+    """Use the pinned SDK's real order encoding with no IO or submission."""
+    from polymarket._internal import wallet
+    from polymarket._internal.actions.orders.types import OrderDraft
+    from polymarket.clients.secure import get_environment_config, create_unsigned_order
+    from polymarket.environments import PRODUCTION
+
+    key, instance, before, transport = pending(env)
+    config = get_environment_config(PRODUCTION).wallet_derivation
+    maker = getattr(wallet, f"derive_{kind}_wallet_address")(WALLET, config)
+    typ = wallet.try_classify_wallet_type(signer=WALLET, wallet=maker, config=config)
+    draft = OrderDraft(chain_id=137, exchange_address="0x" + "3" * 40, expiration=0,
+                       funder_address=maker, offered_amount=960000, order_type="FOK", side="BUY",
+                       signer=WALLET, requested_amount=1920000, asset_id="10001")
+    wire = create_unsigned_order(draft, wallet=maker, wallet_type=typ)
+    with env.store.transaction() as s:
+        o = s["orders"][key]
+        o["prepared"].update(maker=wire.maker, signer=wire.signer)
+        if saved:
+            o["accountIdentity"] = recovery.identity(wire.maker, wire.signer)
+    return key, instance, before, transport, dict(CREDS, WALLET=maker.lower())
+
+
+@pytest.mark.parametrize("kind", ["proxy", "safe", "beacon_deposit", "uups_deposit"])
+@pytest.mark.parametrize("saved", [False, True])
+def test_original_sdk_order_recovers_then_reviews_without_rewriting_history(env, monkeypatch, kind, saved):
+    key, instance, before, transport, creds = sdk_pending(env, kind, saved=saved)
+    original = env.store.read()["orders"][key]
+    reader = Reader()
+    monkeypatch.setattr(transport, "_reader", lambda: reader)
+    env.engine.configure_credentials(creds)
+    assert env.store.read()["accountIdentity"] == recovery.identity(creds["WALLET"], WALLET)
+    money_unchanged(env, key, instance, before)
+    env.engine.review_legacy_rejection(key, recovery.CONFIRMATION)
+    drain(env.engine)
+    order = env.store.read()["orders"][key]
+    assert order["prepared"] == original["prepared"]
+    assert order["status"] == "REJECTED" and len(reader.calls) == 2
+    money_unchanged(env, key, instance, before, frozen=False)
+
+
+@pytest.mark.parametrize("change,code", [("owner", "signer_mismatch"), ("wallet", "wallet_mismatch"),
+                                         ("type", "signer_type_conflict"), ("external", "external_account_mismatch")])
+def test_deposit_wrong_account_or_conflict_never_unlocks(env, change, code):
+    key, instance, before, transport, creds = sdk_pending(env, "beacon_deposit", saved=True)
+    if change == "owner":
+        creds["PRIVATE_KEY"] = "0x" + "3" * 64
+    elif change == "wallet":
+        creds["WALLET"] = WALLET
+    elif change == "type":
+        with env.store.transaction() as s:
+            s["orders"][key]["prepared"]["orderSignerType"] = 0
+    else:
+        with env.store.transaction() as s:
+            s["wallet"]["externalOrders"] = [dict(remoteId="other")]
+            s["accountIdentity"] = s["orders"][key]["accountIdentity"]
+    with pytest.raises(recovery.RecoveryError) as error:
+        env.engine.configure_credentials(creds)
+    assert error.value.code == code
+    assert not any(transport.credential_status().values())
+    money_unchanged(env, key, instance, before)
+
+
+def test_deposit_restart_with_position_and_old_external_owner_hash(env):
+    key, _, _, _, creds = sdk_pending(env, "uups_deposit", saved=True)
+    with env.store.transaction() as s:
+        s["orders"][key]["status"] = "FILLED"
+        s["orders"][key]["prepared"]["orderSignerType"] = 3
+        s["positions"][key] = dict(id=key, orderId=key, status="OPEN", cost="1")
+        s["wallet"]["externalOrders"] = [dict(remoteId="external")]
+        s["accountIdentity"] = recovery.identity(creds["WALLET"], WALLET)
+    env.engine.close()
+    env.engine = Engine(env.store, env.core, env.feed, transport=VenueTransport(environ={}), clock=lambda: NOW)
+    env.engine.configure_credentials(creds)
+    assert env.store.read()["positions"][key]["status"] == "OPEN"
+    assert env.store.read()["wallet"]["externalOrders"] == [dict(remoteId="external")]
