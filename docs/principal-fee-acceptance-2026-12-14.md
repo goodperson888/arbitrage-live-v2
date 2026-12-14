@@ -1,6 +1,6 @@
 # 0.2.18 本金固定、所有档位手续费另计
 
-状态：本地实现，未推送、未触发手动Windows构建、未发布。此前Windows下载不包含本次改动。仅修改arbitrage-live-v2目录；未读取用户密钥、连接真实账户、启动真实交易、发单或做链上操作。
+状态：本地实现已验收，随后已推送并随0.2.18发布Windows包；见[Windows发行验收](windows-0.2.18-acceptance-2026-12-14.md)。以下为软件实现阶段的验收记录。仅修改arbitrage-live-v2目录；未读取用户密钥、连接真实账户、启动真实交易、发单或做链上操作。
 
 ## 操作方式
 
@@ -42,10 +42,10 @@ API沿用/api/config/preview和/api/config，接受amountMode；预检不保存�
 
 浏览器使用output/playwright/amount-policy-20261214/serve.py临时服务，allow_live=False。已验证草稿不保存、明确保存后金额口径生效、默认五项限额100/10/25/10/20不变、仍为观察模式；1280和390px均无页面横向溢出，控制台无错误/警告。示例预检显示1.00/0.04/1.04U及2047/71.75/2118.75U，最低5份仍仅提示，不宣称1U已被平台接受。
 
-最终验证：全量710 passed（78.09秒，含新增51项金额模式用例）；Ruff、Node语法检查通过。launch.py --self-check确认0.2.18、SDK0.22.0、amountPolicyVersion=1、principalAmountSelfCheck=true及上述共享核心哈希。独立源码打包及无research路径回归也通过。本轮未构建Windows EXE。
+最终验证：全量710 passed（78.09秒，含新增51项金额模式用例）；Ruff、Node语法检查通过。launch.py --self-check确认0.2.18、SDK0.22.0、amountPolicyVersion=1、principalAmountSelfCheck=true及上述共享核心哈希。独立源码打包及无research路径回归也通过。软件实现阶段未构建Windows EXE；后续Windows构建结果见上述发行记录。
 
 浏览器另验证“预填完整计划建议”仅把草稿单笔上限填为1059.85、分配额填为2118.75；已保存的10/100不变，dirty=true、live=false。测试浏览器已关闭，临时服务端口58897正常停止，退出确认Mock POST=0、临时账本删除，端口无监听。
 
 合成数据截图：[桌面资金计划](../output/playwright/amount-policy-20261214/desktop-capital.png)、[手机资金计划](../output/playwright/amount-policy-20261214/mobile-capital.png)。
 
-未进行真实资金撮合、现场代理测试、用户已有UNKNOWN实际对账，未制作新的Windows冻结包；这些不属于本轮离线验收结论。平台真实1U接受情况仍待用户现场验证，本轮不能宣称已实盘成交。
+未进行真实资金撮合、现场代理测试、用户已有UNKNOWN实际对账，软件实现阶段未制作新的Windows冻结包；后续Windows检查见上述发行记录，真实资金撮合仍不属于验收结论。平台真实1U接受情况仍待用户现场验证，本轮不能宣称已实盘成交。
