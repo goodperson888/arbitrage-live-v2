@@ -14,6 +14,7 @@ from .live_control import VERSION as LIVE_CONTROL_VERSION
 from .feed_recovery import VERSION as RECOVERY_VERSION, PublicRecovery
 from .entry_audit import VERSION as ENTRY_AUDIT_VERSION
 from . import amounts
+from . import recovery as account_recovery
 
 
 def check():
@@ -64,6 +65,7 @@ def check():
         bookFreshnessPolicyVersion=POLICY_VERSION,
         clockPolicyVersion=CLOCK_POLICY_VERSION, automaticClockSelfCheck=True,
         credentialBootstrapPolicyVersion=1,
+        accountRecoveryPolicyVersion=account_recovery.VERSION,
         readinessPolicyVersion=READINESS_VERSION,
         entryStatusPolicyVersion=ENTRY_STATUS_VERSION,
         entryAuditPolicyVersion=ENTRY_AUDIT_VERSION,

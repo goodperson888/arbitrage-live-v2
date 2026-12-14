@@ -13,6 +13,7 @@ from .common import Rejected, canonical, dec, digest, now_us, safe_error
 from .core import run_config_hash
 from .pricing import fresh, quote_budget
 from . import amounts
+from . import recovery
 from .transport import DisabledTransport, rejection_message
 
 UNRESOLVED = {"INTENT", "PREPARED", "SUBMITTING", "ACKNOWLEDGED", "PARTIAL", "UNKNOWN", "CANCEL_REQUESTED"}
@@ -308,6 +309,7 @@ class Engine:
             live_control.record(self.store, code, at_us=at_us)
 
     def sync_wallet(self):
+        self._require_account(self.store.read())
         epoch = self.store.read().get("walletEpoch", 0)
         wallet = self.transport.wallet()
         opens = self.transport.open_orders()
@@ -320,6 +322,8 @@ class Engine:
             known = {o.get("remoteId") for o in state["orders"].values()}
             external = [o for o in opens if o["remoteId"] not in known]
             state["wallet"] = dict(wallet, externalOrders=external)
+            if self._identity():
+                state["accountIdentity"] = self._identity()
             self.store.event(
                 "WALLET_RECONCILED",
                 balance=wallet["balance"],
@@ -347,35 +351,44 @@ class Engine:
                               if hasattr(type(self.transport), "metadata_status") else dict(status="unavailable"))
         return result
 
-    def _credential_guard(self, state, *, ignore_job=None):
+    def _credential_guard(self, state, *, ignore_job=None, identity=None):
         if self.live_enabled:
             raise Rejected("请先暂停实盘，再修改凭据")
         if any(key != ignore_job and not job.done() for key, job in self.jobs.items()):
             raise Rejected("账户任务正在进行，请稍后修改凭据")
-        if any(o["status"] in UNRESOLVED for o in state["orders"].values()) or any(
-            p["status"] == "OPEN" for p in state["positions"].values()
-        ):
-            raise Rejected("存在未决订单或未结算持仓，不能更换交易账户")
-        if state["wallet"].get("externalOrders"):
-            raise Rejected("平台仍有外部未结订单，请先处理并只读核对后再修改凭据")
         if not hasattr(type(self.transport), "configure_credentials"):
             raise Rejected("当前执行通道不支持本地凭据配置")
+        return recovery.require_same_account(state, identity)
 
-    def _credentials_changed(self, state, event):
-        state["wallet"] = dict(balance=None, allowance=None, atUs=0, status="等待只读核对", externalOrders=[])
-        self.store.event(event)
+    def _credentials_changed(self, state, event, identity=None):
+        external = state["wallet"].get("externalOrders", [])
+        state["accountIdentity"] = identity
+        self._invalidate_wallet(state)
+        state["wallet"] = dict(balance=None, allowance=None, atUs=0, status="等待只读核对", externalOrders=external)
+        self.store.event(event, accountContinuityVersion=recovery.VERSION)
+
+    def _identity(self, values=None):
+        return self.transport.account_identity(values) if hasattr(type(self.transport), "account_identity") else None
+
+    def _require_account(self, state):
+        if hasattr(type(self.transport), "credential_status"):
+            if not all(self.transport.credential_status().values()):
+                raise recovery.RecoveryError("credentials_missing", "尚未恢复原账户凭据，无法查询平台；请在设置中填写原私钥和原官网交易钱包，点击“仅恢复已有API”")
+            recovery.require_same_account(state, self._identity())
 
     def configure_credentials(self, values):
         if not isinstance(values, dict):
             raise Rejected("凭据请求无效")
         clear = values.get("clear") is True and set(values) == {"clear"}
         with self.lock, self.store.transaction() as state:
-            self._credential_guard(state)
+            identity = None if clear else self._identity(values)
+            restoring = self._credential_guard(state, identity=identity)
             if clear:
                 self.transport.clear_credentials()
             else:
                 self.transport.configure_credentials(values)
-            self._credentials_changed(state, "CREDENTIALS_CLEARED" if clear else "CREDENTIALS_CHANGED")
+            self._credentials_changed(state, "CREDENTIALS_CLEARED" if clear else
+                                      "CREDENTIALS_RESTORED" if restoring else "CREDENTIALS_CHANGED", identity)
             self.account_setup.status = dict(status="idle", message="本地凭据已更新；可单独核对余额或生成／恢复交易API")
             return self.transport.credential_status()
 
@@ -843,6 +856,7 @@ class Engine:
             job = {
                 "submit": self._submit,
                 "reconcile": self._reconcile,
+                "review_rejection": self._review_rejection,
                 "cancel": self._cancel,
                 "wallet": lambda _: self.sync_wallet(),
                 "prewarm": self._warm_market,
@@ -971,6 +985,7 @@ class Engine:
                 return
             self.core.require()
             order.update(status="SUBMITTING", prepared=prepared, updatedUs=now,
+                         accountIdentity=recovery.identity(prepared.get("maker"), prepared.get("signer")),
                          sendLiquidity=deepcopy(quote["liquidity"]),
                          sendRiskProjection=risk.project(state, state["instances"][order["instanceId"]],
                                                          now, order["budget"], order_id=key))
@@ -1070,6 +1085,11 @@ class Engine:
         current = self.store.read()["orders"].get(order_id)
         if not current:
             raise Rejected("订单不存在")
+        try:
+            self._require_account(self.store.read())
+        except Rejected as exc:
+            self._reconcile_note(order_id, "waiting", getattr(exc, "code", "account_mismatch"), str(exc))
+            raise
         report = None
         if remote_id:
             if current.get("remoteId") and current["remoteId"] != remote_id:
@@ -1101,16 +1121,99 @@ class Engine:
         if report is not None:
             self.apply_report(order_id, report)
         else:
+            self._reconcile_note(order_id, "queued", "queued", "已提交只读核对；请查看本订单核对进度")
             self.enqueue("reconcile", order_id)
+
+    def _reconcile_note(self, key, status, code, message):
+        with self.store.transaction() as state:
+            order = state["orders"][key]
+            previous = order.get("reconciliation", {})
+            now = self.clock()
+            note = dict(version=recovery.VERSION, status=status, code=code, message=message, atUs=now)
+            changed = previous.get("code") != code or previous.get("message") != message
+            event_us = previous.get("lastEventUs", 0)
+            emit = status != "running" and (changed or now - event_us >= 60000000)
+            note["lastEventUs"] = now if emit else event_us
+            order["reconciliation"] = note
+            if emit:
+                self.store.event("ORDER_RECONCILE_STATUS", orderId=key, **note)
 
     def _reconcile(self, key):
         order = self.store.read()["orders"][key]
         if order["status"] in {"REJECTED", "CANCELED", "FILLED", "PARTIAL_FILLED"}:
             return
-        result = self.transport.reconcile(order)
-        self.apply_report(key, result)
+        previous = order.get("reconciliation", {})
+        if previous.get("status") in {"waiting", "failed"} and 0 <= self.clock() - previous.get("atUs", 0) < 60000000:
+            return  # Manual reconcile first marks queued, bypassing this background cooldown.
+        try:
+            self._require_account(self.store.read())
+            if recovery.legacy_candidate(self.store.read(), order):
+                raise recovery.RecoveryError("legacy_review_required", "旧金额拒单缺少完整HTTP回执，不能自动解冻；恢复原账户后，使用“复核历史金额拒单”并核验平台无成交")
+            self._reconcile_note(key, "running", "querying", "正在只读查询平台订单与成交")
+            result = self.transport.reconcile(order)
+            self.apply_report(key, result)
+        except Exception as exc:
+            message = safe_error(exc)
+            self._reconcile_note(key, "waiting" if isinstance(exc, recovery.RecoveryError) else "failed",
+                                 getattr(exc, "code", "query_failed"), message)
+            return
+        current = self.store.read()["orders"][key]
+        done = current["status"] not in UNRESOLVED
+        self._reconcile_note(key, "complete" if done else "pending", "complete" if done else "pending",
+                             "订单及成交核对完成" if done else "平台回执尚未最终确认，继续冻结并自动核对")
+
+    def review_legacy_rejection(self, key, confirmation):
+        if confirmation != recovery.CONFIRMATION:
+            raise Rejected("请先核验平台订单和成交记录，并明确确认历史零成交；未查到本身不是零成交证据")
+        with self.lock:
+            state = self.store.read()
+            if self.live_enabled:
+                raise Rejected("请先暂停实盘，再复核历史拒单")
+            if not recovery.legacy_candidate(state, state["orders"].get(key, {})):
+                raise Rejected("该单不符合历史金额拒单复核条件；保留UNKNOWN并核验远端ID")
+            self._require_account(state)
+            if not hasattr(type(self.transport), "review_legacy_rejection"):
+                raise Rejected("当前通道不支持历史拒单复核，请使用完整安装包")
+            self._reconcile_note(key, "queued", "review_queued", "已提交历史金额拒单复核，完成前保持冻结")
+            self.enqueue("review_rejection", key)
+
+    def _review_rejection(self, key):
+        try:
+            with self.lock:
+                state = self.store.read()
+                self._require_account(state)
+                order = state["orders"][key]
+                candidate = recovery.legacy_candidate(state, order)
+                if self.live_enabled or not candidate:
+                    raise Rejected("复核条件已变化，保持原订单状态")
+                identity = self._identity()
+            self._reconcile_note(key, "running", "reviewing", "正在原账户只读检查同市场订单与成交冲突")
+            evidence = self.transport.review_legacy_rejection(deepcopy(order))
+            if (evidence.get("scanComplete") is not True or evidence.get("matchingOpenOrders") != 0
+                    or evidence.get("matchingTrades") != 0):
+                raise Rejected("只读复核证据不足或有冲突，保持冻结")
+            with self.lock, self.store.transaction() as state:
+                current = state["orders"][key]
+                self._require_account(state)
+                if self.live_enabled or identity != self._identity() or recovery.legacy_candidate(state, current) != candidate:
+                    raise Rejected("复核期间账户或订单证据变化，保持原订单状态")
+                old_reason = current["reason"]
+                current.update(status="REJECTED", reserve="0", updatedUs=self.clock(),
+                               rejectionCode="legacy_market_buy_minimum_reviewed",
+                               legacyRejectionReview=dict(candidate, accountConflictCheck=evidence,
+                                                          operatorConfirmed=True, originalReason=old_reason),
+                               reason="历史金额拒单：操作员确认平台无成交，同账户只读冲突检查通过；不计输赢，不推进档位")
+                self._clear_pending(state, current)
+                state["instances"][current["instanceId"]]["reason"] = current["reason"]
+                self._invalidate_wallet(state)
+                self.store.event("ORDER_LEGACY_REJECTION_REVIEWED", orderId=key,
+                                 evidence=current["legacyRejectionReview"], reserve="0", operatorConfirmed=True)
+            self._reconcile_note(key, "complete", "legacy_review_complete", "历史金额拒单复核完成；仅释放原冻结，不重发、不推进档位，仍为观察模式")
+        except Exception as exc:
+            self._reconcile_note(key, "failed", getattr(exc, "code", "review_failed"), safe_error(exc))
 
     def _cancel(self, key):
+        self._require_account(self.store.read())
         with self.store.transaction() as state:
             order = state["orders"].get(key)
             if not order or order["status"] not in UNRESOLVED:
@@ -1340,6 +1443,9 @@ class Engine:
         checks = self._execution_checks(state, inst, snap, now, budget=self._budget(inst) if inst else D(0))
         issues = readiness.failures(checks)
         status = readiness.summary(checks, state, inst, snap, now, live_enabled=self.live_enabled)
+        for order in state["orders"].values():
+            order["legacyReview"] = recovery.legacy_candidate(state, order)
+        credentials = self.transport.credential_status() if hasattr(type(self.transport), "credential_status") else {}
         return dict(
             version=__version__,
             network=self.network_settings.snapshot() if self.network_settings else None,
@@ -1377,6 +1483,7 @@ class Engine:
             if hasattr(type(self.transport), "credential_status")
             else {},
             accountSetup=self.account_setup.snapshot(),
+            accountRecovery=recovery.account_view(state, credentials),
             execution=self.execution_status(state, snap.get("market")),
             executionPolicy=liquidity_guard.policy(inst["config"] if inst else state["config"]),
             error=self.error,

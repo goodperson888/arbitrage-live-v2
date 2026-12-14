@@ -91,6 +91,8 @@ def smoke_test(executable, descriptor):
         raise RuntimeError("Frozen distribution is missing bounded entry audit evidence")
     if health.get("amountPolicyVersion") != 1 or health.get("principalAmountSelfCheck") is not True:
         raise RuntimeError("Frozen distribution is missing principal plus fee reserve checks")
+    if health.get("accountRecoveryPolicyVersion") != 1:
+        raise RuntimeError("Frozen distribution is missing same-account recovery")
     if health.get("liveControlPolicyVersion") != LIVE_CONTROL_VERSION:
         raise RuntimeError("Frozen distribution is missing persisted live stop evidence")
     if health.get("publicRecoveryPolicyVersion") != RECOVERY_VERSION:
@@ -241,6 +243,7 @@ def smoke_test(executable, descriptor):
         entryAuditPolicyVersion=ENTRY_AUDIT_VERSION,
         amountPolicyVersion=health["amountPolicyVersion"],
         principalAmountSelfCheck=health["principalAmountSelfCheck"],
+        accountRecoveryPolicyVersion=health["accountRecoveryPolicyVersion"],
         liveControlPolicyVersion=LIVE_CONTROL_VERSION,
     )
 

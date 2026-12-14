@@ -12,6 +12,56 @@ from arbitrage_live_v2.transport import VenueTransport
 from conftest import bundle
 
 
+def test_http_same_account_restore_and_explicit_legacy_review_preserve_step(env, monkeypatch):
+    from urllib.request import build_opener, ProxyHandler
+    from test_account_recovery import CREDS, Reader, pending
+    from arbitrage_live_v2.recovery import CONFIRMATION
+
+    key, instance, before, transport = pending(env)
+    reader = Reader()
+    monkeypatch.setattr(transport, "_reader", lambda: reader)
+    server = make_server(env.engine, port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    opener = build_opener(ProxyHandler({}))
+    def get():
+        with opener.open(base + "/api/state", timeout=3) as response:
+            return json.load(response)
+    token = get()["csrf"]
+    def post(path, value, csrf=True):
+        headers = {"Content-Type": "application/json"}
+        if csrf:
+            headers["X-CSRF-Token"] = token
+        with opener.open(Request(base + path, data=canonical(value), headers=headers), timeout=3) as response:
+            return json.load(response)
+    try:
+        assert get()["accountRecovery"]["needsCredentials"]
+        with pytest.raises(HTTPError) as error:
+            post("/api/orders/reconcile", dict(orderId=key))
+        assert error.value.code == 400
+        assert "尚未恢复原账户" in json.loads(error.value.read())["error"]
+        assert post("/api/credentials", CREDS)["ok"]
+        request = dict(orderId=key, confirmation=CONFIRMATION)
+        with pytest.raises(HTTPError) as error:
+            post("/api/orders/review-legacy-rejection", request, csrf=False)
+        assert error.value.code == 400
+        assert "会话已失效" in json.loads(error.value.read())["error"]
+        assert post("/api/orders/review-legacy-rejection", request)["result"]["queued"]
+        from conftest import drain
+        drain(env.engine)
+        state = get()
+        assert state["orders"][0]["status"] == "REJECTED" and state["reserve"] == "0"
+        assert not state["liveEnabled"] and env.transport.posts == 1
+        assert state["instances"][0]["account"]["step"] == before["step"]
+        assert env.store.read()["instances"][instance]["account"]["pending"] is None
+        assert "ORDER_LEGACY_REJECTION_REVIEWED" in {e["type"] for e in env.store.events(view="entry")}
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)
+
+
 def test_same_data_directory_cannot_run_two_writers(env):
     with pytest.raises(Rejected):
         Store(env.store.directory)

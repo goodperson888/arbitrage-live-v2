@@ -226,8 +226,9 @@ def test_timeout_recovery_advances_only_after_confirmed_fill_and_official_result
     crash_restart(e)
     unchanged(e, instance, before)
     # No ID / no remote evidence cannot prove that the timeout was a zero fill.
-    with pytest.raises(ValueError, match="unknown remote identity"):
-        e.engine._reconcile(key)
+    e.engine._reconcile(key)
+    note = e.store.read()["orders"][key]["reconciliation"]
+    assert note["status"] == "failed" and note["code"] == "query_failed"
     assert e.store.read()["orders"][key]["status"] == "UNKNOWN"
     o = e.store.read()["orders"][key]
     quantity = o["execution"]["shares"]

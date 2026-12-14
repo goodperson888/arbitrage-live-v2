@@ -41,14 +41,17 @@ class AccountSetup:
             raise Rejected("API凭据操作无效")
         engine = self.engine
         with engine.lock:
-            engine._credential_guard(engine.store.read())
+            values = engine.transport.bootstrap_values({k: data[k] for k in ("PRIVATE_KEY", "WALLET") if k in data})
+            identity = engine._identity(values)
+            restoring = engine._credential_guard(engine.store.read(), identity=identity)
+            if restoring and mode != "recover":
+                raise Rejected("存在未决订单或未结算持仓，请选择“仅恢复已有API”；只允许恢复原账户，不创建新API")
             if engine.network_settings and engine.network_settings.restart_required:
                 raise Rejected("代理配置已变更，请重启应用后再生成API凭据")
             if not hasattr(type(engine.transport), "bootstrap_credentials"):
                 raise Rejected("当前通道不支持生成API凭据，请使用完整安装包")
             require_sdk()
             _, generation = self.clock()
-            values = engine.transport.bootstrap_values({k: data[k] for k in ("PRIVATE_KEY", "WALLET") if k in data})
             transport = engine.transport
             with engine.store.transaction():
                 engine.store.event("CREDENTIAL_BOOTSTRAP_STARTED", mode=mode)
@@ -58,17 +61,19 @@ class AccountSetup:
                 try:
                     # The engine lock also ensures jobs[JOB] is installed before work starts.
                     with engine.lock:
-                        engine._credential_guard(engine.store.read(), ignore_job=JOB)
+                        engine._credential_guard(engine.store.read(), ignore_job=JOB, identity=identity)
                     def checked_clock():
                         return self.clock(generation)[0]
                     generated = transport.bootstrap_credentials(values, mode=mode, clock=checked_clock)
                     with engine.lock, engine.store.transaction() as state:
                         checked_clock()
-                        engine._credential_guard(state, ignore_job=JOB)
+                        engine._credential_guard(state, ignore_job=JOB, identity=identity)
                         if engine.transport is not transport:
                             raise BootstrapError("执行通道已变更，生成结果未应用")
+                        if engine._identity(generated) != identity:
+                            raise BootstrapError("生成结果与原账户不一致，原凭据未修改")
                         transport.configure_credentials(generated)
-                        engine._credentials_changed(state, "CREDENTIAL_BOOTSTRAP_SUCCEEDED")
+                        engine._credentials_changed(state, "CREDENTIAL_BOOTSTRAP_SUCCEEDED", identity)
                         self.status = dict(status="succeeded", message="交易API凭据已保存到本次进程，敏感输入已清空。请点击“只读核对余额”；尚未开启实盘。")
                 except Exception as exc:
                     # Provider errors can contain keys, response bodies and signed headers.

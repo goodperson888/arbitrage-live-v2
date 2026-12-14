@@ -184,6 +184,9 @@ def make_server(engine, *, host="127.0.0.1", port=8782):
                 elif path == "/api/orders/reconcile":
                     engine.reconcile(data.get("orderId"), data.get("remoteId"))
                     result = dict(queued=True)
+                elif path == "/api/orders/review-legacy-rejection":
+                    engine.review_legacy_rejection(data.get("orderId"), data.get("confirmation"))
+                    result = dict(queued=True)
                 elif path == "/api/orders/cancel":
                     if data.get("orderId") not in engine.store.read()["orders"]:
                         raise Rejected("订单不存在")

@@ -9,6 +9,7 @@ from decimal import Decimal as D, ROUND_FLOOR, ROUND_HALF_UP
 from .common import SECRET_KEYS, Rejected, dec, digest, now_us
 from .pricing import fee_per_share
 from .credential_bootstrap import FIELDS, bootstrap, require_sdk, validate_values
+from . import recovery
 
 
 def rejection_message(message):
@@ -27,17 +28,12 @@ def definite_amount_rejection(exc):
     if (not isinstance(exc, RequestRejectedError) or exc.status != 400
             or exc.code is not None or exc.restriction is not None):
         return None
-    if len(str(exc)) > 240:
-        return None
-    match = re.fullmatch(
-        r"invalid amount for a marketable BUY order \(\$(\d+(?:\.\d+)?)\), min size: (\d+(?:\.\d+)?)",
-        str(exc).strip(),
-    )
-    if not match or not D(match[1]) < D(match[2]) or D(match[2]) <= 0:
+    match = recovery.minimum_message(str(exc))
+    if not match:
         return None
     return dict(rejected=True, code="market_buy_minimum", message=rejection_message(str(exc)),
                 rejectionEvidence=dict(source="venue_http_400_amount_validation", httpStatus=400,
-                                       principal=match[1], minimumPrincipal=match[2]))
+                                       **match))
 
 
 class DisabledTransport:
@@ -85,6 +81,20 @@ class VenueTransport:
         self.close()
         self.environ.update(updates)
         return self.credential_status()
+
+    def account_identity(self, values=None):
+        """Derive a non-secret continuity fingerprint locally; performs no request."""
+        merged = {key: self.environ.get("ARB_V2_" + key, "") for key in self.CREDENTIALS}
+        if values is not None:
+            merged.update(validate_values(values))
+        if not merged["PRIVATE_KEY"] or not merged["WALLET"]:
+            return None
+        try:
+            from eth_account import Account
+            signer = Account.from_key(merged["PRIVATE_KEY"]).address
+        except Exception:
+            raise Rejected("无法核验签名账户，请使用完整安装包并核对本地私钥") from None
+        return recovery.identity(merged["WALLET"], signer)
 
     def bootstrap_values(self, values):
         if not isinstance(values, dict) or set(values) - {"PRIVATE_KEY", "WALLET"}:
@@ -292,7 +302,7 @@ class VenueTransport:
             # Empty open-order lists and 404s do not prove that the intent never filled.
             self.open_orders()
             list(client.list_account_trades(market=order["market"]["conditionId"]).iter_items())
-            raise Rejected("UNKNOWN 缺少远端订单ID；已查询订单和成交，需人工核验ID后关联；资金继续冻结")
+            raise recovery.RecoveryError("remote_id_required", "缺少远端订单ID；已查询订单和成交，空结果不能证明零成交。请关联平台已核验ID；历史金额拒单可使用专门复核入口，资金继续冻结")
         remote = client.get_order(order_id=order["remoteId"])
         if (
             str(remote.asset_id) != order["tokenId"]
@@ -335,6 +345,25 @@ class VenueTransport:
             fills=trades,
             originalQuantity=str(remote.original_size),
         )
+
+    def review_legacy_rejection(self, order):
+        """Negative lookup is only a conflict check, never zero-fill proof alone."""
+        client = self._reader()
+        from .trade_reconciliation import MAX_SCAN_ROWS
+        counts = dict(matchingOpenOrders=0, matchingTrades=0)
+        streams = (("matchingOpenOrders", client.list_open_orders().iter_items()),
+                   ("matchingTrades", client.list_account_trades(
+                       market=order["market"]["conditionId"], asset_id=order["tokenId"]).iter_items()))
+        for key, items in streams:
+            for index, row in enumerate(items):
+                if index >= MAX_SCAN_ROWS:
+                    raise recovery.RecoveryError("scan_incomplete", "只读复核超过安全扫描上限，保持冻结")
+                if str(row.market) == order["market"]["conditionId"] and str(row.asset_id) == order["tokenId"]:
+                    counts[key] += 1
+        if any(counts.values()):
+            raise recovery.RecoveryError("conflicting_activity", "同市场Token存在订单或成交，不能判定历史零成交；请核验具体远端ID，保持冻结")
+        return dict(version=recovery.VERSION, source="authenticated_account_conflict_scan",
+                    scanComplete=True, checkedUs=self.clock(), **counts)
 
     def cancel(self, order):
         if not order.get("remoteId"):
