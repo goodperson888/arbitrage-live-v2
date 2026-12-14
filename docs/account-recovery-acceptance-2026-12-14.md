@@ -34,3 +34,5 @@
 浏览器1280×900及390×844实际验证：页面提示恢复原账户，手工保存合成凭据后冻结仍为1U；明确确认历史拒单复核后，REJECTED、reserve=0、step=0、live=false，核对代码legacy_review_complete。没有页面横向溢出，控制台Errors/Warnings均为0。测试夹具原始模拟超时POST计数为1，复核新增POST=0；没有真实交易请求。浏览器和服务已关闭，临时账本已删除。截图位于`output/playwright/account-recovery-20261214/`。
 
 本次未操作用户实际旧订单，也不能仅凭截图保证它满足全部复核条件。用户需在新版应用填写原账户，并自行在平台确认历史订单/成交；有冲突时关联准确远端ID继续核对。无完整证据的旧UNKNOWN不会自动解除。Windows EXE检查与公开下载验收另行记录；软件回归不等于真实资金验收。
+
+Windows0.2.19已于本日手动构建发布，734 passed、1 skipped，EXE自检及公开固定下载逐一哈希通过；完整证据见[Windows发行验收](windows-0.2.19-acceptance-2026-12-14.md)。本段为发布后文档，构建标签未移动。
