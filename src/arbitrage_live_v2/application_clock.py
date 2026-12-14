@@ -19,6 +19,8 @@ class ApplicationClock:
         self.lock = threading.RLock()
         self.anchor_us = self.anchor_ns = None
         self.generation = 0
+        self.anchor_evidence = {}
+        self.sample_id = 0
         self.sample_ns = None
 
     def _now(self, mono):
@@ -48,6 +50,12 @@ class ApplicationClock:
                     applied = self._now(mono) - wall
                     bound = max(abs(lower-applied), abs(upper-applied))
                     if self.anchor_us is None or bound > TOLERANCE_US or mono < self.anchor_ns:
+                        self.anchor_evidence = dict(
+                            anchorDeltaUs=value['estimatedOffsetUs'] - applied,
+                            anchorReason='initial' if self.anchor_us is None else
+                            'rollback' if mono < self.anchor_ns else 'correction',
+                            previousBoundUs=bound,
+                        )
                         applied = value["estimatedOffsetUs"]
                         self.anchor_us, self.anchor_ns = wall + applied, mono
                         self.generation += 1
@@ -56,6 +64,8 @@ class ApplicationClock:
             if reason != "ok":
                 value.update(status="unreliable", reason=reason, detail=REASONS[reason])
             self.sample_ns = mono
+            self.sample_id += 1
+            value.update(self.anchor_evidence, sampleId=self.sample_id)
             value.update(atUs=self._now(mono), localAtUs=wall, generation=self.generation,
                          applied=self.anchor_us is not None, clockBasis="calibrated-utc" if self.anchor_us is not None else "local-unverified",
                          compensationUs=self._now(mono)-wall)

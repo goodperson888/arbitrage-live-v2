@@ -74,7 +74,10 @@ def integer_fields(value, fields):
 def clock_view(value):
     result = integer_fields(value, ("atUs", "uncertaintyUs", "toleranceUs", "offsetLowerUs", "offsetUpperUs",
                                     "estimatedOffsetUs", "measurementUncertaintyUs", "policyVersion", "generation",
-                                    "localAtUs", "localErrorBoundUs", "compensationUs"))
+                                    "localAtUs", "localErrorBoundUs", "compensationUs", "sampleId",
+                                    "anchorDeltaUs", "previousBoundUs"))
+    if value.get('anchorReason') in {'initial', 'rollback', 'correction'}:
+        result['anchorReason'] = value['anchorReason']
     result["status"] = value.get("status") if value.get("status") in {"synced", "skewed", "unreliable", "unsynced", "expired"} else "unsynced"
     result["reason"] = value.get("reason") if value.get("reason") in REASONS else "unavailable"
     result["applied"] = value.get("applied") is True
@@ -93,6 +96,19 @@ def clock_view(value):
             item["cache"]["cacheStatus"] = cache["cacheStatus"]
         item["cache"]["noStore"] = cache.get("noStore") is True
         result["samples"].append(item)
+    return result
+
+
+def clock_events(store):
+    kinds = ('LIVE_CLOCK_SUSPENDED', 'LIVE_CLOCK_RESUMED', 'APPLICATION_CLOCK_ANCHORED')
+    result = []
+    for event in store.control_events(kinds, limit=12):
+        info = event['details']
+        row = integer_fields(info, ('generation', 'previousGeneration', 'anchorDeltaUs', 'uncertaintyUs',
+                                    'previousBoundUs', 'samples', 'sinceUs'))
+        if info.get('anchorReason') in {'initial', 'rollback', 'correction'}:
+            row['anchorReason'] = info['anchorReason']
+        result.append(dict(row, atUs=event['atUs'], type=event['type']))
     return result
 
 
@@ -156,6 +172,7 @@ def report(engine):
                 localUtcOffsetMinutes=int(datetime.now().astimezone().utcoffset().total_seconds() // 60),
                 system=dict(os=platform.system(), release=platform.release(), machine=platform.machine()),
                 runtime=runtime, connection=connection, clock=clock_view(clock),
+                clockTransitions=clock_events(engine.store),
                 clockHistory=[clock_view(v) for v in clock.get("history", [])[-12:]],
                 publicFeedPolicyVersion=HEALTH_POLICY_VERSION,
                 publicConnectionTest=connection_test,
@@ -166,6 +183,6 @@ def report(engine):
                 execution=engine.execution_status(market=snap.get("market")),
                 channels=channels, bookTiming=books, bookFreshnessPolicyVersion=POLICY_VERSION,
                 liveEnabled=engine.live_enabled is True,
-                liveControl=live_control_snapshot(engine.store, engine.live_enabled),
+                liveControl=live_control_snapshot(engine.store, engine.live_enabled, getattr(engine, "clock_hold", None)),
                 entryDecision=entry_report(engine.store),
                 scope="public-feed-anonymous-entry-checks-execution-timing-and-stop-codes; excludes credentials, wallet, order-identities, positions, paths and raw audit payloads")

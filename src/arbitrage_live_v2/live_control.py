@@ -1,13 +1,14 @@
 """Persisted stop evidence and strictly allowlisted public explanations."""
 
-VERSION = 1
+VERSION = 2
 MESSAGES = {
     "user_pause": "用户暂停实盘，已有订单和持仓继续核对",
     "public_reconnect": "用户重连公共行情，程序回到观察模式",
     "network_saved": "代理配置已保存，重启生效；程序回到观察模式",
     "process_exit": "程序退出时停止新增交易，重启后保持观察",
     "strategy_switch": "策略实例已切换，须重新核对并明确开启实盘",
-    "clock_reanchored": "应用时间基准重新锚定，为避免重复或错时下单已回到观察",
+    "clock_reanchored": "应用时间基准变化，已停止实盘。请核对时间和未决订单后手动开启",
+    "recovery_risk": "校时恢复复核未通过资金或风控检查，已停止实盘。请查看资金计划与硬限额",
     "core_unavailable": "共享策略核心校验失败，已停止新增交易",
     "strategy_stopped": "策略实例已停止，请核对实例停止原因与轮次",
     "execution_error": "订单执行任务异常，已停止新增交易并保留订单核对",
@@ -43,7 +44,7 @@ def record(store, code, *, at_us=None):
     store.event("LIVE_STOPPED", at_us=at_us, code=code, policyVersion=VERSION)
 
 
-def snapshot(store, enabled):
+def snapshot(store, enabled, hold=None):
     events = store.control_events(CONTROL_KINDS, limit=100)
     last_enable = next((e for e in events if e["type"] == "LIVE_ENABLED"), None)
     started = next((e for e in events if e["type"] == "PROCESS_STARTED"), None)
@@ -78,5 +79,6 @@ def snapshot(store, enabled):
         else:
             current = dict(code="unknown", message=MESSAGES["unknown"], evidence="unavailable")
     return dict(version=VERSION, enabled=bool(enabled), current=current, lastStop=stop,
+                clockHold=hold.view() if enabled and hold else None,
                 lastEnabledUs=last_enable["atUs"] if last_enable else None,
                 processStartedUs=started["atUs"] if started else None)

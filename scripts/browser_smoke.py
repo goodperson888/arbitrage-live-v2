@@ -88,7 +88,9 @@ async def _check(address, websocket_url, downloads, version):
             if (len(body) < 1000 or value != json.loads(preview) or value["application"] != "arbitrage-live-v2"
                     or value["version"] != version or value["liveEnabled"]):
                 raise RuntimeError("Browser downloaded an empty or inconsistent diagnostic report")
-            if (value.get("publicRecovery", {}).get("version") != 2 or value.get("bookFreshnessPolicyVersion") != 2
+            if (value.get("liveControl", {}).get("version") != 2 or "clockTransitions" not in value
+                    or not await evaluate("document.getElementById('mode').dataset.phase==='observe'")
+                    or value.get("publicRecovery", {}).get("version") != 2 or value.get("bookFreshnessPolicyVersion") != 2
                     or any("lastMinute" not in value["bookTiming"][side] for side in ("UP", "DOWN"))
                     or not await evaluate("document.getElementById('book-minute').textContent.includes('快照')")):
                 raise RuntimeError("Browser diagnostic report is missing public recovery evidence")

@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from decimal import Decimal as D
 from uuid import uuid4
 
-from . import __version__, accounting, capital, risk, order_rules, readiness, liquidity_guard, execution_retry, entry_status, live_control, entry_audit
+from . import __version__, accounting, capital, risk, order_rules, readiness, liquidity_guard, execution_retry, entry_status, live_control, entry_audit, clock_recovery
 from .audit import ACCOUNT_FIELDS, decision_evidence, decision_id, evidence_copy, link, snapshot_evidence
 from .common import Rejected, canonical, dec, digest, now_us, safe_error
 from .core import run_config_hash
@@ -83,6 +83,7 @@ class Engine:
         self.allow_live, self.clock = allow_live, clock or getattr(feed, "now_us", now_us)
         self.store.clock = lambda: self.clock()
         self._clock_generation = None
+        self.clock_hold = None
         self.live_enabled = False  # Never persisted; restart cannot silently re-enable trading.
         self.network_settings = None
         self.session = uuid4().hex
@@ -291,6 +292,7 @@ class Engine:
         was_enabled = self.live_enabled
         self.live_enabled = False
         with self.store.transaction() as state:
+            self.clock_hold = None
             if was_enabled:
                 live_control.record(self.store, live_control.pause_code(reason))
             self._cancel_retries(state, reason)
@@ -305,6 +307,7 @@ class Engine:
         # All callers already hold the transition's Store transaction.
         was_enabled = self.live_enabled
         self.live_enabled = False
+        self.clock_hold = None
         if was_enabled:
             live_control.record(self.store, code, at_us=at_us)
 
@@ -413,6 +416,8 @@ class Engine:
             if inst["account"]["failureStopped"]:
                 raise Rejected("11档失败停止，不能继续此实例")
             inst["account"]["stopped"] = False
+            if self._clock_generation is None:
+                self._clock_generation = snap['feed']['timeSync'].get('generation') or None
             self.live_enabled = True
             self.store.event(
                 "LIVE_ENABLED", instanceId=inst["id"], configHash=inst["configHash"], session=self.session
@@ -432,7 +437,7 @@ class Engine:
             (dec(p["cost"]) for p in state["positions"].values() if p["status"] == "OPEN"), D(0)
         )
 
-    def _execution_checks(self, state, inst, snap, now, *, budget, order_id=None):
+    def _execution_checks(self, state, inst, snap, now, *, budget, order_id=None, resuming=False):
         core_status = self.core.status
         data_status = dict(ready=False, message="共享核心或策略尚未就绪")
         preview = []
@@ -465,7 +470,54 @@ class Engine:
             error=self.error, basisGeneration=basis.generation if basis else None,
             data=data_status, preview=preview,
         )
-        return readiness.checks(state, inst, snap, now, budget=risk_budget, context=context, order_id=order_id)
+        checks = readiness.checks(state, inst, snap, now, budget=risk_budget, context=context, order_id=order_id)
+        hold = self.clock_hold
+        if hold and not resuming:
+            checks.insert(0, dict(id='clock_hold', label='校时恢复复核', passed=False, message=hold.reason,
+                                  action='保持挂起，复核通过后自动继续。可随时手动暂停', target='settings'))
+        return checks
+
+    def _suspend_clock(self, state, sync, now):
+        self.clock_hold = clock_recovery.Hold(now, sync.get('generation', 0))
+        self._invalidate_wallet(state)
+        self._cancel_retries(state, '校时挂起，原机会不重试')
+        for order in state['orders'].values():
+            if order['status'] in {'INTENT', 'PREPARED'}:
+                self._reject_send(state, order, 'SEND_GATE_REJECTED', ['校时挂起，未发送的旧意图已撤销'])
+        self.store.event('LIVE_CLOCK_SUSPENDED', at_us=now, generation=self.clock_hold.generation,
+                         anchorDeltaUs=sync.get('anchorDeltaUs'), uncertaintyUs=sync.get('uncertaintyUs'))
+
+    def _review_clock(self, state, inst, snap, now):
+        hold = self.clock_hold
+        if not hold or not self.live_enabled:
+            return
+        sync = snap['feed']['timeSync']
+        if any(o['status'] == 'UNKNOWN' for o in state['orders'].values()):
+            self._disable_live('unknown_order', at_us=now)
+            return
+        if inst['account']['stopped'] or inst['account']['failureStopped']:
+            self._disable_live('strategy_stopped', at_us=now)
+            return
+        if not hold.observe(sync, now, inst['config']) or not hold.market_ready(snap, now):
+            return
+        if state['wallet']['atUs'] < hold.first_at:
+            hold.reason = '等待校时后的余额、授权和外部挂单复核'
+            return
+        checks = self._execution_checks(state, inst, snap, now, budget=self._budget(inst), resuming=True)
+        failed = [c['id'] for c in checks if not c['passed'] and not c.get('entryOnly')]
+        if failed:
+            if 'risk' in failed and not {'wallet', 'orders', 'fee'} & set(failed):
+                self._disable_live('recovery_risk', at_us=now)
+                return
+            hold.reason = '等待复核通过的项目有' + '、'.join(c['label'] for c in checks if c['id'] in failed)
+            return
+        if inst['account'].get('pending'):
+            hold.reason = '等待未决意图核对完成'
+            return
+        if self.live_enabled and self.clock_hold is hold:
+            self.store.event('LIVE_CLOCK_RESUMED', at_us=now, generation=hold.generation,
+                             sinceUs=hold.since, samples=hold.count)
+            self.clock_hold = None
 
     def _gates(self, state, inst, snap, now, *, budget, order_id=None):
         return readiness.failures(self._execution_checks(state, inst, snap, now, budget=budget, order_id=order_id))
@@ -512,12 +564,15 @@ class Engine:
         dispatch = []
         with self.lock, self.store.transaction() as state:
             self._settle(state, snap.get("labels", {}), now)
-            generation = snap["feed"].get("timeSync", {}).get("generation", 0)
+            sync = snap['feed'].get('timeSync', {})
+            generation = sync.get('generation', 0)
             if generation and generation != self._clock_generation:
                 self._cancel_retries(state, "时间基准已更新，原机会不重试")
                 previous = self._clock_generation
                 self._clock_generation = generation
-                state["probes"], state["trail"] = {}, []
+                state['trail'] = []
+                if previous is None:
+                    state['probes'] = {}
                 state["grid"] = None
                 # A different UTC anchor is not an elapsed market/data gap.
                 # Do not let the numerical clock correction reset a money cycle.
@@ -525,14 +580,25 @@ class Engine:
                 state.pop("staleSinceUs", None)
                 state.pop("staleEvidence", None)
                 state.pop("staleLastEvidence", None)
-                if previous is not None:
-                    self._disable_live("clock_reanchored", at_us=now)
+                if previous is not None and self.live_enabled:
+                    if clock_recovery.normal_correction(sync, previous):
+                        self._suspend_clock(state, sync, now)
+                    else:
+                        self._disable_live('clock_reanchored', at_us=now)
                 self.store.event("APPLICATION_CLOCK_ANCHORED", at_us=now, generation=generation,
-                                 previousGeneration=previous, returnedToObserve=previous is not None,
+                                 previousGeneration=previous, returnedToObserve=previous is not None and not self.live_enabled,
+                                 anchorDeltaUs=sync.get('anchorDeltaUs'), anchorReason=sync.get('anchorReason'),
+                                 previousBoundUs=sync.get('previousBoundUs'),
                                  stopEvidenceVersion=live_control.VERSION,
                                  clockBasis="calibrated-utc", policyVersion=2,
                                  compensationUs=snap["feed"]["timeSync"].get("compensationUs"),
                                  uncertaintyUs=snap["feed"]["timeSync"].get("uncertaintyUs"))
+            if self.live_enabled and state['active']:
+                active = self._active(state)
+                if sync.get('reason') == 'offset_limit' or (self._clock_generation and not generation):
+                    self._disable_live('clock_reanchored', at_us=now)
+                elif not self.clock_hold and not clock_recovery.reliable(sync, now, active['config']):
+                    self._suspend_clock(state, sync, now)
             try:
                 self.core.require()
             except Rejected as exc:
@@ -583,6 +649,9 @@ class Engine:
             if not state["active"]:
                 return
             inst = self._active(state)
+            suspended = self.clock_hold is not None
+            if suspended:
+                self._review_clock(state, inst, snap, now)
             if state["halted"]:
                 inst["reason"] = state["halted"]
                 self._record_decision(state, inst, snap, now)
@@ -615,6 +684,11 @@ class Engine:
                 )
                 if result:
                     self.store.event("PROBE_SEEN", at_us=now, instanceId=inst["id"], **result)
+            if suspended:
+                inst['reason'] = (self.clock_hold.reason if self.clock_hold else
+                                  '校时复核通过，等待新机会' if self.live_enabled else '已停止实盘，请查看启停记录')
+                self._record_decision(state, inst, snap, now)
+                return
             live = self.live_enabled
             account = inst["account"] if live else inst["observer"]
             attempted_before = len(account["attempted"])
@@ -1042,7 +1116,8 @@ class Engine:
                 self._clear_pending(state, order)
                 inst = state["instances"][order["instanceId"]]
                 inst["reason"] = reason
-                if self.live_enabled and state["active"] == inst["id"] and order["session"] == self.session:
+                if (self.live_enabled and not self.clock_hold and state['active'] == inst['id']
+                        and order['session'] == self.session and order.get('clockGeneration', 0) == (self._clock_generation or 0)):
                     retry, stopped = execution_retry.schedule(order, inst, self.clock(), self.session)
                     if retry:
                         inst["executionRetry"] = retry
@@ -1451,7 +1526,7 @@ class Engine:
             network=self.network_settings.snapshot() if self.network_settings else None,
             session=self.session,
             liveEnabled=self.live_enabled,
-            liveControl=live_control.snapshot(self.store, self.live_enabled),
+            liveControl=live_control.snapshot(self.store, self.live_enabled, self.clock_hold),
             liveAllowed=self.allow_live,
             transport="official" if self.transport.real else "disabled",
             core=self.core.status,
