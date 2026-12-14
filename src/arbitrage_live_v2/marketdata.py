@@ -10,6 +10,7 @@ from copy import deepcopy
 from .common import Rejected, dec
 from .application_clock import ApplicationClock
 from .book_freshness import REASONS as BOOK_REASONS, VERIFY_INTERVAL_SECONDS, decision_book, snapshot_proof
+from .book_metrics import BookMinute, public_minute
 from .network import connection_error
 from .feed_health import connectivity, failure_info
 from .feed_recovery import CHECK_SECONDS, PublicRecovery, VERSION as RECOVERY_VERSION, public_view
@@ -21,6 +22,12 @@ ROUND = 5 * MINUTE
 CLOB = "https://clob.polymarket.com"
 GAMMA = "https://gamma-api.polymarket.com"
 BINANCE = "https://api.binance.com"
+
+
+def _tick_conflict(tick, source, tick_size):
+    if not tick:
+        return False
+    return source < tick[0] or (source == tick[0] and tick_size is not None and dec(tick_size) != tick[1])
 
 
 class Features:
@@ -155,12 +162,19 @@ class Feed:
         self.reconnect_requests = 0
         self.last_reconnect_us = 0
         self.recovery = PublicRecovery()
+        self.tick_events = {}
+        self.minutes = {side: BookMinute() for side in ('UP', 'DOWN')}
+        self.minute_view = {}
+
+    def _clear_books(self):
+        self.books, self.book_revisions, self.book_checks = {}, {}, {}
+        self.diagnostic_bids, self.tick_events = {}, {}
+        self.recovery.lag.clear()
 
     def _reset_public_evidence(self):
         """Called under lock; retain features, time basis and all durable state."""
         self.market, self.books, self.spot, self.opens, self.fee = None, {}, None, {}, None
-        self.diagnostic_bids = {}
-        self.book_revisions, self.book_checks = {}, {}
+        self._clear_books()
         self.clock.update(status="unsynced", reason="unavailable", atUs=self.now_us(),
                           detail="公共连接重建中，等待新的校时、市场与完整行情证据")
 
@@ -215,6 +229,7 @@ class Feed:
                         opens=self.opens,
                         status="network" if self.running else "offline",
                         bookVerification=self.book_checks,
+                        bookMinute=self.minute_view,
                         connectivity=connectivity(health, clock, online=self.running),
                         publicReconnect=dict(requests=self.reconnect_requests, requestedUs=self.last_reconnect_us),
                         publicRecovery=public_view(self.recovery.snapshot()),
@@ -251,22 +266,37 @@ class Feed:
             for event in items:
                 kind = event.get("event_type")
                 if kind == "tick_size_change":
-                    for side, book in self.books.items():
-                        if (book.get("tokenId") == str(event.get("asset_id"))
-                                and int(event.get("timestamp", 0)) * 1000 >= book["sourceUs"]):
-                            book["tickSize"] = str(dec(event["new_tick_size"]))
+                    source = int(event.get('timestamp', 0)) * 1000
+                    for side, token in self.market['tokenByOutcome'].items():
+                        book = self.books.get(side)
+                        if token != str(event.get('asset_id')) or source < max(
+                                (book or {}).get('sourceUs', 0), self.tick_events.get(side, (0,))[0]):
+                            continue
+                        tick = dec(event['new_tick_size'], minimum='0.0001', maximum='0.1')
+                        self.tick_events[side] = (source, tick)
+                        if book:
+                            book['tickSize'] = str(tick)
                             book.pop("verification", None)
-                            self.book_revisions[side] = self.book_revisions.get(side, 0) + 1
+                        self.book_revisions[side] = self.book_revisions.get(side, 0) + 1
                     continue
                 if kind not in {"book", "price_change"}:
                     continue
                 source = int(event.get("timestamp", 0)) * 1000
                 changes = event.get("price_changes", []) if kind == "price_change" else [event]
+                measured = set()
                 for change in changes:
                     token = str(change.get("asset_id"))
                     outcome = next((s for s, t in self.market["tokenByOutcome"].items() if t == token), None)
                     if not outcome:
                         continue
+                    if (kind == 'price_change' and change.get('side') == 'SELL' and outcome not in measured
+                            and source > 0 and receipt_kind == 'market_stream'):
+                        measured.add(outcome)
+                        if self.clock.get('status') == 'synced' and received >= source:
+                            self.minutes[outcome].delta(received - source)
+                            self.recovery.observe_delta(outcome, source, received - source)
+                        else:
+                            self.recovery.lag.pop(outcome, None)
                     # This independent view never refreshes asks or their verification.
                     old_bid = self.diagnostic_bids.get(outcome)
                     if (kind == 'book' or change.get('side') == 'BUY') and (not old_bid or source >= old_bid['sourceUs']):
@@ -286,6 +316,9 @@ class Feed:
                                 tokenId=token, sourceUs=source, receivedUs=received)
                     old = self.books.get(outcome)
                     if old and source < old["sourceUs"]:
+                        continue
+                    tick = self.tick_events.get(outcome)
+                    if kind == 'book' and _tick_conflict(tick, source, event.get('tick_size')):
                         continue
                     if kind == "book":
                         asks = {str(dec(v["price"])): str(dec(v["size"], minimum=0)) for v in event["asks"]}
@@ -308,7 +341,8 @@ class Feed:
                         clockUncertaintyUs=self.clock["uncertaintyUs"],
                         tokenId=token,
                         minOrderSize=event.get("min_order_size", (old or {}).get("minOrderSize")),
-                        tickSize=event.get("tick_size", (old or {}).get("tickSize")),
+                        tickSize=(event.get('tick_size') if kind == 'book' else None)
+                                 or (old or {}).get('tickSize') or (str(tick[1]) if tick else None),
                         receiptKind=receipt_kind,
                     )
                     self.book_revisions[outcome] = self.book_revisions.get(outcome, 0) + 1
@@ -339,7 +373,7 @@ class Feed:
                              error=connection_error(exc, self.proxy), nextRetryUs=self.now_us() + delay * 1_000_000)
                 with self.lock:
                     if name == "polymarket_book":
-                        self.books, self.book_checks = {}, {}
+                        self._clear_books()
                 try:
                     await asyncio.wait_for(self.stop_event.wait(), timeout=delay)
                 except asyncio.TimeoutError:
@@ -358,8 +392,7 @@ class Feed:
             clock = self.time_basis.calibrate(measurement)
             if clock["generation"] != previous:
                 self.market, self.books, self.spot, self.opens, self.fee = None, {}, None, {}, None
-                self.diagnostic_bids = {}
-                self.book_revisions, self.book_checks = {}, {}
+                self._clear_books()
                 self.features = Features(self.core) if not self.core.error else None
             clock["history"] = (self.clock.get("history", []) + [deepcopy(clock)])[-12:]
             self.clock = clock
@@ -477,8 +510,7 @@ class Feed:
             if generation != self.time_basis.generation:
                 return
             self.market, self.books, self.fee = market, {}, fee
-            self.diagnostic_bids = {}
-            self.book_revisions, self.book_checks = {}, {}
+            self._clear_books()
             self._health("polymarket_fee", "ready", success=True, phase="fee_metadata")
         url = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
         self._phase("polymarket_book", "stream_connect")
@@ -516,7 +548,7 @@ class Feed:
                     worker.cancel()
                 await asyncio.gather(*workers, return_exceptions=True)
                 with self.lock:
-                    self.books, self.book_checks = {}, {}
+                    self._clear_books()
 
     async def _refresh_book(self, market, side):
         token = market["tokenByOutcome"][side]
@@ -528,6 +560,13 @@ class Feed:
             if old and 0 <= self.now_us() - old["sourceUs"] < 750000 and 0 <= self.now_us() - old["receivedUs"] < 750000 and self.now_us() - confirmed < 15000000:
                 return  # A genuinely new source event already supplies evidence.
             revision = self.book_revisions.get(side, 0)
+            tick_event = self.tick_events.get(side)
+            generation = self.time_basis.generation, self.recovery.generation
+
+        def active():
+            return (self.market is market and not self.stop_event.is_set()
+                    and generation == (self.time_basis.generation, self.recovery.generation))
+
         before, mono = self.now_us(), time.monotonic_ns()
         try:
             response = await asyncio.wait_for(self.http.get(CLOB + "/book", params=dict(token_id=token),
@@ -536,37 +575,53 @@ class Feed:
             response.raise_for_status()
             raw = response.json()
             with self.lock:
-                if self.market is not market:
+                if not active():
                     return
                 self.recovery.observe("book_snapshot_" + side.lower(), success=True)
                 proof = snapshot_proof(raw, response.headers, market=market, token=token,
                                        before_us=before, after_us=after, elapsed_us=elapsed, clock=self.time_basis.view(self.clock, at_us=after))
-                if self.market is not market or self.stop_event.is_set():
-                    return
                 current = self.books.get(side)
-                if (self.book_revisions.get(side, 0) != revision
-                        or current and proof["rawSourceUs"] < current["sourceUs"]):
-                    # Supersession is expected with parallel HTTP/WS delivery.
-                    # Retain the newer stream; never renew its evidence here.
+                source = proof['rawSourceUs']
+                stream = (current or {}).get('sourceUs', 0)
+                tick = self.tick_events.get(side)
+                concurrent = self.book_revisions.get(side, 0) != revision
+                reason = None
+                # Arrival order is not version order. A delayed delta during GET
+                # must not veto a strictly newer, independently verified book.
+                if tick != tick_event or _tick_conflict(tick, source, proof['tickSize']):
+                    reason = 'tick_changed'
+                elif source < stream:
+                    reason = 'newer_stream'
+                # When a delta mutates the base at the very same millisecond,
+                # don't use an already old raw version as a quiet-book renewal.
+                elif concurrent and (source == stream or (old and stream == old['sourceUs']
+                                                          and after - source > 2_000_000)):
+                    reason = 'concurrent_version'
+                if reason:
+                    self.minutes[side].check(reason)
                     self.book_checks[side] = dict(status="superseded", atUs=after,
                         lastConfirmedUs=self.book_checks.get(side, {}).get("lastConfirmedUs", 0), rttUs=elapsed,
-                        reasonCode="newer_stream", snapshotSourceUs=proof["rawSourceUs"],
-                        streamSourceUs=(current or {}).get("sourceUs", 0),
-                        versionLagUs=max(0, (current or {}).get("sourceUs", 0)-proof["rawSourceUs"]))
+                        reasonCode=reason, reason=BOOK_REASONS[reason], snapshotSourceUs=source,
+                        streamSourceUs=stream, versionLagUs=max(0, stream-source))
                     return
                 self.book_event(dict(raw, event_type="book"), after, receipt_kind="clob_rest_snapshot")
+                if self.books.get(side) is current:
+                    raise Rejected('未安装完整快照')
                 self.books[side]["verification"] = proof
-                self.book_checks[side] = dict(status="confirmed", atUs=after, lastConfirmedUs=after, rttUs=elapsed)
+                self.minutes[side].check()
+                self.book_checks[side] = dict(status="confirmed", atUs=after, lastConfirmedUs=after,
+                                              rttUs=elapsed, snapshotSourceUs=source, streamSourceUs=stream)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             with self.lock:
-                if self.market is market:
+                if active():
                     self.recovery.observe("book_snapshot_" + side.lower(), failure=failure_info(exc))
                     confirmed = self.book_checks.get(side, {}).get("lastConfirmedUs", 0)
                     code = getattr(exc, "reason_code", "shape" if isinstance(exc, (Rejected, ValueError, KeyError, TypeError)) else "request")
                     message = BOOK_REASONS.get(code, BOOK_REASONS["shape"]) if isinstance(exc, (Rejected, ValueError, KeyError, TypeError)) else connection_error(exc, self.proxy)
                     timing = exc.timing if hasattr(exc, "timing") else {}
+                    self.minutes[side].check(code)
                     self.book_checks[side] = dict(status="blocked", atUs=self.now_us(), lastConfirmedUs=confirmed,
                                                  reasonCode=code, error=message, **timing)
 
@@ -615,6 +670,23 @@ class Feed:
         self._health("polymarket_settlement", "ready" if checked else "idle", success=checked, phase="waiting")
         await asyncio.sleep(5)
 
+    def _valid_books(self, now, clock):
+        in_market = self.market and self.market['startUs'] <= now < self.market['endUs']
+        return {side: bool(in_market and clock['status'] == 'synced' and self.books.get(side)
+                           and fresh(decision_book(dict(self.books[side], clockUncertaintyUs=clock['uncertaintyUs'])), now))
+                for side in ('UP', 'DOWN')}
+
+    def _sample_books(self):
+        now = self.now_us()
+        clock = self.time_basis.view(self.clock, at_us=now)
+        valid = self._valid_books(now, clock)
+        for side, minute in self.minutes.items():
+            minute.sample(valid[side])
+            self.minute_view[side] = public_minute(minute.snapshot())
+        if clock['status'] != 'synced' or not self.market or not self.market['startUs'] <= now < self.market['endUs']:
+            self.recovery.lag.clear()
+        return [side for side, ready in valid.items() if not ready]
+
     def _recovery_evidence_ready(self):
         """Public transport recovery only; all trading gates still apply."""
         now = self.now_us()
@@ -623,7 +695,7 @@ class Feed:
                     and self.market["startUs"] <= now < self.market["endUs"]
                     and self.fee and 0 <= now - self.fee["atUs"] <= 30_000_000
                     and self.spot and fresh(self.spot, now)
-                    and all(self.books.get(side) and fresh(self.books[side], now) for side in ("UP", "DOWN")))
+                    and all(self._valid_books(now, clock).values()))
 
     def _flush_recovery_events(self):
         with self.lock:
@@ -643,7 +715,7 @@ class Feed:
                 if (self.recovery.active and self.recovery.active["result"] == "verifying"
                         and self._recovery_evidence_ready()):
                     self.recovery.recovered(self.now_us())
-                reason = self.recovery.due()
+                reason = self.recovery.due(self._sample_books())
                 if reason:
                     self.recovery.begin("automatic", reason, self.now_us())
                     self._reset_public_evidence()

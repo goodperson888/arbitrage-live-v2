@@ -106,7 +106,19 @@ function renderRecovery(){
     if(item.finishedUs)kv(row,'结束 / 持续时间',`${time(item.finishedUs)} / ${(item.durationMs/1000).toFixed(1)} 秒`);history.append(row);
   }
 }
+function renderBookMinute(){
+  const box=$('#book-minute');box.replaceChildren();
+  for(const side of ['UP','DOWN']){
+    const m=state.feed.bookMinute?.[side]||{},row=el('div',undefined,'network-channel');
+    kv(row,`${side} 盘口有效率`,m.samples?`${(100*m.valid/m.samples).toFixed(1)}%（${m.valid}/${m.samples} 次）`:'等待采样');
+    kv(row,'卖盘推送延迟 · 最近 / 最高',m.deltas?`${Math.round(m.lastDelayUs/1000)} / ${Math.round(m.maxDelayUs/1000)} ms（${m.deltas} 次）`:'暂无可测增量');
+    kv(row,'完整快照 · 采纳 / 未采纳',`${m.accepted||0} / ${m.rejected||0} 次`);
+    for(const [code,count] of Object.entries(m.reasons||{}))kv(row,`未采纳 ${count} 次`,m.reasonLabels?.[code]||code);
+    box.append(row);
+  }
+}
 function renderFeed(){
+  renderBookMinute();
   const p=$('#feed-status');p.replaceChildren();const sync=state.feed.timeSync;$('#reconnect-public').disabled=state.feed.status==='offline'||Boolean(state.network?.restartRequired);
   kv(p,'应用自动校时（不修改系统时间）',({synced:sync.applied?'已自动补偿':'误差在上限内',expired:'已过期',unsynced:'未就绪',skewed:'时钟偏差',unreliable:'校时证据不可靠'})[sync.status]||'未就绪',sync.status==='synced'?'positive':'warning');
   kv(p,'补偿后时间误差上界',sync.status==='synced'?`${Math.ceil((sync.uncertaintyUs||0)/1000)} ms / 上限 500 ms`:'未取得可靠测量，暂停新增订单');
@@ -117,7 +129,7 @@ function renderFeed(){
     const b=state.books[side],eventAge=b?(state.atUs-(b.rawSourceUs??b.sourceUs))/1000:null,eventTolerance=Math.min(500,(b?.clockUncertaintyUs||0)/1000),withinClock=eventAge!==null&&eventAge<0&&-eventAge<=eventTolerance&&sync.status==='synced';
     kv(p,`${side} 盘口事件年龄（非网速）`,eventAge===null?'等待行情':eventAge<0?`领先应用时钟 ${Math.ceil(-eventAge)} ms${withinClock?'（已计入校时误差）':''}`:`距上次事件 ${Math.round(eventAge)} ms`,eventAge!==null&&eventAge<0&&!withinClock?'warning':'muted');
     const check=state.feed.bookVerification?.[side];if(check?.status==='blocked')p.append(el('p',`${side} 最近完整核验未通过：${check.error||'等待重试'}${check.sourceOffsetUs>0?`（领先 ${Math.ceil(check.sourceOffsetUs/1000)} ms）`:''}`,'network-error'));
-    if(check?.status==='superseded')kv(p,`${side} 完整快照核验`,'已保留较新盘口；该次快照未采纳','muted');
+    if(check?.status==='superseded')kv(p,`${side} 完整快照核验`,check.reason||'本次快照未采纳','muted');
     if(!b){kv(p,`${side} 当前盘口有效性`,'等待完整盘口','warning');return;}
     const sourceAge=(state.atUs-b.sourceUs)/1000,received=(state.atUs-b.receivedUs)/1000,maxAge=Math.min(2000,(state.config.maxBookAgeUs||2000000)/1000),tolerance=Math.min(500,(b.clockUncertaintyUs||0)/1000),valid=sync.status==='synced'&&sourceAge>=-tolerance&&sourceAge<=maxAge&&received>=0&&received<=maxAge,verified=b.freshnessSource==='clob_rest_snapshot';
     const unavailable=sync.status!=='synced'?'等待可靠校时，当前盘口不可用于交易':sourceAge < -tolerance?'来源时间领先超限，等待核验':received<0?'本机时间跳变，等待新盘口':'有效证据已过期，等待核验';

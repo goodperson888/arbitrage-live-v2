@@ -12,6 +12,7 @@ import time
 
 from . import __version__
 from .sdk_compat import status as sdk_status
+from .book_metrics import public_minute
 from .book_freshness import POLICY_VERSION, REASONS as BOOK_REASONS
 from .time_sync import REASONS
 from .feed_health import POLICY_VERSION as HEALTH_POLICY_VERSION, connectivity, public_channel
@@ -115,6 +116,7 @@ def report(engine):
             books[side]["sourceAgeUs"] = now - books[side]["sourceUs"]
         if "receivedUs" in books[side]:
             books[side]["receiveAgeUs"] = now - books[side]["receivedUs"]
+        books[side]['lastMinute'] = public_minute(snap['feed'].get('bookMinute', {}).get(side))
         check = snap["feed"].get("bookVerification", {}).get(side, {})
         books[side]["lastCheck"] = dict(integer_fields(check, ("atUs", "lastConfirmedUs", "rttUs", "snapshotSourceUs", "streamSourceUs", "versionLagUs", "sourceOffsetUs")),
             status=check.get("status") if check.get("status") in {"confirmed", "blocked", "superseded"} else "pending")

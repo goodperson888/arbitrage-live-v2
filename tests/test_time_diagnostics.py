@@ -178,7 +178,7 @@ def test_diagnostics_allowlist_never_reads_ledger_or_account(env, monkeypatch):
     assert not {"orders", "positions", "wallet", "credentialStatus", "csrf", "events"} & value.keys()
     assert value["bookTiming"]["UP"]["sourceUs"] == NOW + 1000
     assert value["bookTiming"]["UP"]["lastCheck"]["reasonCode"] == "date"
-    assert value["bookFreshnessPolicyVersion"] == 1
+    assert value["bookFreshnessPolicyVersion"] == 2
 
 
 def test_export_requires_local_post_and_csrf_and_preserves_settings(env):

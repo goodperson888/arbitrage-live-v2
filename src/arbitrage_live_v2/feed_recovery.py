@@ -10,7 +10,11 @@ from copy import deepcopy
 from math import ceil
 import time
 
-VERSION = 1
+VERSION = 2
+LAG_US = 3_000_000
+LAG_SECONDS = 10
+MAX_GAP_SECONDS = 3
+MIN_DELTAS = 6
 FAILURE_SECONDS = 60
 MIN_FAILURES = 3
 COOLDOWN_SECONDS = 120
@@ -23,6 +27,7 @@ CHANNELS = {
 NETWORK_FAILURES = {"timeout", "proxy", "connect", "protocol"}
 REASONS = {name + "_transport": label + "持续连接失败" for name, label in CHANNELS.items()}
 REASONS["manual"] = "用户手动重连公共行情"
+REASONS["stream_lag"] = "卖盘增量持续延迟且完整快照未能维持盘口有效"
 RESULTS = {"rebuilding", "verifying", "recovered", "failed", "interrupted", "stopped"}
 
 
@@ -30,6 +35,7 @@ class PublicRecovery:
     def __init__(self, *, monotonic=time.monotonic):
         self.monotonic = monotonic
         self.failures = {}
+        self.lag = {}
         self.last_rebuild = None
         self.started = None
         self.active = None
@@ -47,13 +53,31 @@ class PublicRecovery:
             old = self.failures.get(name, dict(since=self.monotonic(), count=0))
             self.failures[name] = dict(old, count=old["count"] + 1)
 
-    def due(self):
+    def observe_delta(self, side, source, delay_us):
+        # A late delta is evidence of backlog even if a newer REST book wins.
+        # Heartbeats, HTTP responses and quiet full books never enter this path.
+        if delay_us <= LAG_US:
+            self.lag.pop(side, None)
+            return
+        now = self.monotonic()
+        streak = self.lag.get(side)
+        if not streak or now - streak['last'] > MAX_GAP_SECONDS:
+            self.lag[side] = dict(since=now, last=now, source=source, count=1)
+        elif source > streak['source']:
+            streak.update(last=now, source=source, count=streak['count'] + 1)
+
+    def due(self, unavailable=()):
         now = self.monotonic()
         if self.last_rebuild is not None and now - self.last_rebuild < COOLDOWN_SECONDS:
             return None
         for name, value in self.failures.items():
             if value["count"] >= MIN_FAILURES and now - value["since"] >= FAILURE_SECONDS:
                 return name + "_transport"
+        for side in unavailable:
+            value = self.lag.get(side)
+            if (value and now - value['last'] <= MAX_GAP_SECONDS and value['count'] >= MIN_DELTAS
+                    and value['last'] - value['since'] >= LAG_SECONDS):
+                return 'stream_lag'
         return None
 
     def _finish(self, result, at_us):
@@ -84,6 +108,7 @@ class PublicRecovery:
         self.offline = False
         self.generation += 1
         self.failures.clear()
+        self.lag.clear()
         if self.active:
             self.active["result"] = "verifying"
 

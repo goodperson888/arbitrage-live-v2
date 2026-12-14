@@ -8,7 +8,7 @@ import re
 from .common import Rejected, dec, digest
 from .time_sync import cache_evidence
 
-POLICY_VERSION = 1
+POLICY_VERSION = 2
 VERIFY_INTERVAL_SECONDS = .5
 REASONS = {
     "clock": "等待公开校时后核验完整盘口",
@@ -21,6 +21,8 @@ REASONS = {
     "version_format": "完整快照版本时间格式无效，等待有效快照；没有使用该响应",
     "version_future": "完整快照版本时间领先本机，超过已核验时钟误差；没有使用该响应",
     "newer_stream": "已有盘口版本较新，本次完整快照未采纳；没有延长原证据有效期",
+    "concurrent_version": "请求期间出现同毫秒盘口变动，保留推送并等待下一次完整核验",
+    "tick_changed": "价格步长发生变化，等待与新步长一致的完整快照",
     "hash": "完整盘口缺少有效版本哈希",
     "request": "完整盘口请求失败，等待重试",
 }
