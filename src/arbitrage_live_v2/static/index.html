@@ -32,6 +32,8 @@
 </article>
 <article class="panel history-results" id="history-results" hidden><div class="panel-heading"><h2>五分钟场次</h2><span id="history-count" class="muted"></span></div>
 <p id="history-context" class="muted"></p><p class="muted">按事件发生时间分组。仅统计保存的记录，连续相同判断合并展示。跨场回执可能属于之前的订单，候选预检不能证明已触发或已发送。</p>
+<section id="history-signals"></section>
+<details id="history-hours"><summary>每小时盘口、校时与实盘执行条件</summary><p class="muted">按北京时间统计，首尾只算查询范围。双侧盘口和校时以采样秒为分母。实盘执行条件以开启秒为分母，包含挂起，检查账户、行情、风控、入场时间与候选订单等条件。无需已有信号，不能保证成交。未采样时间未知，旧版本没有逐秒统计。</p><div id="history-hour-table" class="table-wrap"></div></details>
 <div id="history-slots"></div></article>
 </section>
 <section data-page="overview"><div class="page-heading"><div><p class="eyebrow">EXECUTION WORKSPACE</p><h1>运行概览</h1><p class="muted">策略信号、资金占用与真实回执，在同一处核对。</p></div><span class="time" id="clock">—</span></div>

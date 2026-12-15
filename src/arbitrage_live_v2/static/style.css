@@ -43,6 +43,8 @@
 .history-actions{margin-bottom:18px}.history-fields{align-items:flex-end}
 .history-fields label{min-width:0;flex:1 1 200px}.history-fields :is(input,select){display:block;width:100%;min-width:0;min-height:44px;margin-top:6px}
 #history-status,#history-path,.history-results{overflow-wrap:anywhere;font-size:13px}
+#history-signals .button{display:block;width:100%;margin:6px 0;text-align:left;white-space:normal;height:auto;line-height:1.6}
+#history-hours{margin:18px 0}.history-line:focus{outline:2px solid var(--accent);border-radius:8px}.history-block{color:var(--accent)}
 #history-status:empty{display:none}#history-path{color:var(--accent)}
 #history-text{width:100%;max-width:100%;background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:8px;resize:vertical}
 .history-slot{border-top:1px solid var(--line);margin:0;padding:0}

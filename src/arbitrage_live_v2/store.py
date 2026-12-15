@@ -96,6 +96,9 @@ class Store:
           CREATE TABLE IF NOT EXISTS events (
             seq INTEGER PRIMARY KEY, at_us INTEGER NOT NULL, kind TEXT NOT NULL,
             body TEXT NOT NULL, previous_hash TEXT NOT NULL, hash TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS availability (
+            minute INTEGER PRIMARY KEY, sampled INTEGER NOT NULL, books INTEGER NOT NULL,
+            clock INTEGER NOT NULL, enabled INTEGER NOT NULL, ready INTEGER NOT NULL);
           CREATE TABLE IF NOT EXISTS observations (
             at_us INTEGER PRIMARY KEY, body TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS entities (

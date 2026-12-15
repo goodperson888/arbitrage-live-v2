@@ -12,7 +12,7 @@ from .audit import ACCOUNT_FIELDS, decision_evidence, decision_id, evidence_copy
 from .common import Rejected, canonical, dec, digest, now_us, safe_error
 from .core import run_config_hash
 from .pricing import fresh, quote_budget
-from . import amounts
+from . import amounts, availability, incident
 from . import recovery
 from .transport import DisabledTransport, rejection_message
 
@@ -477,15 +477,18 @@ class Engine:
                                   action='保持挂起，复核通过后自动继续。可随时手动暂停', target='settings'))
         return checks
 
-    def _suspend_clock(self, state, sync, now):
+    def _suspend_clock(self, state, sync, now, *, correction=False):
         self.clock_hold = clock_recovery.Hold(now, sync.get('generation', 0))
         self._invalidate_wallet(state)
         self._cancel_retries(state, '校时挂起，原机会不重试')
         for order in state['orders'].values():
             if order['status'] in {'INTENT', 'PREPARED'}:
                 self._reject_send(state, order, 'SEND_GATE_REJECTED', ['校时挂起，未发送的旧意图已撤销'])
+        config = state['instances'].get(state['active'], state)['config']
         self.store.event('LIVE_CLOCK_SUSPENDED', at_us=now, generation=self.clock_hold.generation,
-                         anchorDeltaUs=sync.get('anchorDeltaUs'), uncertaintyUs=sync.get('uncertaintyUs'))
+                         clockEvidence=incident.clock(sync, now, correction, config['maxClockUs']),
+                         anchorDeltaUs=sync.get('anchorDeltaUs') if correction else None,
+                         uncertaintyUs=sync.get('uncertaintyUs'))
 
     def _review_clock(self, state, inst, snap, now):
         hold = self.clock_hold
@@ -582,7 +585,7 @@ class Engine:
                 state.pop("staleLastEvidence", None)
                 if previous is not None and self.live_enabled:
                     if clock_recovery.normal_correction(sync, previous):
-                        self._suspend_clock(state, sync, now)
+                        self._suspend_clock(state, sync, now, correction=True)
                     else:
                         self._disable_live('clock_reanchored', at_us=now)
                 self.store.event("APPLICATION_CLOCK_ANCHORED", at_us=now, generation=generation,
@@ -608,6 +611,8 @@ class Engine:
                     inst = self._active(state)
                     inst["reason"] = str(exc)
                     self._record_decision(state, inst, snap, now)
+                else:
+                    self._sample_availability(now, snap, state['config'], False, False)
                 return
             if state["lastTickUs"] and now - state["lastTickUs"] > 10000000:
                 self._gap(state, now, cause="tick_delay", durationUs=now-state["lastTickUs"],
@@ -647,6 +652,7 @@ class Engine:
                 state["trail"].append(deepcopy(snap["feed"]["spot"]))
                 state["trail"] = [p for p in state["trail"] if now - p["receivedUs"] <= 65000000]
             if not state["active"]:
+                self._sample_availability(now, snap, state['config'], False, False)
                 return
             inst = self._active(state)
             suspended = self.clock_hold is not None
@@ -660,7 +666,7 @@ class Engine:
             spec, fee = bundle["strategy"]["definition"], snap.get("fee")
             if not fee or not 0 <= now - fee["atUs"] <= 30000000:
                 inst["reason"] = "等待市场真实费率"
-                self._record_decision(state, inst, snap, now)
+                self._record_decision(state, inst, snap, now, suspended=suspended)
                 return
 
             def quote(levels, budget, cap):
@@ -687,7 +693,7 @@ class Engine:
             if suspended:
                 inst['reason'] = (self.clock_hold.reason if self.clock_hold else
                                   '校时复核通过，等待新机会' if self.live_enabled else '已停止实盘，请查看启停记录')
-                self._record_decision(state, inst, snap, now)
+                self._record_decision(state, inst, snap, now, suspended=True)
                 return
             live = self.live_enabled
             account = inst["account"] if live else inst["observer"]
@@ -1483,14 +1489,19 @@ class Engine:
                 **link(order),
             )
 
-    def _record_decision(self, state, inst, snap, now, *, live=None):
+    def _sample_availability(self, now, snap, config, enabled, ready):
+        try:
+            availability.record(self.store.db, now, snap, config, enabled, ready)
+        except Exception:
+            # Missing diagnostic seconds are unknown. Never change an execution decision.
+            return
+
+    def _record_decision(self, state, inst, snap, now, *, live=None, suspended=False):
         inst["lastDecision"] = dict(atUs=now, reason=inst["reason"], session=self.session,
                                     mode="live" if (self.live_enabled if live is None else live) else "observe",
                                     marketId=(snap.get("market") or {}).get("marketId"))
         mode = inst["lastDecision"]["mode"]
-        write, repeat = entry_audit.due(inst, snap, now, mode, self.session)
-        if not write:
-            return
+        available = False
         try:
             bundle = state["bundles"][inst["contentHash"]]
             account = inst["account" if mode == "live" else "observer"]
@@ -1500,11 +1511,25 @@ class Engine:
             view = entry_status.build(self.core, state, inst, snap, now, ready,
                                       live_enabled=mode == "live", session=self.session)
             evidence = entry_audit.evidence(inst, view, budget, mode)
+            evidence['dataBlocks'] = incident.blockers(evidence, checks, suspended)
+            available = ready['conditionsPassed'] and not ready['waits'] and not suspended
+            if view.get('side'):
+                available = available and any(c['allowed'] and c['side'] == view['side'] for c in view['candidates'])
         except Exception:
             # Supplemental explanation must not change strategy or dispatch.
             evidence = dict(version=entry_audit.VERSION, code="unavailable",
                             label=entry_audit.LABELS["unavailable"], mode=mode,
                             reason=inst["reason"], preflight=[])
+        self._sample_availability(now, snap, inst['config'], mode == 'live', available)
+        key = (evidence.get('side'), evidence.get('dataBlocks'))
+        write, repeat = entry_audit.due(inst, snap, now, mode, self.session, key)
+        if not write:
+            return
+        if evidence.get('side') or evidence['code'] in ('book', 'clock', 'fee') or suspended:
+            try:
+                evidence['networkEvidence'] = incident.capture(snap, now, inst['config'])
+            except Exception:
+                pass  # The underlying decision remains auditable independently.
         self.store.event("ENTRY_CHECK", at_us=now, instanceId=inst["id"],
                          configHash=inst.get("configHash"), **evidence, **repeat)
 

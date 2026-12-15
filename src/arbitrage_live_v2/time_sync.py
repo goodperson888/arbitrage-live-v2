@@ -46,7 +46,7 @@ def cache_evidence(headers):
 
 async def sample(http, source, url, *, wall=now_us, monotonic_ns=time.monotonic_ns):
     before, mono = wall(), monotonic_ns()
-    after = None
+    after = elapsed = None
     try:
         # Binance rejects unknown query parameters, so use HTTP cache directives,
         # not a cache-busting query string. Neither endpoint needs authentication.
@@ -83,7 +83,8 @@ async def sample(http, source, url, *, wall=now_us, monotonic_ns=time.monotonic_
     except Exception as exc:
         # Exception messages may contain URLs or response bodies; retain only a code.
         value = dict(source=source, status="invalid" if isinstance(exc, (ValueError, KeyError, TypeError)) else "unavailable",
-                     beforeUs=before, afterUs=after if after is not None else wall())
+                     beforeUs=before, afterUs=after if after is not None else wall(),
+                     rttUs=max(0, (monotonic_ns() - mono) // 1000) if elapsed is None else elapsed)
         status = getattr(getattr(exc, "response", None), "status_code", None)
         if type(status) is int:
             value["httpStatus"] = status

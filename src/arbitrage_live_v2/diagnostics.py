@@ -15,6 +15,7 @@ from .sdk_compat import status as sdk_status
 from .book_metrics import public_minute
 from .book_freshness import POLICY_VERSION, REASONS as BOOK_REASONS
 from .time_sync import REASONS
+from . import incident
 from .feed_health import POLICY_VERSION as HEALTH_POLICY_VERSION, connectivity, public_channel
 from .feed_recovery import public_view as recovery_view
 from .live_control import snapshot as live_control_snapshot
@@ -115,6 +116,8 @@ def clock_events(store):
                                     'previousBoundUs', 'samples', 'sinceUs'))
         if info.get('anchorReason') in {'initial', 'rollback', 'correction'}:
             row['anchorReason'] = info['anchorReason']
+        if isinstance(info.get('clockEvidence'), dict):
+            row['clock'] = incident.public_clock(info['clockEvidence'])
         result.append(dict(row, atUs=event['atUs'], type=event['type']))
     return result
 

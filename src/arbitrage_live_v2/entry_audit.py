@@ -81,9 +81,9 @@ def code(reason):
     return 'signal'
 
 
-def due(inst, snap, now, mode, session):
+def due(inst, snap, now, mode, session, incident_key=None):
     previous = inst.get('entryAudit', {})
-    signature = digest([code(inst['reason']), mode, session, inst.get('configHash'),
+    signature = digest([code(inst['reason']), mode, session, inst.get('configHash'), incident_key,
                         (snap.get('market') or {}).get('marketId')])
     changed = signature != previous.get('signature')
     cursor = dict(signature=signature, sinceUs=now if changed else previous.get('sinceUs', now),
@@ -177,6 +177,7 @@ def public_health(raw):
 
 def public_report(store):
     """Fixed codes and numeric preflight only. Never export raw reasons or identities."""
+    from . import incident
     decisions = []
     for event in store.control_events(('ENTRY_CHECK',), limit=12):
         raw = mapping(event['details'])
@@ -200,6 +201,12 @@ def public_report(store):
         parsed = number(raw.get('budget'))
         if parsed is not None:
             item['budget'] = parsed
+        if raw.get('side') in incident.SIDES:
+            item['side'] = raw['side']
+        if isinstance(raw.get('networkEvidence'), dict):
+            item['network'] = incident.public(raw['networkEvidence'], event['atUs'])
+        if blocks := incident.public_blocks(raw):
+            item['dataBlocks'] = blocks
         decisions.append(item)
     gaps = []
     for event in store.control_events(('DATA_GAP',), limit=6):

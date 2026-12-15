@@ -152,6 +152,7 @@ class Feed:
         self.time_basis = time_basis or ApplicationClock()
         self.market, self.books, self.spot, self.opens, self.fee = None, {}, None, {}, None
         self.diagnostic_bids = {}
+        self.ask_receipts = {}
         self.labels, self.health = {}, {}
         self.book_revisions, self.book_checks = {}, {}
         self.clock = dict(status="unsynced", atUs=0, uncertaintyUs=1000000)
@@ -169,13 +170,14 @@ class Feed:
     def _clear_books(self):
         self.books, self.book_revisions, self.book_checks = {}, {}, {}
         self.diagnostic_bids, self.tick_events = {}, {}
+        self.ask_receipts.clear()
         self.recovery.lag.clear()
 
     def _reset_public_evidence(self):
         """Called under lock; retain features, time basis and all durable state."""
         self.market, self.books, self.spot, self.opens, self.fee = None, {}, None, {}, None
         self._clear_books()
-        self.clock.update(status="unsynced", reason="unavailable", atUs=self.now_us(),
+        self.clock.update(status="unsynced", reason="unavailable", atUs=self.now_us(), resetPending=True,
                           detail="公共连接重建中，等待新的校时、市场与完整行情证据")
 
     def request_reconnect(self):
@@ -229,6 +231,7 @@ class Feed:
                         opens=self.opens,
                         status="network" if self.running else "offline",
                         bookVerification=self.book_checks,
+                        askReceipts=self.ask_receipts,
                         bookMinute=self.minute_view,
                         connectivity=connectivity(health, clock, online=self.running),
                         publicReconnect=dict(requests=self.reconnect_requests, requestedUs=self.last_reconnect_us),
@@ -289,6 +292,9 @@ class Feed:
                     outcome = next((s for s, t in self.market["tokenByOutcome"].items() if t == token), None)
                     if not outcome:
                         continue
+                    if (receipt_kind == 'market_stream' and source > 0
+                            and (kind == 'book' or change.get('side') == 'SELL')):
+                        self.ask_receipts[outcome] = dict(sourceUs=source, receivedUs=received)
                     if (kind == 'price_change' and change.get('side') == 'SELL' and outcome not in measured
                             and source > 0 and receipt_kind == 'market_stream'):
                         measured.add(outcome)
@@ -623,7 +629,9 @@ class Feed:
                     timing = exc.timing if hasattr(exc, "timing") else {}
                     self.minutes[side].check(code)
                     self.book_checks[side] = dict(status="blocked", atUs=self.now_us(), lastConfirmedUs=confirmed,
-                                                 reasonCode=code, error=message, **timing)
+                                                 reasonCode=code, error=message,
+                                                 rttUs=max(0, (time.monotonic_ns()-mono)//1000),
+                                                 **failure_info(exc), **timing)
 
     async def _verify_books(self, market):
         while self.now_us() < market["endUs"] and not self.stop_event.is_set() and self.market is market:

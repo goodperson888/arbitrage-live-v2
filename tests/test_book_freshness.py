@@ -135,10 +135,20 @@ def test_real_feed_accepts_offline_full_snapshot_and_new_sell_invalidates_proof(
     assert len(calls) == 2
     assert all(fresh(b, NOW) for b in feed.snapshot(NOW)["books"].values())
     assert all(b["rawSourceUs"] == NOW - 5_000_000 for b in feed.snapshot(NOW)["books"].values())
+    from arbitrage_live_v2 import incident
+    snap = feed.snapshot(NOW)
+    evidence = incident.public(incident.capture(snap, NOW, env.store.read()['config']), NOW)['books']['UP']
+    assert evidence['fresh'] and evidence['freshnessSource'] == 'clob_rest_snapshot'
+    assert evidence['rawSourceAgeUs'] == 5000000 and evidence['sourceAgeUs'] == 0
+    assert evidence['rest']['status'] == 'confirmed' and 'stream' not in evidence
     feed.book_event(dict(event_type="price_change", timestamp=NOW // 1000,
                          price_changes=[dict(asset_id="10001", side="SELL", price=".41", size="5")]), NOW)
     assert "verification" not in feed.books["UP"]
     assert feed.snapshot(NOW)["books"]["UP"]["freshnessSource"] == "market_stream"
+    assert feed.snapshot(NOW)['feed']['askReceipts']['UP'] == dict(sourceUs=NOW, receivedUs=NOW)
+    feed.book_event(dict(event_type='price_change', timestamp=NOW//1000+1,
+                         price_changes=[dict(asset_id='10001', side='BUY', price='.38', size='2')]), NOW+1000)
+    assert feed.snapshot(NOW+1000)['feed']['askReceipts']['UP']['receivedUs'] == NOW
 
 
 @pytest.mark.parametrize("race", ["new-sell", "same-ms-sell", "new-tick", "new-market", "stop"])
@@ -217,6 +227,8 @@ def test_failed_recheck_does_not_extend_evidence_or_hide_reason(env, monkeypatch
     check = feed.book_checks["UP"]
     assert check["status"] == ("superseded" if fault == "version" else "blocked") and check["lastConfirmedUs"] == NOW
     assert check["reasonCode"] == {"cached": "cache", "timeout": "request", "version": "newer_stream"}[fault]
+    if fault == 'timeout':
+        assert check['failureCode'] == 'timeout' and check['rttUs'] >= 0
     assert "SYNTHETIC_SECRET" not in check.get("error", "")
     if fault == "version":
         assert check["versionLagUs"] == 1_000_000 and "error" not in check

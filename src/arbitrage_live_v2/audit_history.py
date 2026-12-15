@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import sqlite3
 
-from . import __version__, entry_audit as audit, live_control
+from . import __version__, availability, entry_audit as audit, incident, live_control
 from .common import Rejected
 
 SLOT = 300_000_000
@@ -105,8 +105,7 @@ def _entry(row, data):
         row.setdefault('preflight', []).append(candidate)
 
 
-def _event(at, kind, body):
-    data = audit.mapping(json.loads(body))
+def _event(at, kind, data, db):
     row = dict(time=_time(at), type=kind, message=GROUPS[GROUP[kind]][kind])
     if data.get('mode') in ('live', 'observe'):
         row['mode'] = data['mode']
@@ -116,6 +115,25 @@ def _event(at, kind, body):
         row['budget'] = value
     if kind == 'ENTRY_CHECK':
         _entry(row, data)
+        if blocks := incident.public_blocks(data):
+            row['dataBlocks'] = blocks
+        if isinstance(data.get('networkEvidence'), dict):
+            row['network'] = incident.public(data['networkEvidence'], at)
+        elif 'side' in row and 'dataBlocks' not in data:
+            if cached := incident.cached(db, at, data):
+                row['network'] = cached
+    elif kind == 'LIVE_CLOCK_SUSPENDED':
+        row['clock'] = incident.public_clock(data.get('clockEvidence') or data)
+        row['message'] += ' · ' + row['clock'].get('message', '旧记录未保存具体校时原因')
+    elif kind == 'LIVE_CLOCK_RESUMED':
+        if type(data.get('sinceUs')) is int and 0 < data['sinceUs'] <= at:
+            row['durationUs'] = at - data['sinceUs']
+    elif kind in ('PUBLIC_FEED_RECOVERY_STARTED', 'PUBLIC_FEED_RECOVERY_RESULT'):
+        rec = row['recovery'] = incident.recovery(data)
+        row['message'] = ' · '.join(filter(None, (row['message'], rec.get('reason'),
+                                    incident.RESULTS.get(rec.get('result')))))
+        if 'durationMs' in rec:
+            row['durationUs'] = rec['durationMs'] * 1000
     elif kind == 'LIVE_STOPPED':
         key = data.get('code')
         if isinstance(key, str) and key in live_control.MESSAGES:
@@ -150,6 +168,9 @@ def _summary(events):
         if e['type'] in ('FILL_CONFIRMED', 'ORDER_UNKNOWN', 'ORDER_ACK', 'ORDER_RECONCILED', 'NO_FILL',
                          'ORDER_SUBMITTING', 'FOK_QUANTITY_MISMATCH', 'OBSERVED_INTENT') or e['type'].endswith('_REJECTED'):
             return e['message']
+    for event in events:
+        if event.get('dataBlocks'):
+            return f"{event['time'][11:]} {event['side']} · " + '、'.join(event['dataBlocks'])
     for e in reversed(events):
         if e['type'] in (*CONTROL, 'DATA_GAP', 'INSTANCE_STOPPED', 'ATTEMPT', 'ENTRY_CHECK', 'ORDER_INTENT'):
             return e['message']
@@ -177,7 +198,28 @@ def _prior(db, start):
             candidates.append(row)
     if candidates:
         at, _, kind, body = max(candidates)
-        return _event(at, kind, body)
+        return _event(at, kind, audit.mapping(json.loads(body)), db)
+
+
+def _signal(groups, slot, event, data):
+    # Identity stays in memory only. Do not attribute another instance's order to this signal.
+    comparison = audit.mapping(data.get('comparisonEvidence'))
+    side = event.get('side') or comparison.get('side')
+    if side not in incident.SIDES:
+        return
+    owner = data.get('instanceId') or comparison.get('instanceId')
+    owner = owner if isinstance(owner, str) else None
+    key = (slot['start'], owner, side)
+    if event.get('dataBlocks'):
+        item = groups.setdefault(key, dict(slot=slot['start'], side=side, time=event['time'],
+                                           eventIndex=len(slot['events']), reasons=event['dataBlocks'],
+                                           records=0, laterAttempt=False, laterSubmission=False))
+        item['records'] += 1
+    elif owner and key in groups:
+        if event['type'] == 'ATTEMPT' and event.get('mode') == 'live':
+            groups[key]['laterAttempt'] = True
+        elif event['type'] == 'ORDER_SUBMITTING':
+            groups[key]['laterSubmission'] = True
 
 
 def report(store, data):
@@ -190,17 +232,22 @@ def report(store, data):
     sql = ('SELECT at_us,kind,body FROM events INDEXED BY event_time WHERE at_us>=? AND at_us<? '
            f'AND kind IN ({",".join("?" for _ in kinds)}) ORDER BY at_us,seq')
     total = 0
+    groups = {}
     # Separate WAL reader: no engine lock, no account reads, one consistent snapshot.
     with closing(sqlite3.connect(store.path.as_uri() + '?mode=ro', uri=True)) as db:
         db.execute('BEGIN')
         previous = _prior(db, start)
+        hours = availability.hourly(db, start, end)
         for at, kind, body in db.execute(sql, (start, end, *kinds)):
             total += 1
             if total > 50000:
                 raise Rejected('匹配超过 5 万条记录，请缩短查询时段或按类别筛选')
             slot = slots[at - at % SLOT]
             slot['count'] += 1
-            event = _event(at, kind, body)
+            details = audit.mapping(json.loads(body))
+            event = _event(at, kind, details, db)
+            if view == 'all' and kind in ('ENTRY_CHECK', 'ATTEMPT', 'ORDER_SUBMITTING'):
+                _signal(groups, slot, event, details)
             if kind == 'ENTRY_CHECK':
                 slot['checks'] += 1
                 last = slot['events'][-1] if slot['events'] else None
@@ -215,4 +262,7 @@ def report(store, data):
     return dict(application='arbitrage-live-v2', version=__version__, schemaVersion=1, reportType='entryHistory',
                 timezone='Asia/Shanghai', start=_time(start), endExclusive=_time(end), view=view,
                 startUs=start, endUs=end, previousControl=previous, count=total, slots=list(slots.values()),
+                hourly=hours, blockedSignals=list(groups.values()) if view == 'all' else None,
+                sampleScope='双侧盘口和校时按已采样秒统计。执行条件通过率按实盘开启秒统计，含挂起。未采样秒未知。',
+                signalScope='按五分钟、实例与方向汇总首次受阻原因。仅核对查询内同场后续意图与发送，不能据此认定本可成交。',
                 scope='按事件发生时间分组。只含筛选命中的审计记录和此前最后一次启停。回执可能跨场，预检不代表已发单。')
