@@ -61,6 +61,7 @@
       e.message,e.records&&`合并 ${e.records} 条`];
     box.append(el('div',title.filter(Boolean).join(' · ')));
     const facts=Object.entries(e.metrics||{}).map(([k,v])=>`${k} ${v}`);
+    if(e.accountRead)facts.push(accountFacts(e.accountRead));
     if(e.unmet)facts.push('未通过 '+e.unmet.join('、'));
     if(e.waiting)facts.push('等待 '+e.waiting.join('、'));
     if(e.recovery?.source)facts.push(e.recovery.source==='automatic'?'自动重连':'手动重连');

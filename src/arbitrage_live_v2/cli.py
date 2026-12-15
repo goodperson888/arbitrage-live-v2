@@ -65,7 +65,8 @@ class Worker:
                             and (market_id != warmed_market or now-last_prewarm > 15_000_000)):
                         self.engine.enqueue("prewarm")
                         warmed_market, last_prewarm = market_id, now
-                    if self.engine.transport.connected and setup_idle and now - last_wallet > 5000000:
+                    if (setup_idle and now - last_wallet > 5_000_000 and
+                            (self.engine.transport.connected or self.engine.account_health.retry_initial_connection())):
                         self.engine.enqueue("wallet")
                         last_wallet = now
                     if self.engine.transport.connected and now - last_reconcile > 2000000:

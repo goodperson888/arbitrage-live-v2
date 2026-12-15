@@ -1,6 +1,7 @@
 """Volatile interlock. It can block sends but can never grant live authority."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import time
 
 from .pricing import fresh
 
@@ -28,6 +29,17 @@ class Hold:
     last_at: int = 0
     first_at: int = 0
     reason: str = '等待可靠校时'
+
+    started_ns: int = field(default_factory=lambda: time.monotonic_ns())
+    adjustments: int = 0
+
+    def restart(self, generation):
+        # Keep elapsed time but require all market/account evidence in the new generation.
+        return Hold(self.since, generation, started_ns=self.started_ns, adjustments=self.adjustments + 1)
+
+    def timing(self):
+        return dict(sinceUs=self.since, durationUs=(time.monotonic_ns()-self.started_ns)//1000,
+                    adjustments=self.adjustments)
 
     def observe(self, sync, now, config):
         seq = sync.get('sampleId', 0)
@@ -60,5 +72,5 @@ class Hold:
         return True
 
     def view(self):
-        return dict(sinceUs=self.since, generation=self.generation, passed=self.count, required=REQUIRED,
+        return dict(**self.timing(), generation=self.generation, passed=self.count, required=REQUIRED,
                     reason=self.reason, lastSampleUs=self.last_at, manualThresholdUs=MAX_STEP_US)

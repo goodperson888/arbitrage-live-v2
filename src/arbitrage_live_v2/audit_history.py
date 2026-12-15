@@ -4,12 +4,13 @@ from datetime import datetime, timedelta, timezone
 import json
 import sqlite3
 
-from . import __version__, availability, entry_audit as audit, incident, live_control
+from . import __version__, account_health, availability, entry_audit as audit, incident, live_control
 from .common import Rejected
 
 SLOT = 300_000_000
 BEIJING = timezone(timedelta(hours=8))
 GROUPS = {
+    'account': account_health.EVENTS,
     'control': {
         'PROCESS_STARTED': '进程启动，默认观察', 'LIVE_ENABLED': '明确开启实盘', 'LIVE_PAUSED': '暂停请求',
         'LIVE_STOPPED': '实盘停止', 'LIVE_CLOCK_SUSPENDED': '校时异常，挂起新增交易',
@@ -122,11 +123,23 @@ def _event(at, kind, data, db):
         elif 'side' in row and 'dataBlocks' not in data:
             if cached := incident.cached(db, at, data):
                 row['network'] = cached
+    elif kind in account_health.EVENTS:
+        read = row['accountRead'] = account_health.public(data)
+        if kind == 'ACCOUNT_READ_FAILED' and 'message' in read:
+            row['message'] += ' · ' + read['message']
+    elif kind == 'JOB_ERROR' and data.get('action') == 'wallet':
+        row['message'] = '账户核对异常，未记录分步原因'
     elif kind == 'LIVE_CLOCK_SUSPENDED':
+        if type(data.get('adjustments')) is int and data['adjustments'] > 0:
+            row['message'] = '校时基准再次调整，延续挂起'
+            if type(data.get('durationUs')) is int:
+                row['durationUs'] = data['durationUs']
         row['clock'] = incident.public_clock(data.get('clockEvidence') or data)
         row['message'] += ' · ' + row['clock'].get('message', '旧记录未保存具体校时原因')
     elif kind == 'LIVE_CLOCK_RESUMED':
-        if type(data.get('sinceUs')) is int and 0 < data['sinceUs'] <= at:
+        if type(data.get('durationUs')) is int and data['durationUs'] >= 0:
+            row['durationUs'] = data['durationUs']
+        elif type(data.get('sinceUs')) is int and 0 < data['sinceUs'] <= at:
             row['durationUs'] = at - data['sinceUs']
     elif kind in ('PUBLIC_FEED_RECOVERY_STARTED', 'PUBLIC_FEED_RECOVERY_RESULT'):
         rec = row['recovery'] = incident.recovery(data)

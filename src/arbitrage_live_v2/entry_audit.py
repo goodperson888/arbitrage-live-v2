@@ -2,6 +2,7 @@
 
 from decimal import Decimal, InvalidOperation
 
+from .account_health import EVENTS as ACCOUNT_EVENTS
 from .common import digest
 from .pricing import fresh
 
@@ -18,6 +19,7 @@ LABELS = {
     'ema': '首次机会EMA未通过',
     'used': '本场同方向已使用，等待下一场',
     'book': '等待新鲜且价格合适的盘口',
+    'account_review': '校时已通过，等待余额、授权和外部挂单复核',
     'clock': '等待可靠校时',
     'fee': '等待新鲜真实费率',
     'market': '等待当前市场',
@@ -49,7 +51,7 @@ ENTRY_KINDS = (
 )
 FEED_KINDS = ('DATA_GAP', 'PUBLIC_FEED_RECOVERY_STARTED', 'PUBLIC_FEED_RECOVERY_RESULT',
               'PUBLIC_FEED_RECONNECT_REQUESTED', 'APPLICATION_CLOCK_ANCHORED', 'LIVE_CLOCK_SUSPENDED', 'LIVE_CLOCK_RESUMED')
-WALLET_KINDS = ('WALLET_RECONCILED', 'WALLET_SAMPLE_SUPERSEDED')
+WALLET_KINDS = ('WALLET_RECONCILED', 'WALLET_SAMPLE_SUPERSEDED', *ACCOUNT_EVENTS)
 VIEWS = {'entry': ENTRY_KINDS, 'feed': FEED_KINDS, 'wallet': WALLET_KINDS}
 
 
@@ -66,6 +68,7 @@ def code(reason):
         (('首个1U',), 'probe'),
         (('本场该方向已提交',), 'used'),
         (('盘口陈旧', '等待新鲜盘口'), 'book'),
+        (('等待校时后的余额',), 'account_review'),
         (('校时', '时间基准'), 'clock'),
         (('费率',), 'fee'),
         (('等待市场',), 'market'),

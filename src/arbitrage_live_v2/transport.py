@@ -198,6 +198,23 @@ class VenueTransport:
                     self.read_client = self._new_client()
         return self.read_client
 
+    def prepare_account_read(self):
+        self._reader()
+
+    def reset_account_reader(self):
+        # Called on the serial account worker only. Leave the send context, prepared
+        # orders, credentials and metadata intact. Next read verifies the new client.
+        with self._connect_lock:
+            old = self.read_client
+            if old is None or old is self.client:
+                return False
+            self.read_client = None
+        try:
+            old.close()
+        except Exception:
+            pass  # The discarded client must never be reused, even if close fails.
+        return True
+
     def _public_client(self):
         require_sdk()
         from polymarket import PublicClient

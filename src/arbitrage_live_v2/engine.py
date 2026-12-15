@@ -13,6 +13,7 @@ from .common import Rejected, canonical, dec, digest, now_us, safe_error
 from .core import run_config_hash
 from .pricing import fresh, quote_budget
 from . import amounts, availability, incident
+from .account_health import AccountHealth
 from . import recovery
 from .transport import DisabledTransport, rejection_message
 
@@ -99,6 +100,7 @@ class Engine:
         from .account_setup import AccountSetup
 
         self.account_setup = AccountSetup(self)
+        self.account_health = AccountHealth()
         self._last_grid = None
         self.store.verify_events()
         with self.store.transaction() as state:
@@ -311,24 +313,55 @@ class Engine:
         if was_enabled:
             live_control.record(self.store, code, at_us=at_us)
 
-    def sync_wallet(self):
-        self._require_account(self.store.read())
-        epoch = self.store.read().get("walletEpoch", 0)
-        wallet = self.transport.wallet()
-        opens = self.transport.open_orders()
+    def sync_wallet(self, *, background=False):
+        health = self.account_health
+        before = self.store.read()
+        epoch = before.get('walletEpoch', 0)
+        health.begin(self.clock())
+        try:
+            health.measure('identity', lambda: self._require_account(before))
+            if hasattr(type(self.transport), 'prepare_account_read'):
+                health.measure('connect', self.transport.prepare_account_read)
+            wallet = health.measure('balance', self.transport.wallet)
+            opens = health.measure('orders', self.transport.open_orders)
+            proof = health.measure('commit', self._identity)
+        except Exception as exc:
+            now = self.clock()
+            data, log, reset, _ = health.finish(now, error=exc)
+            with self.store.transaction() as state:
+                state['wallet'].update(atUs=0, status=data['message'])
+                if log:
+                    self.store.event('ACCOUNT_READ_FAILED', at_us=now, **data)
+            if (reset and not self.closing and hasattr(type(self.transport), 'reset_account_reader')
+                    and self.transport.reset_account_reader()):
+                now = self.clock()
+                count = health.reset_done(now)
+                with self.store.transaction():
+                    self.store.event('ACCOUNT_READER_RESET', at_us=now, resetCount=count, **data)
+            if background:
+                return None  # The failed sample is already invalidated and audited.
+            raise
         with self.store.transaction() as state:
-            if epoch != state.get("walletEpoch", 0) or any(o["status"] == "SUBMITTING" for o in state["orders"].values()):
+            now = self.clock()
+            cfg = state['instances'].get(state['active'], state)['config']
+            stale = not 0 <= now-wallet['atUs'] <= cfg['maxWalletAgeUs']
+            if stale or epoch != state.get("walletEpoch", 0) or any(o["status"] == "SUBMITTING" for o in state["orders"].values()):
                 state["wallet"]["atUs"] = 0
-                state["wallet"]["status"] = "核对期间资金状态变化，结果已丢弃，等待重新核对"
-                self.store.event("WALLET_SAMPLE_SUPERSEDED")
+                state['wallet']['status'] = '余额快照已过期，等待重新核对' if stale else '核对期间资金状态变化，结果已丢弃，等待重新核对'
+                data, *_ = health.finish(now, discarded=True)
+                self.store.event('WALLET_SAMPLE_SUPERSEDED', stale=stale, **data)
                 return dict(state["wallet"])
             known = {o.get("remoteId") for o in state["orders"].values()}
             external = [o for o in opens if o["remoteId"] not in known]
             state["wallet"] = dict(wallet, externalOrders=external)
-            if proof := self._identity():
+            if proof:
                 state["accountIdentity"] = proof.owner
+            data, _, _, recovered = health.finish(now)
+            if recovered:
+                self.store.event('ACCOUNT_READ_RECOVERED', at_us=now, **data)
             self.store.event(
                 "WALLET_RECONCILED",
+                timingsUs=data['timingsUs'],
                 balance=wallet["balance"],
                 allowance=wallet["allowance"],
                 externalOrderCount=len(external),
@@ -364,6 +397,7 @@ class Engine:
         return recovery.require_same_account(state, identity)
 
     def _credentials_changed(self, state, event, identity=None):
+        self.account_health = AccountHealth()
         external = state["wallet"].get("externalOrders", [])
         state["accountIdentity"] = identity.owner if identity else None
         self._invalidate_wallet(state)
@@ -478,14 +512,15 @@ class Engine:
         return checks
 
     def _suspend_clock(self, state, sync, now, *, correction=False):
-        self.clock_hold = clock_recovery.Hold(now, sync.get('generation', 0))
+        generation = sync.get('generation', 0)
+        self.clock_hold = self.clock_hold.restart(generation) if self.clock_hold else clock_recovery.Hold(now, generation)
         self._invalidate_wallet(state)
         self._cancel_retries(state, '校时挂起，原机会不重试')
         for order in state['orders'].values():
             if order['status'] in {'INTENT', 'PREPARED'}:
                 self._reject_send(state, order, 'SEND_GATE_REJECTED', ['校时挂起，未发送的旧意图已撤销'])
         config = state['instances'].get(state['active'], state)['config']
-        self.store.event('LIVE_CLOCK_SUSPENDED', at_us=now, generation=self.clock_hold.generation,
+        self.store.event('LIVE_CLOCK_SUSPENDED', at_us=now, generation=generation, **self.clock_hold.timing(),
                          clockEvidence=incident.clock(sync, now, correction, config['maxClockUs']),
                          anchorDeltaUs=sync.get('anchorDeltaUs') if correction else None,
                          uncertaintyUs=sync.get('uncertaintyUs'))
@@ -505,6 +540,9 @@ class Engine:
             return
         if state['wallet']['atUs'] < hold.first_at:
             hold.reason = '等待校时后的余额、授权和外部挂单复核'
+            health = self.account_health.snapshot()
+            if health['consecutiveFailures']:
+                hold.reason += ' · 上次失败于' + health['lastError']['message']
             return
         checks = self._execution_checks(state, inst, snap, now, budget=self._budget(inst), resuming=True)
         failed = [c['id'] for c in checks if not c['passed'] and not c.get('entryOnly')]
@@ -519,7 +557,7 @@ class Engine:
             return
         if self.live_enabled and self.clock_hold is hold:
             self.store.event('LIVE_CLOCK_RESUMED', at_us=now, generation=hold.generation,
-                             sinceUs=hold.since, samples=hold.count)
+                             **hold.timing(), samples=hold.count)
             self.clock_hold = None
 
     def _gates(self, state, inst, snap, now, *, budget, order_id=None):
@@ -938,7 +976,7 @@ class Engine:
                 "reconcile": self._reconcile,
                 "review_rejection": self._review_rejection,
                 "cancel": self._cancel,
-                "wallet": lambda _: self.sync_wallet(),
+                "wallet": lambda _: self.sync_wallet(background=True),
                 "prewarm": self._warm_market,
             }[action]
 
@@ -1583,6 +1621,7 @@ class Engine:
             if hasattr(type(self.transport), "credential_status")
             else {},
             accountSetup=self.account_setup.snapshot(),
+            accountHealth=self.account_health.snapshot(),
             accountRecovery=recovery.account_view(state, credentials),
             execution=self.execution_status(state, snap.get("market")),
             executionPolicy=liquidity_guard.policy(inst["config"] if inst else state["config"]),

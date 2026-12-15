@@ -15,7 +15,7 @@ from .sdk_compat import status as sdk_status
 from .book_metrics import public_minute
 from .book_freshness import POLICY_VERSION, REASONS as BOOK_REASONS
 from .time_sync import REASONS
-from . import incident
+from . import account_health, incident
 from .feed_health import POLICY_VERSION as HEALTH_POLICY_VERSION, connectivity, public_channel
 from .feed_recovery import public_view as recovery_view
 from .live_control import snapshot as live_control_snapshot
@@ -113,7 +113,7 @@ def clock_events(store):
     for event in store.control_events(kinds, limit=12):
         info = event['details']
         row = integer_fields(info, ('generation', 'previousGeneration', 'anchorDeltaUs', 'uncertaintyUs',
-                                    'previousBoundUs', 'samples', 'sinceUs'))
+                                    'previousBoundUs', 'samples', 'sinceUs', 'durationUs', 'adjustments'))
         if info.get('anchorReason') in {'initial', 'rollback', 'correction'}:
             row['anchorReason'] = info['anchorReason']
         if isinstance(info.get('clockEvidence'), dict):
@@ -191,8 +191,11 @@ def report(engine):
                 connectivity=connectivity(channels, clock, online=snap["feed"].get("status") != "offline"),
                 marketTiming=market_timing,
                 execution=engine.execution_status(market=snap.get("market")),
+                accountHealth=engine.account_health.snapshot(),
+                accountTransitions=[dict(account_health.public(e['details']), atUs=e['atUs'], type=e['type'])
+                                    for e in engine.store.control_events(tuple(account_health.EVENTS), limit=8)],
                 channels=channels, bookTiming=books, bookFreshnessPolicyVersion=POLICY_VERSION,
                 liveEnabled=engine.live_enabled is True,
                 liveControl=live_control_snapshot(engine.store, engine.live_enabled, getattr(engine, "clock_hold", None)),
                 entryDecision=entry_report(engine.store),
-                scope="public-feed-anonymous-entry-checks-execution-timing-and-stop-codes; excludes credentials, wallet, order-identities, positions, paths and raw audit payloads")
+                scope="public-feed-anonymous-entry-checks-execution-timing-account-read-health-and-stop-codes; excludes credentials, wallet, order-identities, positions, paths and raw audit payloads")

@@ -77,7 +77,7 @@ def checks(state, inst, snap, now, *, budget, context, order_id=None):
                  and 0 <= now - wallet["atUs"] <= cfg["maxWalletAgeUs"])
     add("wallet", "平台余额与授权", wallet_ok,
         "平台余额与授权快照有效" if wallet_ok else "可用余额尚未核对或已过期",
-        "点击只读核对余额；待赎回金额不作可用现金")
+        "首次请点击只读核对余额，已连接后自动复核。待赎回金额不作可用现金")
     add("external", "账户外部订单", not wallet.get("externalOrders"),
         "没有已知外部未结订单" if not wallet.get("externalOrders") else
         "账户存在未纳入V2的外部订单", "处理平台外部订单，再只读核对余额", "orders")
