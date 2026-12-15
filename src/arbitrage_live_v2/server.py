@@ -30,6 +30,7 @@ def make_server(engine, *, host="127.0.0.1", port=8782):
     csrf = secrets.token_urlsafe(32)
     diagnostic_downloads = DiagnosticDownloads()
     diagnostic_file = DiagnosticFile(engine.store.directory)
+    history_file = DiagnosticFile(engine.store.directory, history=True)
     static = Path(__file__).with_name("static")
 
     class Handler(BaseHTTPRequestHandler):
@@ -99,6 +100,7 @@ def make_server(engine, *, host="127.0.0.1", port=8782):
                     return self.send(200, engine.store.history(path.rsplit("/", 1)[-1], cursor))
                 files = {
                     "/": ("index.html", "text/html; charset=utf-8"),
+                    "/history.js": ("history.js", "text/javascript; charset=utf-8"),
                     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
                     "/style.css": ("style.css", "text/css; charset=utf-8"),
                 }
@@ -128,6 +130,18 @@ def make_server(engine, *, host="127.0.0.1", port=8782):
                     raise Rejected("请求必须是JSON对象")
                 if path == "/api/import":
                     result = engine.import_bundle(raw)
+                elif path in ("/api/audit/query", "/api/audit/export"):
+                    from .audit_history import report
+                    from .diagnostics import encode_report
+
+                    result = report(engine.store, data)
+                    if path == "/api/audit/export":
+                        try:
+                            saved = history_file.save(result)
+                        except OSError:
+                            saved = dict(saved=False, error="写入失败，请复制脱敏报告")
+                        return self.send(200, dict(ok=True, result=result, localFile=saved))
+                    return self.send(200, encode_report(result, history=True))
                 elif path == "/api/diagnostics/export":
                     from .diagnostics import report
 
@@ -138,9 +152,9 @@ def make_server(engine, *, host="127.0.0.1", port=8782):
                     except (OSError, Rejected, ValueError):
                         local_file = dict(saved=False, error="无法写入V2数据目录；可复制报告文本或尝试浏览器下载")
                     return self.send(200, dict(ok=True, result=result, download=download, localFile=local_file))
-                elif path == "/api/diagnostics/open":
+                elif path in ("/api/diagnostics/open", "/api/audit/open"):
                     try:
-                        result = diagnostic_file.open()
+                        result = (history_file if path == "/api/audit/open" else diagnostic_file).open()
                     except OSError:
                         raise Rejected("未能启动文本编辑器，请按页面显示的路径手动打开报告") from None
                 elif path == "/api/activate":

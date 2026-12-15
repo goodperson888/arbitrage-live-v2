@@ -104,6 +104,8 @@ class Store:
             PRIMARY KEY(kind,id));
           CREATE INDEX IF NOT EXISTS entity_status ON entities(kind,status,at_us);
           CREATE INDEX IF NOT EXISTS entity_owner ON entities(kind,owner);
+          CREATE INDEX IF NOT EXISTS event_time ON events(at_us);
+          CREATE INDEX IF NOT EXISTS event_kind_time ON events(kind,at_us);
           CREATE INDEX IF NOT EXISTS event_kind_seq ON events(kind,seq);
         """)
         self.db.execute("INSERT OR IGNORE INTO state VALUES(1, ?)", (canonical(initial_state()).decode(),))

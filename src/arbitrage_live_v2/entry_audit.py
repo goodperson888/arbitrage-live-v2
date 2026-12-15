@@ -142,6 +142,10 @@ def evidence(inst, view, budget, mode):
                 minOrderPolicy=inst['config']['minOrderPolicy'],
                 level=None if account.get('failureStopped') else account['step']+1,
                 counts=view.get('counts'),
+                strategyChecks={item['id']: item['status'] for group in view.get('groups', [])
+                                if group.get('id') == 'strategy' for item in group['checks']},
+                metrics={fact['label']: fact['value'] for fact in view.get('facts', [])
+                         if fact['label'] in ('ATR', '共享核心距离分数', '距离阈值（取绝对值）')},
                 preflight=[candidate(v) for v in view.get('candidates', [])],
                 preflightScope='candidate_snapshot_not_proof_of_signal_or_submission')
 

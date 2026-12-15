@@ -25,9 +25,16 @@ SAMPLE_INTS = ("beforeUs", "afterUs", "remoteUs", "precisionUs", "rttUs", "offse
 DIAGNOSTIC_FILENAME = "arbitrage-live-v2-diagnostics.json"
 
 
-def encode_report(value):
+def encode_report(value, *, history=False):
     if not isinstance(value, dict) or value.get("application") != "arbitrage-live-v2" or value.get("schemaVersion") != 1:
         raise ValueError("诊断报告无效，未生成下载文件")
+    if history:
+        if value.get("reportType") != "entryHistory":
+            raise ValueError("历史报告无效")
+        body = (json.dumps(value, ensure_ascii=False, allow_nan=False, indent=2) + "\n").encode("utf-8")
+        if len(body) > 24 * 1024 * 1024:
+            raise ValueError("历史报告过大，请缩短查询时段")
+        return body
     body = (json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
     if not 1 <= len(body) <= 262144:
         raise ValueError("诊断报告大小无效，未生成下载文件")

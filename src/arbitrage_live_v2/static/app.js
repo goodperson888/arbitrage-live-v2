@@ -5,14 +5,14 @@ let state, csrf, refreshBusy=false, eventsLoaded=false, configDirty=false, netwo
 let diagnosticsExpiresAt=0, credentialPosting=false;
 let eventBefore=null,eventLoading=false,eventRequestId=0,eventPaged=false;
 let lastStateReceivedAt=0, stateStale=true;
-const names={overview:'运行概览',strategy:'策略管理',orders:'订单与持仓',settings:'设置与风控'};
+const names={overview:'运行概览',strategy:'策略管理',orders:'订单与持仓',settings:'设置与风控',history:'历史排查'};
 const money=v=>v===null||v===undefined?'—':Number(v).toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:4});
 const time=us=>us?new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}).format(us/1000):'—';
 const short=v=>v?`${v.slice(0,10)}…${v.slice(-6)}`:'—';
 const statusNames={INTENT:'本地意图',PREPARED:'已签名未发送',SUBMITTING:'提交中',ACKNOWLEDGED:'已接受，待核对',PARTIAL:'部分确认，余量未决',UNKNOWN:'结果未知，冻结中',CANCEL_REQUESTED:'撤单核对中',FILLED:'全部确认',PARTIAL_FILLED:'部分成交，余量结束',CANCELED:'未成交已结束',REJECTED:'已拒绝',OPEN:'持仓待结算',RESOLVED:'官方已结算'};
 const openStates=new Set(['INTENT','PREPARED','SUBMITTING','ACKNOWLEDGED','PARTIAL','UNKNOWN','CANCEL_REQUESTED']);
 function notify(message,error=false){const box=$('#feedback');box.textContent=message;box.className=`notice${error?' danger':''}`;box.hidden=false;}
-async function api(path,body){const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),8000);try{const r=await fetch(path,{method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf||''},body:body===undefined?undefined:JSON.stringify(body),signal:controller.signal});const value=await r.json();if(!r.ok)throw Error(value.error||'请求失败');return value;}catch(e){if(e.name==='AbortError')throw Error('本机接口超过8秒未响应，请检查程序运行状态。');throw e;}finally{clearTimeout(timer);}}
+async function api(path,body,timeout=8000){const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),timeout);try{const r=await fetch(path,{method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf||''},body:body===undefined?undefined:JSON.stringify(body),signal:controller.signal});const value=await r.json();if(!r.ok)throw Error(value.error||'请求失败');return value;}catch(e){if(e.name==='AbortError')throw Error(`本机接口超过${timeout/1000}秒未响应，请检查程序运行状态。`);throw e;}finally{clearTimeout(timer);}}
 async function action(path,body,message){try{await api(path,body);notify(message);await refresh();await loadEvents();return true;}catch(e){notify(e.message,true);return false;}}
 function kv(parent,label,value,cls){const row=el('div',undefined,'kv');row.append(el('span',label),el('span',value,cls));parent.append(row);}
 function empty(parent,text){parent.replaceChildren(el('div',text,'empty'));}

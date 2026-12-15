@@ -18,14 +18,15 @@ FILENAME = "arbitrage-live-v2-diagnostics.txt"
 
 
 class DiagnosticFile:
-    def __init__(self, data_directory):
+    def __init__(self, data_directory, *, history=False):
         self.directory = Path(data_directory) / "diagnostics"
-        self.path = self.directory / FILENAME
+        self.path = self.directory / ("arbitrage-live-v2-history.txt" if history else FILENAME)
+        self.history = history
         self._lock, self._sha256 = threading.Lock(), None
 
     def save(self, value):
         # A BOM and CRLF make the actual saved file explicit for Windows Notepad.
-        body = codecs.BOM_UTF8 + encode_report(value).replace(b"\n", b"\r\n")
+        body = codecs.BOM_UTF8 + encode_report(value, history=self.history).replace(b"\n", b"\r\n")
         checksum = hashlib.sha256(body).hexdigest()
         with self._lock:
             if self.directory.is_symlink():
@@ -48,7 +49,7 @@ class DiagnosticFile:
             return dict(
                 saved=True,
                 path=str(self.path),
-                filename=FILENAME,
+                filename=self.path.name,
                 byteLength=len(body),
                 sha256=checksum,
                 encoding="UTF-8 BOM",
@@ -65,7 +66,7 @@ class DiagnosticFile:
             ):
                 raise Rejected("请先生成并保存诊断报告")
             if (
-                not 3 < self.path.stat().st_size <= 524288
+                not 3 < self.path.stat().st_size <= (32 * 1024 * 1024 if self.history else 524288)
                 or hashlib.sha256(self.path.read_bytes()).hexdigest() != self._sha256
             ):
                 raise Rejected("本机报告文件已变化，请重新生成")
