@@ -2,6 +2,10 @@
 
 仓库使用 GitHub Actions 的 **Build Windows (manual)** 流水线，只接受 `workflow_dispatch` 手动触发。推送代码、推送标签和提交 PR 均不会自动打包，也不会自动创建 Release。工作流文件必须先存在于仓库默认分支，Actions 页面才会显示手动入口。
 
+2026-12-15 已发布 [v0.2.25](https://github.com/goodperson888/arbitrage-live-v2/releases/tag/v0.2.25)。[手动构建 49560859169](https://github.com/goodperson888/arbitrage-live-v2/actions/runs/49560859169) 使用提交 `37d3e59ce892df7b0bff43081e040a29548ff115`。新增[账户核对自动重连和分步排查](history.md)。本地测试 829 项通过，Windows 828 项通过、1 项跳过（独立仓库不包含纸上适配器）。EXE 离线自检、覆盖升级、配置恢复与退出通过。Edge 诊断下载 4,347 字节，与预览一致。未发送真实订单。
+
+Windows 包共 23,400,846 字节，SHA-256 为 `a7cd4e02289124116bf1c9b45bc2936ad6e121e049422a806689821bab515131`。构建清单中 492 个文件逐一核验通过，GitHub Release 四个附件的 SHA-256 和大小均与本地产物匹配。固定下载链接返回 HTTP 200，校验文件及 ZIP 开头与原包一致，本机完整回下载超时。
+
 2026-12-15 已发布 [v0.2.24](https://github.com/goodperson888/arbitrage-live-v2/releases/tag/v0.2.24)。[手动构建 49515295159](https://github.com/goodperson888/arbitrage-live-v2/actions/runs/49515295159) 使用提交 `e1767247733aefca8ef4d9568ca04280e231a3d2`。Windows 测试 815 项通过、1 项跳过。新增[实盘方向受阻排查和每小时统计](history.md)。EXE 离线自检、覆盖升级、配置恢复与退出通过。Edge 诊断下载 3,971 字节，与预览一致。未发送真实订单。
 
 Windows 包共 23,389,779 字节，SHA-256 为 `7ab97c4101264816a6adc2e252fee8b2311cf4674722e09654ae14194f88a0bc`。清单内 492 个文件已逐一校验。从 GitHub Release 重新下载的 Windows 包和手动构建产物校验值一致。
