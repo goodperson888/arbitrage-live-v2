@@ -2,6 +2,10 @@
 
 仓库使用 GitHub Actions 的 **Build Windows (manual)** 流水线，只接受 `workflow_dispatch` 手动触发。推送代码、推送标签和提交 PR 均不会自动打包，也不会自动创建 Release。工作流文件必须先存在于仓库默认分支，Actions 页面才会显示手动入口。
 
+2026-12-15 已发布 [v0.2.23](https://github.com/goodperson888/arbitrage-live-v2/releases/tag/v0.2.23)。[手动构建 49504529795](https://github.com/goodperson888/arbitrage-live-v2/actions/runs/49504529795) 使用提交 `cb904753235e9a8555f201607f1d20d7c82931e4`。Windows 799 项通过、1 项跳过。新增[按北京时间排查与导出](history.md)。包内历史页面脚本、主脚本、样式和 HTML 与提交内容逐字节一致。EXE 启动、覆盖升级、离线退出、Edge 诊断下载通过，未发送真实订单。
+
+Windows 包共 23,371,200 字节，SHA-256 为 `82a095aff0503a7fef98d838b0cc9fa84a0da9b59ef641d65c52517b8a3055f6`。包内 492 个文件已按清单核验。GitHub 发布页四个附件的 SHA-256 与本地构建产物一致。
+
 2026-12-14 已发布 [v0.2.22](https://github.com/goodperson888/arbitrage-live-v2/releases/tag/v0.2.22)。[手动构建 49315827419](https://github.com/goodperson888/arbitrage-live-v2/actions/runs/49315827419) 使用提交 `055fcefc05a108e7475632bdeff596986ec1e64c`。本地 789 项通过，Windows 788 项通过、1 项跳过。校时恢复测试覆盖小幅调整、重大跳变、重复采样、未决订单、手动暂停、风控和过期机会。未连接真实账户，未发真实订单。
 
 Edge 诊断下载 3,971 字节，与页面预览一致。固定链接返回的文件头和大小匹配，完整下载在本机超时。通过 GitHub 发布接口取回四个附件并核验清单和校验值。Windows 包共 23,352,847 字节，SHA-256 为 `b34b855df04acb22e35b53be05a82633669c590bd3587a5eb0f8ec821d40253e`。
