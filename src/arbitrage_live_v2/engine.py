@@ -962,7 +962,7 @@ class Engine:
             dispatch.append(new["id"])
         return True
 
-    def enqueue(self, action, order_id=None):
+    def enqueue(self, action, order_id=None, *, review=None):
         key = f"{action}:{order_id or 'wallet'}"
         with self.lock:
             if self.closing:
@@ -974,7 +974,7 @@ class Engine:
             job = {
                 "submit": self._submit,
                 "reconcile": self._reconcile,
-                "review_rejection": self._review_rejection,
+                "review_rejection": lambda key: self._review_rejection(key, review),
                 "cancel": self._cancel,
                 "wallet": lambda _: self.sync_wallet(background=True),
                 "prewarm": self._warm_market,
@@ -1102,9 +1102,12 @@ class Engine:
                     self.transport.discard(key)
                 return
             self.core.require()
+            # Older total-budget plans gate in U. Keep those rules and report the signed
+            # shares and visible quantity independently of the fee-inclusive capacity.
+            quote['liquidity'].setdefault('quantity', order['execution']['shares'])
             order.update(status="SUBMITTING", prepared=prepared, updatedUs=now,
                          accountIdentity=recovery.identity(prepared.get("maker"), prepared.get("signer")),
-                         sendLiquidity=deepcopy(quote["liquidity"]),
+                         receiptPolicyVersion=1, sendLiquidity=deepcopy(quote["liquidity"]),
                          sendRiskProjection=risk.project(state, state["instances"][order["instanceId"]],
                                                          now, order["budget"], order_id=key))
             self._invalidate_wallet(state)
@@ -1148,7 +1151,7 @@ class Engine:
                 self._disable_live("unknown_order")
             elif result.get("rejected"):
                 code = str(result.get("code", "rejected"))
-                reason = ("FOK未能整单成交，平台已拒绝；零成交，不计输赢"
+                reason = ("FOK未能整单成交，撮合时限价内可成交量不足，平台已拒绝；零成交，不计输赢"
                           if code == "fok_not_filled" else code)
                 if code == "market_buy_minimum":
                     reason = "平台明确拒绝：费前买入本金低于最低金额；未成交、不推进档位，请审阅订单金额口径和总支出上限"
@@ -1266,8 +1269,9 @@ class Engine:
             return  # Manual reconcile first marks queued, bypassing this background cooldown.
         try:
             self._require_account(self.store.read())
-            if recovery.legacy_candidate(self.store.read(), order):
-                raise recovery.RecoveryError("legacy_review_required", "旧金额拒单缺少完整HTTP回执，不能自动解冻；恢复原账户后，使用“复核历史金额拒单”并核验平台无成交")
+            if candidate := recovery.legacy_candidate(self.store.read(), order):
+                label = recovery.review_label(candidate)
+                raise recovery.RecoveryError("legacy_review_required", f"缺少完整HTTP回执，不能自动解冻。核实平台无成交和扣款后，请用“复核{label}”")
             self._reconcile_note(key, "running", "querying", "正在只读查询平台订单与成交")
             result = self.transport.reconcile(order)
             self.apply_report(key, result)
@@ -1282,28 +1286,29 @@ class Engine:
                              "订单及成交核对完成" if done else "平台回执尚未最终确认，继续冻结并自动核对")
 
     def review_legacy_rejection(self, key, confirmation):
-        if confirmation != recovery.CONFIRMATION:
-            raise Rejected("请先核验平台订单和成交记录，并明确确认历史零成交；未查到本身不是零成交证据")
         with self.lock:
             state = self.store.read()
             if self.live_enabled:
                 raise Rejected("请先暂停实盘，再复核历史拒单")
-            if not recovery.legacy_candidate(state, state["orders"].get(key, {})):
-                raise Rejected("该单不符合历史金额拒单复核条件；保留UNKNOWN并核验远端ID")
+            candidate = recovery.legacy_candidate(state, state["orders"].get(key, {}))
+            if not candidate:
+                raise Rejected("该单不符合历史拒单复核条件；保留UNKNOWN并核验远端ID")
+            if confirmation != recovery.review_confirmation(candidate):
+                raise Rejected("请先核验平台订单、成交及资金记录，并明确确认无成交或扣款")
             self._require_account(state)
             if not hasattr(type(self.transport), "review_legacy_rejection"):
                 raise Rejected("当前通道不支持历史拒单复核，请使用完整安装包")
-            self._reconcile_note(key, "queued", "review_queued", "已提交历史金额拒单复核，完成前保持冻结")
-            self.enqueue("review_rejection", key)
+            self._reconcile_note(key, "queued", "review_queued", f"已提交{recovery.review_label(candidate)}复核，完成前保持冻结")
+            self.enqueue("review_rejection", key, review=candidate)
 
-    def _review_rejection(self, key):
+    def _review_rejection(self, key, confirmed):
         try:
             with self.lock:
                 state = self.store.read()
                 self._require_account(state)
                 order = state["orders"][key]
                 candidate = recovery.legacy_candidate(state, order)
-                if self.live_enabled or not candidate:
+                if self.live_enabled or not candidate or candidate != confirmed:
                     raise Rejected("复核条件已变化，保持原订单状态")
                 identity = self._identity()
             self._reconcile_note(key, "running", "reviewing", "正在原账户只读检查同市场订单与成交冲突")
@@ -1316,18 +1321,21 @@ class Engine:
                 self._require_account(state)
                 if self.live_enabled or identity != self._identity() or recovery.legacy_candidate(state, current) != candidate:
                     raise Rejected("复核期间账户或订单证据变化，保持原订单状态")
+                label = recovery.review_label(candidate)
+                fok = candidate.get('kind') == 'fok_not_filled'
                 old_reason = current["reason"]
                 current.update(status="REJECTED", reserve="0", updatedUs=self.clock(),
-                               rejectionCode="legacy_market_buy_minimum_reviewed",
+                               rejectionCode="legacy_fok_reviewed" if fok else "legacy_market_buy_minimum_reviewed",
                                legacyRejectionReview=dict(candidate, accountConflictCheck=evidence,
                                                           operatorConfirmed=True, originalReason=old_reason),
-                               reason="历史金额拒单：操作员确认平台无成交，同账户只读冲突检查通过；不计输赢，不推进档位")
+                               reason=f"{label}已确认无成交和扣款，原账户只读冲突检查通过。不计输赢，不推进档位")
                 self._clear_pending(state, current)
                 state["instances"][current["instanceId"]]["reason"] = current["reason"]
                 self._invalidate_wallet(state)
                 self.store.event("ORDER_LEGACY_REJECTION_REVIEWED", orderId=key,
-                                 evidence=current["legacyRejectionReview"], reserve="0", operatorConfirmed=True)
-            self._reconcile_note(key, "complete", "legacy_review_complete", "历史金额拒单复核完成；仅释放原冻结，不重发、不推进档位，仍为观察模式")
+                                 evidence=current["legacyRejectionReview"], rejectionCode=current["rejectionCode"],
+                                 reserve="0", operatorConfirmed=True)
+            self._reconcile_note(key, "complete", "legacy_review_complete", f"{label}复核完成，仅释放原冻结，不重发、不推进档位，仍为观察模式")
         except Exception as exc:
             self._reconcile_note(key, "failed", getattr(exc, "code", "review_failed"), safe_error(exc))
 
@@ -1350,14 +1358,24 @@ class Engine:
                 return
             inst = state["instances"][order["instanceId"]]
             account = inst["account"]
+            waiting = set(order.get("pendingSettlementIds", []))
             for fill in report.get("fills", []):
                 if fill["status"] != "CONFIRMED":
+                    if order["remoteId"] + ":" + fill["id"] not in state["fills"]:
+                        waiting.add(fill["id"])
                     continue
+                waiting.discard(fill["id"])
                 unique = order["remoteId"] + ":" + fill["id"]
                 evidence = dict(fill, orderId=key, **link(order))
                 if unique in state["fills"]:
-                    if state["fills"][unique] != evidence:
+                    old = state["fills"][unique]
+                    # A second CONFIRMED can carry a replacement transaction hash.
+                    fields = ("price", "quantity", "principal", "fee")
+                    if (old.get("orderId") != key or any(dec(old[k]) != dec(evidence[k]) for k in fields)
+                            or ("worstPrice" in old and dec(old["worstPrice"]) != dec(fill.get("worstPrice", fill["price"])))):
                         raise Rejected("相同成交ID的回执内容冲突")
+                    if fill.get("transactionHash") and fill["transactionHash"] != old.get("transactionHash"):
+                        old["transactionHash"] = fill["transactionHash"]
                     continue
                 quantity = dec(fill["quantity"], minimum="0.000001")
                 price, principal, fee = (
@@ -1367,7 +1385,7 @@ class Engine:
                 )
                 if abs(quantity * price - principal) > D("0.000001"):
                     raise Rejected("成交本金与数量价格不一致")
-                if price > dec(order["cap"]):
+                if max(price, dec(fill.get("worstPrice", price))) > dec(order["cap"]):
                     state["halted"] = "确认成交价格超过限价，已停止新增交易并保留实际账目"
                     self._disable_live("price_breach")
                 cost = principal + fee
@@ -1411,7 +1429,8 @@ class Engine:
                 state["halted"] = "真实成交超过订单预算，已停止新增交易并保留实际账目"
                 self._disable_live("budget_breach")
             order["reserve"] = str(max(D(0), dec(order["budget"]) - cost))
-            pending_chain = any(f["status"] not in {"CONFIRMED", "FAILED"} for f in report.get("fills", []))
+            order["pendingSettlementIds"] = sorted(waiting)
+            pending_chain = bool(waiting)
             if report.get("terminal") is True and not pending_chain:
                 expected = dec(report.get("originalQuantity", "0"), minimum=0)
                 order["status"] = (

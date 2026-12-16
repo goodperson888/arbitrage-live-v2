@@ -1,4 +1,4 @@
-"""Account continuity and explicit adjudication of old amount rejections.
+"""Account continuity and explicit adjudication of historical rejections.
 
 No keys, signatures, IO or strategy transitions are stored here. Missing remote
 orders never prove zero fill. Legacy text can only nominate an operator review.
@@ -8,6 +8,7 @@ import re
 from dataclasses import dataclass
 from decimal import Decimal as D
 
+from . import fok_receipt
 from .common import Rejected, dec, digest
 
 VERSION = 2
@@ -108,9 +109,28 @@ def minimum_message(message):
 
 def legacy_candidate(state, order):
     reason = order.get("reason", "")
-    if order.get("status") != "UNKNOWN" or not reason.startswith(PREFIX):
+    if order.get("status") != "UNKNOWN" or not isinstance(reason, str) or not reason.startswith(PREFIX):
         return None
-    result = minimum_message(reason[len(PREFIX):])
+    if reason == PREFIX + fok_receipt.MESSAGE:
+        execution = order.get('execution') or {}
+        prepared = order.get('prepared') or {}
+        market = order.get('market') or {}
+        side = order.get('side')
+        if ('receiptPolicyVersion' in order or side not in ('UP', 'DOWN') or not market.get('conditionId') or not order.get('tokenId')
+                or market.get('tokenByOutcome', {}).get(side) != order['tokenId']
+                or not identity(prepared.get('maker'), prepared.get('signer'))
+                or order.get('legacyRejectionReview') or order.get('rejectionEvidence')
+                or order.get('rejectionCode') or order.get('transactionsHashes')
+                or any(not re.fullmatch(r'[1-9][0-9]{0,24}', str(prepared.get(k)))
+                       or prepared.get(k) != execution.get(k) for k in ('makerAmount', 'takerAmount'))
+                or execution.get('rules', {}).get('orderType') != 'FOK'
+                or execution.get('rules', {}).get('side') != 'BUY'):
+            return None
+        result = dict(kind='fok_not_filled', principal=str(D(prepared['makerAmount'])/1000000),
+                      shares=str(D(prepared['takerAmount'])/1000000), market=market['conditionId'],
+                      token=order['tokenId'], side=side)
+    else:
+        result = minimum_message(reason[len(PREFIX):])
     if not result or order.get("remoteId") or order.get("tradeIds") or order.get("integrityIssue"):
         return None
     try:
@@ -125,6 +145,14 @@ def legacy_candidate(state, order):
     except (Rejected, KeyError, TypeError):
         return None
     return dict(version=VERSION, **result, automaticRelease=False, requiresOperatorConfirmation=True)
+
+
+def review_label(candidate):
+    return '历史FOK拒单' if candidate.get('kind') == 'fok_not_filled' else '历史金额拒单'
+
+
+def review_confirmation(candidate):
+    return fok_receipt.CONFIRMATION if candidate.get('kind') == 'fok_not_filled' else CONFIRMATION
 
 
 def account_view(state, credentials):

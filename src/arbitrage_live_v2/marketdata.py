@@ -155,6 +155,7 @@ class Feed:
         self.ask_receipts = {}
         self.labels, self.health = {}, {}
         self.book_revisions, self.book_checks = {}, {}
+        self.book_cursors = {}
         self.clock = dict(status="unsynced", atUs=0, uncertaintyUs=1000000)
         self.features = Features(core, store.read().get("features")) if not core.error else None
         self.running = False
@@ -170,6 +171,7 @@ class Feed:
     def _clear_books(self):
         self.books, self.book_revisions, self.book_checks = {}, {}, {}
         self.diagnostic_bids, self.tick_events = {}, {}
+        self.book_cursors.clear()
         self.ask_receipts.clear()
         self.recovery.lag.clear()
 
@@ -260,6 +262,31 @@ class Feed:
             return deepcopy(dict(market=self.market, books=self._diagnostic_books(),
                 feed=dict(timeSync=self.time_basis.view(self.clock, at_us=now)), labels=self.labels))
 
+    def _accept_sequence(self, side, change, snapshot):
+        # NEX mirrors each update on both outcome tokens. Bid-only changes
+        # advance the cursor too, but must never renew ask freshness.
+        previous = self.book_cursors.get(side)
+        epoch, seq = change.get('epoch'), change.get('seq')
+        if not snapshot and side not in self.books:
+            return False
+        if epoch is None and seq is None:
+            if snapshot:
+                self.book_cursors.pop(side, None)
+                return True
+            if previous is None:
+                return True
+        elif isinstance(epoch, str) and epoch and type(seq) is int and seq >= 0:
+            if previous and previous[0] == epoch:
+                if seq < previous[1] or (not snapshot and seq == previous[1]):
+                    return False
+            if snapshot or previous is None or (epoch == previous[0] and seq == previous[1] + 1):
+                self.book_cursors[side] = (epoch, seq)
+                return True
+        # The stream owner reconnects and resubscribes on failure. Invalidate
+        # while holding the feed lock so no decision can see a gapped book.
+        self._clear_books()
+        raise Rejected('盘口推送序号不连续，已清空盘口并等待重新订阅')
+
     def book_event(self, raw, received=None, *, receipt_kind="market_stream"):
         received = self.now_us() if received is None else received
         items = raw if isinstance(raw, list) else [raw]
@@ -303,6 +330,10 @@ class Feed:
                             self.recovery.observe_delta(outcome, source, received - source)
                         else:
                             self.recovery.lag.pop(outcome, None)
+                    # Observe lag even while waiting for a baseline, but never
+                    # install an incremental book without that baseline.
+                    if receipt_kind == 'market_stream' and not self._accept_sequence(outcome, change, kind == 'book'):
+                        continue
                     # This independent view never refreshes asks or their verification.
                     old_bid = self.diagnostic_bids.get(outcome)
                     if (kind == 'book' or change.get('side') == 'BUY') and (not old_bid or source >= old_bid['sourceUs']):

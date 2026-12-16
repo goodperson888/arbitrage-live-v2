@@ -4,6 +4,7 @@ from decimal import Decimal, InvalidOperation
 
 from .account_health import EVENTS as ACCOUNT_EVENTS
 from .common import digest
+from . import fok_receipt, recovery
 from .pricing import fresh
 
 VERSION = 1
@@ -233,12 +234,18 @@ def public_report(store):
         item = dict(atUs=event['atUs'], stage=event['type'], code=key, message=LABELS[key])
         if event['type'] == 'ORDER_UNKNOWN':
             item.update(code='unknown', message='订单结果未知，冻结中，必须先对账')
+            if raw.get('reason') == recovery.PREFIX + fok_receipt.MESSAGE:
+                item.update(code='legacy_fok', message='旧回执提示 FOK 无法整单成交，仍需复核')
         if event['type'] == 'ORDER_ACK':
             status = raw.get('status')
             item['status'] = status if status in ('REJECTED', 'UNKNOWN', 'ACKNOWLEDGED') else 'UNKNOWN'
             rejection = raw.get('rejectionCode')
             item['rejectionCode'] = rejection if rejection in ('market_buy_minimum', 'fok_not_filled') else 'other'
             proof = mapping(raw.get('rejectionEvidence'))
+            if rejection == 'fok_not_filled' and item['status'] == 'REJECTED':
+                item.update(code=rejection, message='FOK 限价内无法整单成交，平台拒绝，零成交')
+                if proof.get('source') == 'venue_http_400_fok':
+                    item['httpStatus'] = 400
             if rejection == 'market_buy_minimum':
                 item.update(code='market_buy_minimum', message='平台明确拒绝：费前买入本金低于最低金额')
                 for name in ('principal', 'minimumPrincipal'):

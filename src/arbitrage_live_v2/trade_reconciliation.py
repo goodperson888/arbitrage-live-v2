@@ -4,16 +4,72 @@ Neither a missing list nor a terminal order status proves a zero fill. Receipt
 trade ids and matched quantity remain obligations until independently resolved.
 """
 
-from decimal import Decimal as D
+from decimal import Decimal as D, ROUND_HALF_UP
 
 from .common import Rejected, dec
+from .pricing import fee_per_share
 
 MAX_SCAN_ROWS = 5000
 
 
+def account_trades(client, **filters):
+    # SDK 0.22 requires a decimal string even for the obsolete empty fee flag.
+    # Normalize only this field before SDK validation. Never use it to price a fill.
+    if not hasattr(client, '_ctx'):
+        return client.list_account_trades(**filters).iter_items()
+    from polymarket._internal.actions import account
+    from polymarket.pagination import Paginator
+
+    def fetch(cursor):
+        path, params = account.build_list_account_trades_request(cursor=cursor, **filters)
+        page = client._ctx.secure_clob.get_json(path, params=params)
+        if isinstance(page, dict) and isinstance(page.get('data'), list):
+            for row in page['data']:
+                if isinstance(row, dict) and row.get('fee_rate_bps') in ('', None):
+                    row['fee_rate_bps'] = '0'
+        return account.parse_account_trades_page(page)
+
+    return Paginator(fetch=fetch).iter_items()
+
+
+def levels(trade, order):
+    # NEX may group different maker prices under one settlement ID. A BUY
+    # against a BUY of the complementary token mints a binary pair for 1.
+    makers = getattr(trade, 'maker_orders', ())
+    quantity = dec(trade.size, minimum='0.000001')
+    if not makers:
+        return [(dec(trade.price, minimum='0.000001', maximum=1), quantity)]
+    result = []
+    tokens = set(order['market']['tokenByOutcome'].values())
+    for maker in makers:
+        token = str(maker.asset_id)
+        price = dec(maker.price, minimum='0.000001', maximum='0.999999')
+        if token != order['tokenId'] and token in tokens and maker.side == 'BUY':
+            price = 1 - price
+        elif token != order['tokenId'] or maker.side != 'SELL':
+            raise Rejected('结算组内做市方代币或方向不匹配，继续冻结')
+        result.append((price, dec(maker.matched_amount, minimum='0.000001')))
+    if sum(q for _, q in result) != quantity:
+        raise Rejected('结算组明细数量与总份额冲突，继续冻结')
+    return sorted(result)
+
+
+def settlement(trade, order):
+    schedule = order['fee']
+    rate = dec(schedule.get('rate', order.get('execution', {}).get('rules', {}).get('rate')), minimum=0, maximum=1)
+    exponent = dec(schedule['exponent'], minimum=0, maximum=10)
+    parts = levels(trade, order)
+    principal = sum(q * p for p, q in parts)
+    fee = sum((q * fee_per_share(p, rate, exponent)).quantize(D('0.00001'), rounding=ROUND_HALF_UP)
+              for p, q in parts)
+    return dict(id=str(trade.id), status=trade.status, quantity=str(trade.size),
+                price=str(principal / dec(trade.size)), principal=str(principal), fee=str(fee),
+                transactionHash=trade.transaction_hash, worstPrice=str(max(p for p, _ in parts)))
+
+
 def collect(client, remote, order):
     associated = tuple(getattr(remote, "associate_trades", ()) or ())
-    required = set(associated) | set(order.get("tradeIds", []))
+    required = set(associated) | set(order.get("tradeIds", [])) | set(order.get("pendingSettlementIds", []))
     if len(required) > 200:
         raise Rejected("订单关联成交数量异常，结果未确认，资金继续冻结")
     found = {}
@@ -31,7 +87,7 @@ def collect(client, remote, order):
         if key in found:
             previous = found[key]
             if any(getattr(previous, k) != getattr(trade, k) for k in
-                   ("taker_order_id", "asset_id", "market", "side", "trader_side", "price", "size", "fee_rate_bps")):
+                   ("taker_order_id", "asset_id", "market", "side", "trader_side", "price", "size")) or levels(previous, order) != levels(trade, order):
                 raise Rejected("重复成交ID的数量、价格或关联冲突，资金继续冻结")
             # A second query may see confirmation advance, but never downgrade it.
             if previous.status == "CONFIRMED":
@@ -39,7 +95,7 @@ def collect(client, remote, order):
         found[key] = trade
 
     for trade_id in sorted(required):
-        for trade in client.list_account_trades(id=trade_id).iter_items():
+        for trade in account_trades(client, id=trade_id):
             if str(trade.id) != trade_id:
                 raise Rejected("按成交ID查询返回了其他成交，资金继续冻结")
             accept(trade, linked=True)
@@ -47,9 +103,9 @@ def collect(client, remote, order):
     if not associated or known < dec(remote.size_matched):
         # Official GET /data/trades is authenticated and paginated. Filter by
         # market/token, then match the exact taker order id before any accounting.
-        for index, trade in enumerate(client.list_account_trades(
+        for index, trade in enumerate(account_trades(client,
             market=order["market"]["conditionId"], asset_id=order["tokenId"]
-        ).iter_items()):
+        )):
             if index >= MAX_SCAN_ROWS:
                 raise Rejected("账户成交核对超过单次安全扫描上限，结果未确认，资金继续冻结")
             accept(trade)

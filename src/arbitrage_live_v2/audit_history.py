@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import sqlite3
 
-from . import __version__, account_health, availability, entry_audit as audit, incident, live_control
+from . import __version__, account_health, availability, entry_audit as audit, incident, live_control, fok_receipt, recovery
 from .common import Rejected
 
 SLOT = 300_000_000
@@ -106,8 +106,47 @@ def _entry(row, data):
         row.setdefault('preflight', []).append(candidate)
 
 
+REVIEW = {
+    'remote_id_required': '缺少远端订单 ID，空查询不能证明零成交',
+    'legacy_review_required': '等待操作员复核历史拒单',
+    'legacy_review_complete': '历史拒单复核已完成',
+    'conflicting_activity': '同市场存在订单或成交冲突，保持冻结',
+    'review_failed': '历史拒单复核失败，保持冻结',
+    'scan_incomplete': '只读扫描未完成，保持冻结',
+    'query_failed': '平台查询失败，保持冻结',
+    'credentials_missing': '等待恢复原账户凭据',
+    'review_queued': '历史拒单已提交复核',
+    'complete': '订单核对完成', 'pending': '订单尚未最终确认', 'queued': '订单已提交核对',
+}
+
+
+def _order_evidence(row, data):
+    if row['type'] == 'ORDER_SUBMITTING':
+        depth = audit.mapping(data.get('liquidity'))
+        # Only the pre-send snapshot, never an assertion about the matching engine.
+        fields = {k: v for k in ('cap','availableShares','quantity','requiredShares','availableBudget','budget')
+                  if (v := _number(depth.get(k))) is not None}
+        if fields:
+            row['sendDepth'] = fields
+    if row['type'] in ('ORDER_ACK', 'ORDER_UNKNOWN', 'ORDER_LEGACY_REJECTION_REVIEWED'):
+        durations = audit.mapping(audit.mapping(data.get('executionTiming')).get('durations'))
+        for k in ('recognitionToSendUs','httpResponseUs'):
+            if type(durations.get(k)) is int and 0 <= durations[k] < 86_400_000_000:
+                row[k] = durations[k]
+    if row['type'] == 'ORDER_UNKNOWN' and data.get('reason') == recovery.PREFIX + fok_receipt.MESSAGE:
+        row.update(code='legacy_fok', message='旧版 HTTP 回执提示 FOK 无法整单成交，结果未知，需复核')
+    if row['type'] == 'ORDER_LEGACY_REJECTION_REVIEWED' and data.get('rejectionCode') == 'legacy_fok_reviewed':
+        row.update(code='legacy_fok_reviewed', message='历史 FOK 拒单已复核，释放冻结，不推进档位')
+    if row['type'] == 'ORDER_RECONCILE_STATUS':
+        code = data.get('code')
+        if isinstance(code, str) and code in REVIEW:
+            row.update(code=code, message=REVIEW[code])
+
+
 def _event(at, kind, data, db):
     row = dict(time=_time(at), type=kind, message=GROUPS[GROUP[kind]][kind])
+    if kind.startswith('ORDER_'):
+        _order_evidence(row, data)
     if data.get('mode') in ('live', 'observe'):
         row['mode'] = data['mode']
     if data.get('side') in ('UP', 'DOWN'):
@@ -166,7 +205,9 @@ def _event(at, kind, data, db):
             if data.get('rejectionCode') == 'market_buy_minimum':
                 row['message'] = audit.LABELS['market_buy_minimum']
             elif data.get('rejectionCode') == 'fok_not_filled':
-                row['message'] = 'FOK 未整单成交，平台拒绝'
+                row.update(code='fok_not_filled', message='FOK 限价内无法整单成交，平台拒绝，零成交')
+                if audit.mapping(data.get('rejectionEvidence')).get('source') == 'venue_http_400_fok':
+                    row['httpStatus'] = 400
     elif kind.endswith('_REJECTED'):
         reason = audit.code(data.get('reason') or data.get('reasons'))
         if reason in ('depth', 'minimum', 'precision', 'fee', 'risk', 'book', 'clock', 'market_buy_minimum'):
@@ -246,6 +287,7 @@ def report(store, data):
            f'AND kind IN ({",".join("?" for _ in kinds)}) ORDER BY at_us,seq')
     total = 0
     groups = {}
+    previous_review = None
     # Separate WAL reader: no engine lock, no account reads, one consistent snapshot.
     with closing(sqlite3.connect(store.path.as_uri() + '?mode=ro', uri=True)) as db:
         db.execute('BEGIN')
@@ -259,6 +301,16 @@ def report(store, data):
             slot['count'] += 1
             details = audit.mapping(json.loads(body))
             event = _event(at, kind, details, db)
+            # Group repeat checks only for the same local order, outcome and five-minute slot.
+            # Keep order IDs entirely outside the report, including intermediate event objects.
+            review_key = None
+            if kind == 'ORDER_RECONCILE_STATUS' and details.get('orderId') and 'code' in event:
+                review_key = (slot['start'], details['orderId'], event['code'], details.get('status'))
+                if previous_review == review_key:
+                    last = slot['events'][-1]
+                    last.update(through=event['time'], records=last.get('records', 1)+1)
+                    continue
+            previous_review = review_key
             if view == 'all' and kind in ('ENTRY_CHECK', 'ATTEMPT', 'ORDER_SUBMITTING'):
                 _signal(groups, slot, event, details)
             if kind == 'ENTRY_CHECK':

@@ -69,11 +69,13 @@ def evaluate(levels, budget, cap, fee, config, *, quantity=None):
     settings = policy(config)
     budget, cap = dec(budget, minimum="0.01"), dec(cap)
     rate, exponent = dec(fee["rate"]), dec(fee["exponent"])
-    capacity, count = D(0), 0
+    capacity, count, visible = D(0), 0, D(0)
     for raw_price, raw_size in levels:
         price, size = dec(raw_price), dec(raw_size)
         if not (0 < price <= cap and size > 0):
             continue
+        if quantity is None:
+            visible += size
         size = size if quantity is not None else size.quantize(D(".01"), rounding=ROUND_FLOOR)
         if not size:
             continue
@@ -94,7 +96,7 @@ def evaluate(levels, budget, cap, fee, config, *, quantity=None):
     required = budget * 100 / maximum
     allowed = capacity * maximum >= budget * 100
     result = dict(settings, effectiveUsagePct=str(maximum), allowed=allowed, budget=str(budget), cap=str(cap),
-                  availableBudget=str(capacity), requiredBudget=str(required), eligibleLevels=count,
+                  availableBudget=str(capacity), availableShares=str(visible), requiredBudget=str(required), eligibleLevels=count,
                   usagePct=str(budget * 100 / capacity) if capacity else None)
     result["message"] = (
         f"限价{cap}内{count}档累计可承接{capacity:.4f}U（含费）；"

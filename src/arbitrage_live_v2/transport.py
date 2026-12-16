@@ -4,12 +4,12 @@ import os
 import re
 import threading
 from dataclasses import asdict
-from decimal import Decimal as D, ROUND_FLOOR, ROUND_HALF_UP
+from decimal import Decimal as D, ROUND_FLOOR
 
 from .common import SECRET_KEYS, Rejected, dec, digest, now_us
-from .pricing import fee_per_share
+from .trade_reconciliation import account_trades, settlement
 from .credential_bootstrap import FIELDS, bootstrap, require_sdk, validate_values
-from . import recovery
+from . import fok_receipt, recovery
 
 
 def rejection_message(message):
@@ -148,6 +148,8 @@ class VenueTransport:
                 http2=options.http2,
                 follow_redirects=False,
             )
+            if transport is getattr(ctx, 'secure_clob', None):
+                replacement.event_hooks['response'].append(fok_receipt.observe)
             transport._client = replacement
             previous.close()
         if self._clock_injected and hasattr(client, "_sign_order"):
@@ -294,12 +296,21 @@ class VenueTransport:
         # The host persists SUBMITTING before entering this method. No retry here.
         signed = self.prepared.pop(order["id"])
         try:
-            result = self.client.post_order(signed)
+            with fok_receipt.capture() as seen:
+                result = self.client.post_order(signed)
         except Exception as exc:
             # Only the SDK's structured HTTP rejection is allowed through the
             # scrubber. Arbitrary exceptions can contain signed request bodies.
             from polymarket.errors import RequestRejectedError
             if isinstance(exc, RequestRejectedError):
+                if (exc.status == 400 and exc.code is None and exc.restriction is None
+                        and str(exc) == fok_receipt.MESSAGE and seen == ['http_400']
+                        and fok_receipt.eligible(signed, order)):
+                    return dict(rejected=True, code='fok_not_filled', message=fok_receipt.MESSAGE,
+                                rejectionEvidence=dict(source='venue_http_400_fok', httpStatus=400))
+                if rejection_message(str(exc)) == fok_receipt.MESSAGE:
+                    # Do not let an ambiguous new response appear as a pre-0.2.26 legacy candidate.
+                    raise Rejected('FOK拒单回执不完整或存在冲突，保持UNKNOWN，禁止自动重试') from None
                 definite = definite_amount_rejection(exc)
                 if definite:
                     return definite
@@ -308,6 +319,9 @@ class VenueTransport:
             raise
         if not result.ok:
             message = rejection_message(getattr(result, "message", ""))
+            if result.code == 'fok_not_filled' and seen and (
+                    seen != ['structured'] or not fok_receipt.eligible(signed, order)):
+                raise Rejected('FOK拒单回执不完整或存在冲突，保持UNKNOWN，禁止自动重试')
             if result.code == "unknown" or getattr(result, "order_id", None) or getattr(result, "trade_ids", ()):
                 raise Rejected("平台返回无法确定是否接受的回执；必须按UNKNOWN核对；" + message)
             return dict(rejected=True, code=result.code, **(dict(message=message) if message else {}))
@@ -319,8 +333,8 @@ class VenueTransport:
             # A timeout before acknowledgement has no verifiable remote identity.
             # Empty open-order lists and 404s do not prove that the intent never filled.
             self.open_orders()
-            list(client.list_account_trades(market=order["market"]["conditionId"]).iter_items())
-            raise recovery.RecoveryError("remote_id_required", "缺少远端订单ID；已查询订单和成交，空结果不能证明零成交。请关联平台已核验ID；历史金额拒单可使用专门复核入口，资金继续冻结")
+            list(account_trades(client, market=order["market"]["conditionId"]))
+            raise recovery.RecoveryError("remote_id_required", "缺少远端订单ID；已查询订单和成交，空结果不能证明零成交。请关联平台已核验ID；符合条件的历史拒单可使用专门复核入口，资金继续冻结")
         remote = client.get_order(order_id=order["remoteId"])
         if (
             str(remote.asset_id) != order["tokenId"]
@@ -338,19 +352,9 @@ class VenueTransport:
         from .trade_reconciliation import collect
 
         executions, missing = collect(client, remote, order)
-        trades = []
-        for t in executions:
-            rate = dec(t.fee_rate_bps, minimum=0, maximum=10000) / 10000
-            price, quantity = dec(t.price), dec(t.size)
-            fee = (quantity * fee_per_share(price, rate, dec(order["fee"]["exponent"]))).quantize(
-                D("0.00001"), rounding=ROUND_HALF_UP
-            )
-            trades.append(
-                dict(id=str(t.id), status=t.status, quantity=str(quantity), price=str(price),
-                     fee=str(fee), principal=str(quantity * price), transactionHash=t.transaction_hash)
-            )
-        # Even a terminal matching-engine status waits for all associated chain executions.
-        pending = missing or any(t["status"] not in {"CONFIRMED", "FAILED"} for t in trades)
+        trades = [settlement(t, order) for t in executions]
+        # NEX FAILED may later become CONFIRMED, including after a restart.
+        pending = missing or any(t["status"] != "CONFIRMED" for t in trades)
         settled = sum((dec(t["quantity"]) for t in trades), D(0))
         if dec(remote.size_matched) > settled:
             pending = True
@@ -370,8 +374,8 @@ class VenueTransport:
         from .trade_reconciliation import MAX_SCAN_ROWS
         counts = dict(matchingOpenOrders=0, matchingTrades=0)
         streams = (("matchingOpenOrders", client.list_open_orders().iter_items()),
-                   ("matchingTrades", client.list_account_trades(
-                       market=order["market"]["conditionId"], asset_id=order["tokenId"]).iter_items()))
+                   ("matchingTrades", account_trades(client,
+                       market=order["market"]["conditionId"], asset_id=order["tokenId"])))
         for key, items in streams:
             for index, row in enumerate(items):
                 if index >= MAX_SCAN_ROWS:

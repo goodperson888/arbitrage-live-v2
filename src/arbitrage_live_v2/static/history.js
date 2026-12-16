@@ -61,6 +61,15 @@
       e.message,e.records&&`合并 ${e.records} 条`];
     box.append(el('div',title.filter(Boolean).join(' · ')));
     const facts=Object.entries(e.metrics||{}).map(([k,v])=>`${k} ${v}`);
+    if(e.sendDepth){
+      const d=e.sendDepth;
+      facts.push(`发送前本地快照 · 限价 ${d.cap??'未知'}`);
+      if(d.availableShares!=null)facts.push(`限价内共 ${d.availableShares} 份 · 本单 ${d.quantity??'未知'} 份`);
+      else if(d.availableBudget!=null)facts.push(`限价内可承接 ${d.availableBudget} U · 本单预算 ${d.budget??'未知'} U`);
+    }
+    if(e.httpStatus)facts.push(`HTTP ${e.httpStatus}`);
+    if(e.recognitionToSendUs!=null)facts.push(`识别至发送 ${ms(e.recognitionToSendUs)}`);
+    if(e.httpResponseUs!=null)facts.push(`请求往返 ${ms(e.httpResponseUs)}`);
     if(e.accountRead)facts.push(accountFacts(e.accountRead));
     if(e.unmet)facts.push('未通过 '+e.unmet.join('、'));
     if(e.waiting)facts.push('等待 '+e.waiting.join('、'));

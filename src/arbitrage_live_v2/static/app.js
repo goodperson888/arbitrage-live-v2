@@ -221,7 +221,19 @@ function renderMarket(){
 function orderRecoveryCell(o){
   const box=idCell(o.remoteId,`${statusNames[o.status]||o.status}${o.reason?' · '+o.reason:''}`);
   if(o.reconciliation){const r=o.reconciliation;box.append(el('p',`最近核对 ${time(r.atUs)}：${r.message}`,r.status==='failed'?'error-text':'muted'));}
-  if(o.legacyReview){box.append(el('p','旧金额拒单可专门复核；需要原账户及你确认平台无成交，空查询不会自动解冻。','muted'));box.append(button('复核历史金额拒单',async()=>{if(!confirm('请先在Polymarket核验本笔市场的订单与成交记录，确认没有本单成交或扣款。程序随后只读检查同市场冲突；查询失败或有冲突均保持冻结。确认后仅结束这笔历史拒单，不推进档位、不重发、不自动开启实盘。是否确认已核验无成交？'))return;await action('/api/orders/review-legacy-rejection',{orderId:o.id,confirmation:'确认平台无此单成交，复核历史金额拒单'},'已提交历史拒单复核，结果见本订单核对进度；完成前保持冻结。');},'quiet'));}
+  const d=o.sendLiquidity;
+  if(d?.availableBudget&&!d.quantity)box.append(el('p',`发送前本地快照 · 限价 ${d.cap} · 限价内可承接 ${d.availableBudget} U · 本单预算 ${d.budget} U`,'muted'));
+  if(d?.quantity)box.append(el('p',`发送前本地快照 · 限价 ${d.cap} · 限价内共 ${d.availableShares} 份 · 本单 ${d.quantity} 份`,'muted'));
+  if(o.legacyReview){
+    const fok=o.legacyReview.kind==='fok_not_filled';
+    const label=fok?'复核历史FOK拒单':'复核历史金额拒单';
+    const confirmation=fok?'确认平台无此单成交或扣款，复核历史FOK拒单':'确认平台无此单成交，复核历史金额拒单';
+    box.append(el('p',fok?'旧回执提示限价内无法整单成交。请在原账户核验成交与资金记录，确认没有本单成交和扣款后再复核。':'旧金额拒单可专门复核，需要原账户及你确认平台无成交，空查询不会自动解冻。','muted'));
+    box.append(button(label,async()=>{
+      if(!confirm(`${label} · ${time(o.createdUs)} · ${o.side} · ${o.market.slug} · 冻结 ${money(o.reserve)} U\n请在原账户核对平台成交和资金记录。只读查询有冲突或失败时保持冻结。通过后只释放本单冻结，不推进档位、不重发，不开启实盘。确认已核实本单无成交、无扣款？`))return;
+      await action('/api/orders/review-legacy-rejection',{orderId:o.id,confirmation},'已提交历史拒单复核，结果见本订单核对进度。完成前保持冻结。');
+    },'quiet'));
+  }
   return box;
 }
 function renderOrders(){const note=$('#order-recovery');note.textContent=state.accountRecovery?.message||'';note.hidden=!state.accountRecovery?.sameAccountRequired;table($('#order-list'),['本地订单 / 实例','市场 / 方向','预算 / 冻结','实际确认','状态','操作'],[...state.orders].reverse().map(o=>{const act=el('div');if(openStates.has(o.status)){act.append(button('核对',()=>action('/api/orders/reconcile',{orderId:o.id},'已提交只读核对，结果见该笔订单下方的核对进度。')));if(o.remoteId)act.append(button('撤单并核对',()=>action('/api/orders/cancel',{orderId:o.id},'已安排撤单；资金在成交核对后释放。'),'quiet danger'));}return[idCell(o.id,`${short(o.instanceId)} · ${o.attempt>1?'重试'+(o.attempt-1):'首次'}`),idCell(o.market.slug,o.side),`${money(o.budget)} / ${money(o.reserve)} U`,`${money(o.confirmedQuantity)} 份 / ${money(o.confirmedCost)} U`,orderRecoveryCell(o),act];}),'尚无真实订单。观察模式不会创建成交记录。');table($('#positions'),['持仓 / 实例','方向 / 市场','数量 / 成本','结果 / 损益','状态'],[...state.positions].reverse().map(p=>[idCell(p.id,short(p.instanceId)),idCell(p.market.slug,p.side),`${money(p.quantity)} 份 / ${money(p.cost)} U`,p.pnl===undefined?'等待官方结果':`${p.won?'胜':'负'} / ${money(p.pnl)} U`,idCell(p.resolution?.conditionId,`${statusNames[p.status]}${p.collateralStatus?' · '+p.collateralStatus:''}`)]),'暂无真实持仓。');const select=$('#unknown-select'),old=select.value;select.replaceChildren();state.orders.filter(o=>o.status==='UNKNOWN'&&!o.remoteId).forEach(o=>{const opt=el('option',`${short(o.id)} · ${o.side}`);opt.value=o.id;select.append(opt);});if(!select.children.length){const opt=el('option','没有待关联订单');opt.value='';select.append(opt);}if([...select.options].some(o=>o.value===old))select.value=old;}
@@ -258,6 +270,8 @@ function eventExplanation(event, parent){
     parent.append(el('p',d.causeLabel||'旧版只记录连续性中断，未保存具体来源，不能反推是网络还是盘口问题。','warning'));
     if(d.durationUs!==undefined)parent.append(el('p',`持续 / 间隔 ${(d.durationUs/1e6).toFixed(1)} 秒。未决订单继续核对；轮次是否重置遵循策略gapReset。`,'muted'));
     if(d.firstUnavailable){const f=d.firstUnavailable;parent.append(el('p',`首次不可用：校时 ${f.clockStatus}；UP ${f.books?.UP?.fresh?'新鲜':'缺失或过期'}；DOWN ${f.books?.DOWN?.fresh?'新鲜':'缺失或过期'}。`));}
+  }else if(event.type==='ORDER_ACK'&&d.status==='REJECTED'&&d.rejectionCode==='fok_not_filled'){
+    parent.append(el('p','撮合时限价内无法整单成交，平台已拒绝。零成交，不计输赢，不推进档位。'));
   }else if(event.type==='ORDER_ACK'&&d.rejectionCode==='market_buy_minimum'){
     const r=d.rejectionEvidence||{};
     parent.append(el('p',d.reason||'平台明确拒绝：费前买入本金低于最低金额。','warning'));
@@ -270,7 +284,7 @@ async function loadEvents({older=false}={}){
   try{const before=older&&eventBefore?`&beforeSeq=${eventBefore}`:'',events=await api(`/api/events?view=${view}&limit=20${before}`),p=$('#events');
     if(requestId!==eventRequestId||view!==$('#event-view').value)return;
     if(!older){p.replaceChildren();eventBefore=null;}p.classList.remove('empty');
-    const labels={ACCOUNT_READ_FAILED:'账户核对失败',ACCOUNT_READER_RESET:'已释放旧查询连接，等待重新核对',ACCOUNT_READ_RECOVERED:'账户核对已恢复',WALLET_SAMPLE_SUPERSEDED:'余额快照已丢弃',LIVE_CLOCK_SUSPENDED:'校时异常，实盘暂时挂起',LIVE_CLOCK_RESUMED:'校时与执行复核通过，实盘已恢复',PUBLIC_FEED_RECOVERY_STARTED:'公共行情开始重连',PUBLIC_FEED_RECOVERY_RESULT:'公共行情重连结果',ORDER_RECONCILE_STATUS:'订单核对进度',ORDER_LEGACY_REJECTION_REVIEWED:'历史金额拒单已复核',CREDENTIALS_RESTORED:'原账户凭据已恢复',ENTRY_CHECK:'入场检查',DATA_GAP:'数据连续性中断',ATTEMPT:'策略生成入场意图',PROBE_SEEN:'首次1U理论探测',OBSERVED_INTENT:'观察到机会（未发送）',RISK_REJECTED:'账户或风控拦截',EXECUTION_RULE_REJECTED:'本地订单约束拦截',RESIZE_REJECTED:'当前档位扩额深度不足',SIGN_GATE_REJECTED:'签名前复查拦截',SEND_GATE_REJECTED:'发送前复查拦截',PREPARE_REJECTED:'签名准备失败',ORDER_ACK:'平台订单回执',ORDER_INTENT:'本地订单意图',ORDER_SUBMITTING:'订单开始发送',LIVE_STOPPED:'实盘已停止',LIVE_ENABLED:'明确开启实盘',LIVE_PAUSED:'暂停请求',APPLICATION_CLOCK_ANCHORED:'应用时间基准已锚定',PROCESS_STARTED:'进程启动（默认观察）',WALLET_RECONCILED:'余额核对完成',ORDER_UNKNOWN:'订单结果未知，等待对账'};
+    const labels={ACCOUNT_READ_FAILED:'账户核对失败',ACCOUNT_READER_RESET:'已释放旧查询连接，等待重新核对',ACCOUNT_READ_RECOVERED:'账户核对已恢复',WALLET_SAMPLE_SUPERSEDED:'余额快照已丢弃',LIVE_CLOCK_SUSPENDED:'校时异常，实盘暂时挂起',LIVE_CLOCK_RESUMED:'校时与执行复核通过，实盘已恢复',PUBLIC_FEED_RECOVERY_STARTED:'公共行情开始重连',PUBLIC_FEED_RECOVERY_RESULT:'公共行情重连结果',ORDER_RECONCILE_STATUS:'订单核对进度',ORDER_LEGACY_REJECTION_REVIEWED:'历史拒单已复核',CREDENTIALS_RESTORED:'原账户凭据已恢复',ENTRY_CHECK:'入场检查',DATA_GAP:'数据连续性中断',ATTEMPT:'策略生成入场意图',PROBE_SEEN:'首次1U理论探测',OBSERVED_INTENT:'观察到机会（未发送）',RISK_REJECTED:'账户或风控拦截',EXECUTION_RULE_REJECTED:'本地订单约束拦截',RESIZE_REJECTED:'当前档位扩额深度不足',SIGN_GATE_REJECTED:'签名前复查拦截',SEND_GATE_REJECTED:'发送前复查拦截',PREPARE_REJECTED:'签名准备失败',ORDER_ACK:'平台订单回执',ORDER_INTENT:'本地订单意图',ORDER_SUBMITTING:'订单开始发送',LIVE_STOPPED:'实盘已停止',LIVE_ENABLED:'明确开启实盘',LIVE_PAUSED:'暂停请求',APPLICATION_CLOCK_ANCHORED:'应用时间基准已锚定',PROCESS_STARTED:'进程启动（默认观察）',WALLET_RECONCILED:'余额核对完成',ORDER_UNKNOWN:'订单结果未知，等待对账'};
     for(const v of events){const row=el('div',undefined,'event'),stamp=el('time',time(v.atUs)),detail=el('details'),d=v.details||{},hint=v.type==='ENTRY_CHECK'?` · ${d.mode==='live'?'实盘':'观察'} · ${d.label||'检查记录'}`:v.type==='ORDER_ACK'?` · ${statusNames[d.status]||d.status||'待核对'}`:'',title=el('summary',`${labels[v.type]||v.type}${hint} · #${v.seq}`);detail.append(title);eventExplanation(v,detail);const raw=el('details');raw.append(el('summary','技术详情 JSON'),el('pre',JSON.stringify(v.details,null,2)));detail.append(raw);row.append(stamp,detail);p.append(row);}
     if(events.length)eventBefore=events.at(-1).seq;
     if(!p.childElementCount)p.append(el('p','此分类暂无记录；旧版普通等待未独立记录，更新后开始积累。可切换分类查看已有历史。','empty'));

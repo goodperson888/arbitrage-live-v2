@@ -4,6 +4,8 @@
 
 Windows免安装包通过仓库 **Actions → Build Windows (manual) → Run workflow** 手动生成，下载产物后完整解压并运行`Start-Observe.cmd`。无需安装Python。推送、PR或标签不会自动打包。具体步骤见[Windows手动打包](docs/windows-build.md)。
 
+**0.2.26** 新增 [NEX 行情序号与成交对账](docs/history.md#nex)。 识别完整的 HTTP 400 FOK 整单未成交回执，零成交释放本单冻结，不推进档位。旧版仅保存了错误文字的订单，请先核对原账户成交和资金记录，再使用「订单与持仓 → 复核历史FOK拒单」。详见[历史拒单和盘口证据](docs/history.md)。
+
 **0.2.25（Windows包已发布）** 在运行概览查看账户只读核对状态、上次成功、连续失败和分步耗时。余额与授权查询成功后，还须取回外部挂单并确认资金状态未变。任一步失败会使本次资金快照失效。连续 3 次网络故障会释放独立的查询连接，下次使用已有凭据重新连接，两次释放至少间隔 60 秒。无需为网络故障反复恢复 API。详情见[账户核对与恢复](docs/history.md)。
 
 **0.2.24（Windows包已发布）** 在「历史排查」选择「全部排查事件」，点击「实盘方向信号受阻」下的时间即可定位到当时的双侧盘口、WebSocket 卖盘、REST 核验与校时证据。可按小时查采样覆盖、盘口和校时有效率，以及实盘开启期间的执行条件通过率。详见[统计口径与历史证据限制](docs/history.md)。
@@ -38,7 +40,7 @@ Windows免安装包通过仓库 **Actions → Build Windows (manual) → Run wor
 
 此前 **0.2.10** 修复覆盖旧目录后残留SDK版本描述文件导致账户连接被误拦截的问题。Windows程序先核验本版本exe、SDK文件和版本描述文件的清单哈希，再从本包精确读取0.22.0版本；旧版描述文件不会抢先覆盖检测。缺文件或程序混用仍拒绝，并明确显示实际版本与恢复步骤。脱敏报告新增SDK版本诊断。详见[SDK覆盖升级验收](docs/sdk-overlay-acceptance-2026-12-11.md)。首页紧凑布局和准备总状态继续保留。
 
-[下载Windows最新版（固定链接）](https://github.com/goodperson888/arbitrage-live-v2/releases/latest/download/arbitrage-live-v2-windows-x64.zip)；**0.2.24已发布，已核验发行附件**，见[本次Windows发行验收](docs/windows-build.md)。[0.2.19发行记录](docs/windows-0.2.19-acceptance-2026-12-14.md)保留。[0.2.18发行记录](docs/windows-0.2.18-acceptance-2026-12-14.md)保留。[0.2.16发行记录](docs/windows-0.2.16-acceptance-2026-12-14.md)保留。[0.2.15发行记录](docs/windows-0.2.15-acceptance-2026-12-13.md)和[0.2.14发行记录](docs/windows-acceptance-2026-12-13.md)保留。另见[本地代理配置与排障](docs/network-settings.md)、[0.2.3静止盘口发行验收](docs/book-release-acceptance-2026-12-08.md)及[0.2.2校时与固定下载验收](docs/clock-release-acceptance-2026-12-08.md)。0.2.0构建记录保留在[Windows发行验收](docs/windows-acceptance-2026-12-08.md)。
+[下载Windows最新版（固定链接）](https://github.com/goodperson888/arbitrage-live-v2/releases/latest/download/arbitrage-live-v2-windows-x64.zip)；各版本核验细节见[本次Windows发行验收](docs/windows-build.md)。[0.2.19发行记录](docs/windows-0.2.19-acceptance-2026-12-14.md)保留。[0.2.18发行记录](docs/windows-0.2.18-acceptance-2026-12-14.md)保留。[0.2.16发行记录](docs/windows-0.2.16-acceptance-2026-12-14.md)保留。[0.2.15发行记录](docs/windows-0.2.15-acceptance-2026-12-13.md)和[0.2.14发行记录](docs/windows-acceptance-2026-12-13.md)保留。另见[本地代理配置与排障](docs/network-settings.md)、[0.2.3静止盘口发行验收](docs/book-release-acceptance-2026-12-08.md)及[0.2.2校时与固定下载验收](docs/clock-release-acceptance-2026-12-08.md)。0.2.0构建记录保留在[Windows发行验收](docs/windows-acceptance-2026-12-08.md)。
 
 ## 本地启动
 
