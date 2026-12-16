@@ -135,6 +135,16 @@ def _order_evidence(row, data):
         for k in ('recognitionToSendUs','httpResponseUs'):
             if type(durations.get(k)) is int and 0 <= durations[k] < 86_400_000_000:
                 row[k] = durations[k]
+    if row['type'] in ('ORDER_ACK', 'ORDER_UNKNOWN'):
+        info = fok_receipt.public(data.get('receipt'))
+        if info:
+            row['receipt'] = info
+            if row['type'] == 'ORDER_UNKNOWN':
+                row.update(code=info['reason'], message='结果未知，冻结中 · ' + info['message'])
+        elif row['type'] == 'ORDER_UNKNOWN' and data.get('reason') == fok_receipt.OLD_AMBIGUOUS:
+            row.update(code='ambiguous_fok_v1', message='旧版 FOK 回执信息不足，未保存原始响应')
+    if row['type'] == 'ORDER_LEGACY_REJECTION_REVIEWED' and data.get('rejectionCode') == 'manual_v1_reviewed':
+        row.update(code='manual_v1_reviewed', message='旧版试单经人工确认和账户复核，已释放本单冻结')
     if row['type'] == 'ORDER_UNKNOWN' and data.get('reason') == recovery.PREFIX + fok_receipt.MESSAGE:
         row.update(code='legacy_fok', message='旧版 HTTP 回执提示 FOK 无法整单成交，结果未知，需复核')
     if row['type'] == 'ORDER_LEGACY_REJECTION_REVIEWED' and data.get('rejectionCode') == 'legacy_fok_reviewed':

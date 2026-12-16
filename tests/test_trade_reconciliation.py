@@ -127,6 +127,8 @@ def test_absent_associations_and_multiple_sdk_pages_find_all_actual_fills():
 
 
 def test_pinned_sdk_recognizes_official_canceled_placement_without_retry():
+    import httpx
+    from arbitrage_live_v2 import fok_receipt
     from polymarket._internal.actions.orders.post import parse_order_response
 
     sdk = SDKStub()
@@ -134,13 +136,15 @@ def test_pinned_sdk_recognizes_official_canceled_placement_without_retry():
 
     def post(signed):
         calls.append(signed)
-        return parse_order_response(dict(success=True, errorMsg="", orderID="fixture",
-                                         status="canceled", makingAmount="0", takingAmount="0"))
+        body = dict(success=True, errorMsg="", orderID="fixture", status="canceled", makingAmount="0", takingAmount="0")
+        fok_receipt.observe(httpx.Response(200, request=httpx.Request('POST', 'https://mock.invalid/order'), json=body))
+        return parse_order_response(body)
 
     sdk.post_order = post
     transport = VenueTransport(client=sdk)
     transport.prepare(request())
     result = transport.submit(request())
+    assert result.pop('receipt')['reason'] == 'sdk_rejected'
     assert result == dict(rejected=True, code="canceled", message="Order canceled at placement") and len(calls) == 1
     with pytest.raises(KeyError):
         transport.submit(request())

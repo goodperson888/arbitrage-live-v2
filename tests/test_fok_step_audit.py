@@ -372,6 +372,8 @@ def test_simulation_fields_match_pinned_sdk_integer_encoding(tick, cap, budget):
 
 
 def test_raw_official_fok_rejection_is_recognized_by_the_pinned_sdk():
+    import httpx
+    from arbitrage_live_v2 import fok_receipt
     from polymarket._internal.actions.orders.post import parse_order_response
     from arbitrage_live_v2.transport import VenueTransport
     from test_transport import SDKStub, request
@@ -381,13 +383,20 @@ def test_raw_official_fok_rejection_is_recognized_by_the_pinned_sdk():
 
     def post(signed):
         calls.append(signed)
-        return parse_order_response(dict(success=False,
+        response = httpx.Response(200, request=httpx.Request('POST', 'https://mock.invalid/order'), json=dict(success=False,
             errorMsg="order couldn't be fully filled. FOK orders are fully filled or killed.",
             orderID="", status="", makingAmount="", takingAmount=""))
+        fok_receipt.observe(response)
+        return parse_order_response(response.json())
     sdk.post_order = post
     transport = VenueTransport(client=sdk)
-    transport.prepare(request())
-    response = transport.submit(request())
+    intent = dict(request(), remoteId=None)  # Only reconciled orders have a remote ID.
+    transport.prepare(intent)
+    response = transport.submit(intent)
     assert response["rejected"] and response["code"] == "fok_not_filled"
     assert response["message"] == "order couldn't be fully filled. FOK orders are fully filled or killed."
     assert len(calls) == 1
+    assert response['receipt']['reason'] == 'structured'
+    transport.prepare(request())
+    with pytest.raises(Rejected, match='UNKNOWN'):
+        transport.submit(request())  # A conflicting remote ID must block zero-fill classification.

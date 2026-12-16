@@ -109,18 +109,22 @@ def minimum_message(message):
 
 def legacy_candidate(state, order):
     reason = order.get("reason", "")
-    if order.get("status") != "UNKNOWN" or not isinstance(reason, str) or not reason.startswith(PREFIX):
+    if order.get('status') != 'UNKNOWN' or not isinstance(reason, str):
         return None
-    if reason == PREFIX + fok_receipt.MESSAGE:
+    old_manual = (reason == fok_receipt.OLD_AMBIGUOUS and order.get('manualTest') is True
+                  and order.get('receiptPolicyVersion') == 1 and 'receipt' not in order)
+    if not old_manual and not reason.startswith(PREFIX):
+        return None
+    if old_manual or reason == PREFIX + fok_receipt.MESSAGE:
         execution = order.get('execution') or {}
         prepared = order.get('prepared') or {}
         market = order.get('market') or {}
         side = order.get('side')
-        if ('receiptPolicyVersion' in order or side not in ('UP', 'DOWN') or not market.get('conditionId') or not order.get('tokenId')
+        if (('receiptPolicyVersion' in order and not old_manual) or side not in ('UP', 'DOWN') or not market.get('conditionId') or not order.get('tokenId')
                 or market.get('tokenByOutcome', {}).get(side) != order['tokenId']
                 or not identity(prepared.get('maker'), prepared.get('signer'))
                 or order.get('legacyRejectionReview') or order.get('rejectionEvidence')
-                or order.get('rejectionCode') or order.get('transactionsHashes')
+                or order.get('rejectionCode') or order.get('transactionsHashes') or order.get('transactionHashes')
                 or any(not re.fullmatch(r'[1-9][0-9]{0,24}', str(prepared.get(k)))
                        or prepared.get(k) != execution.get(k) for k in ('makerAmount', 'takerAmount'))
                 or execution.get('rules', {}).get('orderType') != 'FOK'
@@ -129,9 +133,24 @@ def legacy_candidate(state, order):
         result = dict(kind='fok_not_filled', principal=str(D(prepared['makerAmount'])/1000000),
                       shares=str(D(prepared['takerAmount'])/1000000), market=market['conditionId'],
                       token=order['tokenId'], side=side)
+        if old_manual:
+            # v0.2.27/28 discarded the body. Only nominate an intact manual BUY for
+            # an operator decision. A failed query or silence is never a release.
+            end = market.get('endUs')
+            signed = identity(prepared.get('maker'), prepared.get('signer'))
+            if (not signed or order.get('accountIdentity') != signed or type(end) is not int
+                    or type(order.get('createdUs')) is not int or not 0 < order['createdUs'] < end
+                    or order.get('nominalAmount') != '1' or order.get('attempt') != 1
+                    or order.get('retryContext') or order.get('retryOf')
+                    or order.get('cycleId') != 'manual-' + str(order.get('id'))
+                    or (order.get('reconciliation') or {}).get('code') == 'conflicting_activity'):
+                return None
+            result.update(kind='manual_v1', afterUs=end, orderFingerprint=digest(dict(
+                key=order['id'], prepared=prepared, market=market, execution=execution,
+                created=order['createdUs'], reserve=order.get('reserve'), budget=order.get('budget'))))
     else:
         result = minimum_message(reason[len(PREFIX):])
-    if not result or order.get("remoteId") or order.get("tradeIds") or order.get("integrityIssue"):
+    if order.get("reviewConflict") or not result or order.get("remoteId") or order.get("tradeIds") or order.get("integrityIssue"):
         return None
     try:
         prepared = order.get("prepared") or {}
@@ -148,10 +167,14 @@ def legacy_candidate(state, order):
 
 
 def review_label(candidate):
+    if candidate.get('kind') == 'manual_v1':
+        return '旧版试单'
     return '历史FOK拒单' if candidate.get('kind') == 'fok_not_filled' else '历史金额拒单'
 
 
 def review_confirmation(candidate):
+    if candidate.get('kind') == 'manual_v1':
+        return fok_receipt.REVIEW
     return fok_receipt.CONFIRMATION if candidate.get('kind') == 'fok_not_filled' else CONFIRMATION
 
 

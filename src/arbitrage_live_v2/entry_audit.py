@@ -253,6 +253,10 @@ def public_report(store):
                     parsed = number(proof.get(name))
                     if parsed is not None:
                         item[name] = parsed
+        if receipt := fok_receipt.public(raw.get('receipt')):
+            item['receipt'] = receipt
+        elif raw.get('reason') == fok_receipt.OLD_AMBIGUOUS:
+            item.update(code='ambiguous_fok_v1', message='旧版 FOK 回执信息不足，未保存原始响应')
         rejections.append(item)
     return dict(version=VERSION, decisions=decisions, gaps=gaps, executionResults=rejections,
                 scope='anonymous-checks-and-numeric-order-preflight; no account or order identities')

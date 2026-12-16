@@ -89,6 +89,7 @@
       for(const [side,book] of Object.entries(e.firstUnavailable.books))facts.push(side+(book.fresh?' 盘口新鲜':' 盘口缺失或过期'));
     }
     if(facts.length)box.append(el('div',facts.join(' · '),'muted'));
+    if(e.receipt)box.append(receiptDetails(e.receipt));
     network(box,e);
     for(const c of e.preflight||[]){
       const reason={minimum:'最低份额拦截',depth:'深度不足',precision:'精度不符',fee:'费率不可用',book:'盘口不可用'};

@@ -14,7 +14,7 @@ from .core import run_config_hash
 from .pricing import fresh, quote_budget
 from . import amounts, availability, incident
 from .account_health import AccountHealth
-from . import recovery, manual_test
+from . import recovery, manual_test, fok_receipt
 from .transport import DisabledTransport, rejection_message
 
 UNRESOLVED = {"INTENT", "PREPARED", "SUBMITTING", "ACKNOWLEDGED", "PARTIAL", "UNKNOWN", "CANCEL_REQUESTED"}
@@ -1133,7 +1133,7 @@ class Engine:
             quote['liquidity'].setdefault('quantity', order['execution']['shares'])
             order.update(status="SUBMITTING", prepared=prepared, updatedUs=now,
                          accountIdentity=recovery.identity(prepared.get("maker"), prepared.get("signer")),
-                         receiptPolicyVersion=1, sendLiquidity=deepcopy(quote["liquidity"]),
+                         receiptPolicyVersion=fok_receipt.VERSION, sendLiquidity=deepcopy(quote["liquidity"]),
                          sendRiskProjection=risk.project(state, state["instances"][order["instanceId"]],
                                                          now, order["budget"], order_id=key))
             self._invalidate_wallet(state)
@@ -1157,11 +1157,12 @@ class Engine:
                 self._invalidate_wallet(state)
                 state["orders"][key].update(status="UNKNOWN", reason=safe_error(exc), updatedUs=self.clock())
                 current = state["orders"][key]
+                current["receipt"] = fok_receipt.public(getattr(exc, "receipt", None))
                 current["executionTiming"] = self.timings.snapshot(key, "unknown")
                 if current.get("comparisonEvidence"):
                     current["comparisonEvidence"].update(transportCallStartedUs=call_started_us,
                                                          transportReturnedUs=current["updatedUs"])
-                self.store.event("ORDER_UNKNOWN", orderId=key, reason=safe_error(exc),
+                self.store.event("ORDER_UNKNOWN", orderId=key, reason=safe_error(exc), receipt=current["receipt"],
                                  comparisonEvidence=evidence_copy(current),
                                  executionTiming=deepcopy(current["executionTiming"]), **link(current))
                 self._disable_live("unknown_order")
@@ -1171,13 +1172,15 @@ class Engine:
         with self.store.transaction() as state:
             self._invalidate_wallet(state)
             order = state["orders"][key]
+            if receipt := fok_receipt.public(result.get("receipt")):
+                order["receipt"] = receipt
             if result.get("rejected") and (result.get("remoteId") or result.get("tradeIds")
                                             or result.get("code") == "unknown"):
                 order.update(status="UNKNOWN", reason="拒单回执包含矛盾或不确定证据，禁止自动重试")
                 self._disable_live("unknown_order")
             elif result.get("rejected"):
                 code = str(result.get("code", "rejected"))
-                reason = ("FOK未能整单成交，撮合时限价内可成交量不足，平台已拒绝；零成交，不计输赢"
+                reason = ("FOK未能整单成交，平台已拒绝；零成交，不计输赢"
                           if code == "fok_not_filled" else code)
                 if code == "market_buy_minimum":
                     reason = "平台明确拒绝：费前买入本金低于最低金额；未成交、不推进档位，请审阅订单金额口径和总支出上限"
@@ -1217,6 +1220,7 @@ class Engine:
                                                    transportCallStartedUs=call_started_us,
                                                    transportReturnedUs=order["updatedUs"])
             self.store.event("ORDER_ACK", orderId=key, status=order["status"], remoteId=order["remoteId"],
+                             receipt=order.get("receipt"),
                              rejectionCode=order.get("rejectionCode"), venueMessage=order.get("venueMessage"),
                              rejectionEvidence=order.get("rejectionEvidence"),
                              reason=order.get("reason"),
@@ -1320,6 +1324,8 @@ class Engine:
             candidate = recovery.legacy_candidate(state, state["orders"].get(key, {}))
             if not candidate:
                 raise Rejected("该单不符合历史拒单复核条件；保留UNKNOWN并核验远端ID")
+            if self.clock() < candidate.get('afterUs', 0):
+                raise Rejected('请等本场结束，再核对原账户成交与扣款记录')
             if confirmation != recovery.review_confirmation(candidate):
                 raise Rejected("请先核验平台订单、成交及资金记录，并明确确认无成交或扣款")
             self._require_account(state)
@@ -1338,6 +1344,8 @@ class Engine:
                 if self.live_enabled or not candidate or candidate != confirmed:
                     raise Rejected("复核条件已变化，保持原订单状态")
                 identity = self._identity()
+                if candidate.get('kind') == 'manual_v1' and (not identity or self.clock() < candidate['afterUs']):
+                    raise Rejected('原账户身份或场次结束时间未核准，保持冻结')
             self._reconcile_note(key, "running", "reviewing", "正在原账户只读检查同市场订单与成交冲突")
             evidence = self.transport.review_legacy_rejection(deepcopy(order))
             if (evidence.get("scanComplete") is not True or evidence.get("matchingOpenOrders") != 0
@@ -1346,24 +1354,30 @@ class Engine:
             with self.lock, self.store.transaction() as state:
                 current = state["orders"][key]
                 self._require_account(state)
-                if self.live_enabled or identity != self._identity() or recovery.legacy_candidate(state, current) != candidate:
+                if (self.live_enabled or identity != self._identity() or self.clock() < candidate.get('afterUs', 0)
+                        or recovery.legacy_candidate(state, current) != candidate):
                     raise Rejected("复核期间账户或订单证据变化，保持原订单状态")
                 label = recovery.review_label(candidate)
-                fok = candidate.get('kind') == 'fok_not_filled'
+                reviewed_code = {'manual_v1': 'manual_v1_reviewed', 'fok_not_filled': 'legacy_fok_reviewed'}.get(
+                    candidate.get('kind'), 'legacy_market_buy_minimum_reviewed')
                 old_reason = current["reason"]
                 current.update(status="REJECTED", reserve="0", updatedUs=self.clock(),
-                               rejectionCode="legacy_fok_reviewed" if fok else "legacy_market_buy_minimum_reviewed",
+                               rejectionCode=reviewed_code,
                                legacyRejectionReview=dict(candidate, accountConflictCheck=evidence,
                                                           operatorConfirmed=True, originalReason=old_reason),
                                reason=f"{label}已确认无成交和扣款，原账户只读冲突检查通过。不计输赢，不推进档位")
                 self._clear_pending(state, current)
-                state["instances"][current["instanceId"]]["reason"] = current["reason"]
+                if not current.get("manualTest"):
+                    state["instances"][current["instanceId"]]["reason"] = current["reason"]
                 self._invalidate_wallet(state)
                 self.store.event("ORDER_LEGACY_REJECTION_REVIEWED", orderId=key,
                                  evidence=current["legacyRejectionReview"], rejectionCode=current["rejectionCode"],
-                                 reserve="0", operatorConfirmed=True)
+                                 reserve="0", operatorConfirmed=True, **link(current))
             self._reconcile_note(key, "complete", "legacy_review_complete", f"{label}复核完成，仅释放原冻结，不重发、不推进档位，仍为观察模式")
         except Exception as exc:
+            if getattr(exc, 'code', None) == 'conflicting_activity' and confirmed.get('kind') == 'manual_v1':
+                with self.lock, self.store.transaction() as state:
+                    state['orders'][key]['reviewConflict'] = True
             self._reconcile_note(key, "failed", getattr(exc, "code", "review_failed"), safe_error(exc))
 
     def _cancel(self, key):

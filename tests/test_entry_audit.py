@@ -210,6 +210,8 @@ def test_public_evidence_tolerates_malformed_nested_legacy_fields(env, bad):
 
 
 def test_exact_venue_http400_amount_rejection_is_zero_fill_and_never_arms_fok_retry(audit_env):
+    import httpx
+    from arbitrage_live_v2 import fok_receipt
     from polymarket.errors import RequestRejectedError
 
     e = audit_env
@@ -218,7 +220,10 @@ def test_exact_venue_http400_amount_rejection_is_zero_fill_and_never_arms_fok_re
 
     def reject(signed):
         e.transport.posts += 1
-        raise RequestRejectedError('invalid amount for a marketable BUY order ($0.96), min size: 1', status=400)
+        message = 'invalid amount for a marketable BUY order ($0.96), min size: 1'
+        fok_receipt.observe(httpx.Response(400, request=httpx.Request('POST', 'https://mock.invalid/order'),
+                                           json={'error': message}))
+        raise RequestRejectedError(message, status=400)
 
     sdk.post_order = reject
     venue = VenueTransport(client=sdk)
@@ -245,6 +250,19 @@ def test_exact_venue_http400_amount_rejection_is_zero_fill_and_never_arms_fok_re
         assert ack['details']['rejectionEvidence'] == order['rejectionEvidence']
     finally:
         venue.close()
+
+
+def test_minimum_without_http_capture_cannot_release():
+    from polymarket.errors import RequestRejectedError
+
+    sdk = SDKStub()
+    error = RequestRejectedError('invalid amount for a marketable BUY order ($0.96), min size: 1', status=400)
+    sdk.post_order = lambda _: (_ for _ in ()).throw(error)
+    venue = VenueTransport(client=sdk)
+    venue.prepared['local'] = object()
+    with pytest.raises(Rejected, match='UNKNOWN') as rejected:
+        venue.submit(dict(request(), remoteId=None))
+    assert rejected.value.receipt['responses'] == 0 and rejected.value.receipt['httpStatus'] == 400
 
 
 @pytest.mark.parametrize('status,message', [

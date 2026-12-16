@@ -136,3 +136,164 @@ def test_history_compacts_only_repeated_checks_of_same_order_and_omits_raw_text(
     events=data['slots'][0]['events']
     assert events[0]['code']=='legacy_fok' and events[1]['records']==2 and len(events)==3
     assert data['count']==4 and 'private-' not in json.dumps(data)
+
+
+@pytest.mark.parametrize('status,body,reason,released', [
+    (400, dict(error=MSG,orderID=''), 'http_400', True),
+    (400, dict(error=MSG,orderID=None,tradeIDs=[],makingAmount='0.00'), 'http_400', True),
+    (400, dict(error=MSG,code='FOK_ORDER_NOT_FILLED_ERROR',success=False), 'http_400', True),
+    (200, dict(STRUCTURED,takingAmount='0.000000',makingAmount='0.00'), 'structured', True),
+    (400, dict(error=MSG,orderID='private-remote-id'), 'conflict', False),
+    (400, dict(error=MSG,code='unknown'), 'extra', False),
+    (400, dict(error=MSG,details={'signature':'private-secret'},privateName='private-body'), 'extra', False),
+    (400, dict(error=MSG,success=True), 'conflict', False),
+    (400, dict(error=MSG,tradeIDs=['private-trade-id']), 'conflict', False),
+    (400, dict(error=MSG,transactionsHashes=['private-hash']), 'conflict', False),
+    (400, dict(error=MSG,makingAmount='1'), 'conflict', False),
+    (200, dict(STRUCTURED,status='matched'), 'conflict', False),
+    (200, dict(STRUCTURED,errorMsg='invalid nonce',takingAmount='1'), 'conflict', False),
+    (200, dict(STRUCTURED,errorMsg='invalid nonce',orderID='private-x'), 'conflict', False),
+    (200, dict(STRUCTURED,errorMsg='invalid nonce',tradeIDs=['private-trade']), 'conflict', False),
+    (200, dict(STRUCTURED,errorMsg='invalid nonce',filled=True), 'other', False),
+    (400, dict(error='private-secret private-address'), 'other', False),
+    (400, dict(error='private-'+ 'x'*5000), 'oversize', False),
+    (None, None, 'timeout', False),
+])
+def test_manual_receipt_archive(env,monkeypatch,status,body,reason,released):
+    from test_manual_test import setup, send, manual
+    instance=setup(env)
+    env.feed.value['books']['DOWN'].update(asks=[['0.69','16757.704512']],minOrderSize='5')
+    calls=mock_submit(env,monkeypatch,status,body)
+    preview=manual.preview(env.engine,dict(side='DOWN',customCap='0.9'))
+    key=send(env,dict(token=preview['token'],confirmation=manual.CONFIRM))
+    state=env.store.read()
+    order=state['orders'][key]
+    assert order['receipt']['reason']==reason and calls==['/order']
+    assert order['status']==('REJECTED' if released else 'UNKNOWN')
+    assert order['reserve']==('0' if released else '1.02')
+    assert order['execution']['shares']=='1.1111' and state['instances'][instance]['account']['step']==0
+    assert not recovery.legacy_candidate(state,order) and not state['fills']
+    record=next(e for e in env.store.events() if e['type'] in ('ORDER_ACK','ORDER_UNKNOWN'))
+    history=audit_history.report(env.store,dict(startUs=record['atUs']-1,endUs=record['atUs']+1,view='order'))
+    result=next(e for e in history['slots'][0]['events'] if e['type']==record['type'])
+    ordinary=diagnostics.report(env.engine)['entryDecision']['executionResults'][0]
+    assert result['receipt']==ordinary['receipt']==order['receipt']
+    assert 'private-' not in json.dumps([env.store.events(),order,history,ordinary])
+    if reason=='extra' and 'details' in body:
+        assert result['receipt']['extra']==[{'field':'details','type':'object'},{'field':'[其他字段]','type':'string'}]
+    env.store.verify_events()
+
+
+def test_duplicate_keys_never_accepted_or_exported():
+    req=httpx.Request('POST','https://mock.invalid/order')
+    response=httpx.Response(400,headers={'content-type':'application/json'},request=req,
+                            content=b'{"error":"private-value", "error":'+json.dumps(MSG).encode()+b'}')
+    with fok_receipt.capture() as seen:
+        fok_receipt.observe(response)
+    assert fok_receipt.evidence(seen)['reason']=='invalid' and 'private-' not in str(seen)
+    assert fok_receipt.evidence(seen+seen)['reason']=='multiple'
+
+
+def old_manual(env, monkeypatch):
+    from test_account_recovery import WALLET, Reader, CREDS
+    from test_manual_test import setup, preview, send
+    instance=setup(env)
+    env.transport.fail_submit=True
+    key=send(env,preview(env,'DOWN'))
+    with env.store.transaction() as s:
+        o=s['orders'][key]
+        o.pop('receipt', None)
+        o.update(reason=fok_receipt.OLD_AMBIGUOUS,receiptPolicyVersion=1,
+                 accountIdentity=recovery.identity(WALLET,WALLET),
+                 prepared=dict(maker=WALLET,signer=WALLET,makerAmount=o['execution']['makerAmount'],
+                               takerAmount=o['execution']['takerAmount'],orderType='FOK'))
+        end=o['market']['endUs']
+    transport=VenueTransport(environ={},clock=lambda: end+1)
+    env.engine.transport=transport
+    env.engine.configure_credentials(CREDS)
+    reader=Reader()
+    monkeypatch.setattr(transport,'_reader',lambda:reader)
+    return key,instance,reader,end
+
+
+@pytest.mark.parametrize('conflict', ['trade','order','timeout','changed',None])
+def test_028_manual_unknown_explicit_review(env,monkeypatch,conflict):
+    key,instance,reader,end=old_manual(env,monkeypatch)
+    before=env.store.read()['instances'][instance]
+    assert env.engine.state()['orders'][0]['legacyReview']['kind']=='manual_v1'
+    with pytest.raises(Rejected,match='本场结束'):
+        env.engine.review_legacy_rejection(key,fok_receipt.REVIEW)
+    env.engine.clock=lambda:end+1
+    with pytest.raises(Rejected):
+        env.engine.review_legacy_rejection(key,fok_receipt.CONFIRMATION)
+    assert not reader.calls
+    o=env.store.read()['orders'][key]
+    if conflict in ('trade','order'):
+        rows=reader.opens if conflict=='order' else reader.trades
+        rows.append(SimpleNamespace(market=o['market']['conditionId'],asset_id=o['tokenId']))
+    elif conflict=='timeout':
+        reader.list_open_orders=lambda: (_ for _ in ()).throw(TimeoutError())
+    elif conflict=='changed':
+        original=reader.list_open_orders
+        def changed():
+            with env.store.transaction() as s:
+                s['orders'][key]['tradeIds']=['changed']
+            return original()
+        reader.list_open_orders=changed
+    env.engine.review_legacy_rejection(key,fok_receipt.REVIEW)
+    drain(env.engine)
+    state=env.store.read()
+    after=state['orders'][key]
+    assert after['status']==('UNKNOWN' if conflict else 'REJECTED')
+    assert after['reserve']==(o['reserve'] if conflict else '0')
+    assert state['instances'][instance]==before and env.transport.posts==1
+    assert not env.engine.live_enabled and not state['cycles'] and not state['positions']
+    if not conflict:
+        assert after['rejectionCode']=='manual_v1_reviewed' and after['legacyRejectionReview']['operatorConfirmed']
+    if conflict!='timeout':
+        with pytest.raises(Rejected):
+            env.engine.review_legacy_rejection(key,fok_receipt.REVIEW)
+    env.store.verify_events()
+
+
+def test_v1_only_nominates_matching_old_manual_submission(env,monkeypatch):
+    key,_,_,_=old_manual(env,monkeypatch)
+    s=env.store.read()
+    o=s['orders'][key]
+    for delta in [dict(receiptPolicyVersion=2),dict(receipt={}),dict(manualTest=False),dict(remoteId='x'),
+                  dict(reason='TimeoutError'),dict(confirmedQuantity='1'),dict(integrityIssue=True),
+                  dict(prepared=dict(o['prepared'],makerAmount='12')),dict(accountIdentity=None)]:
+        assert recovery.legacy_candidate(s,dict(o,**delta)) is None
+
+
+def test_fallback_keeps_only_safe_words_and_never_request_or_response_credentials():
+    req=httpx.Request('POST','https://mock.invalid/order',headers={'authorization':'private-auth'},
+                      json={'signature':'private-request'})
+    response=httpx.Response(400,request=req,headers={'set-cookie':'private-cookie'},json={
+        'error':'Invalid amount precision for private-token 0xabcdef', 'message':'balance private-data',
+        'orderID':'0xprivate-id','requestId':'private-trace','data':{'secret':'private-secret'},
+        'private-key':'private-body'})
+    with fok_receipt.capture() as seen:
+        fok_receipt.observe(response)
+    record=fok_receipt.evidence(seen)
+    assert record['body']['error']=='invalid amount precision for [已隐藏]'
+    assert record['body']['orderID']=='[已隐藏]'
+    assert fok_receipt.public(record)==record
+    assert 'private-' not in str(seen) and 'abcdef' not in str(seen)
+
+
+@pytest.mark.parametrize('media,content,field,expected', [
+    ('text/plain', b'Bad gateway private-id', 'body', 'bad gateway [已隐藏]'),
+    ('application/json', b'{"message": "upstream timeout private-data', 'hint', '[已隐藏] upstream timeout [已隐藏]'),
+    ('application/json', b'{"errors":[{"message":"Insufficient allowance private-value"}]}',
+     'hint', 'insufficient allowance [已隐藏]'),
+    ('text/html', b'<html> Service unavailable private-secret </html>', 'hint', '[已隐藏] service unavailable [已隐藏]'),
+])
+def test_unrecognized_response_retains_safe_hints_only(media, content, field, expected):
+    req = httpx.Request('POST', 'https://mock.invalid/order')
+    with fok_receipt.capture() as seen:
+        fok_receipt.observe(httpx.Response(502, headers={'content-type': media}, request=req, content=content))
+    record = fok_receipt.evidence(seen)
+    assert record[field] == expected and record['httpStatus'] == 502 and record['bytes'] == len(content)
+    assert record['reason'] in ('invalid', 'unsupported') and fok_receipt.public(record) == record
+    assert 'private-' not in str(seen)

@@ -219,17 +219,29 @@ function renderMarket(){
   if(!current)info.append(el('p','尚未加载当前市场。校时、市场查询或代理节点失败会连带阻断盘口和费用；请查看公共连接诊断。','network-error'));
   p.append(info);['UP','DOWN'].forEach(side=>{const b=current?state.books[side]:null,box=el('div',undefined,`book ${side==='DOWN'?'down':''}`);box.append(el('span',side,'tag'),el('strong',b?.asks?.[0]?Number(b.asks[0][0]).toFixed(3):'—'),el('small',b?.asks?.[0]?`卖一深度 ${money(b.asks[0][1])} 份`:'等待当前市场完整盘口'));p.append(box);});
 }
+function receiptDetails(info){
+  const box=el('details');
+  box.append(el('summary',`脱敏回执 · ${info.httpStatus?'HTTP '+info.httpStatus:'未取得 HTTP 状态'} · ${info.message}`));
+  box.append(el('pre',JSON.stringify(info,null,2)));
+  return box;
+}
 function orderRecoveryCell(o){
   const box=idCell(o.remoteId,`${statusNames[o.status]||o.status}${o.reason?' · '+o.reason:''}`);
   if(o.reconciliation){const r=o.reconciliation;box.append(el('p',`最近核对 ${time(r.atUs)}：${r.message}`,r.status==='failed'?'error-text':'muted'));}
   const d=o.sendLiquidity;
   if(d?.availableBudget&&!d.quantity)box.append(el('p',`发送前本地快照 · 限价 ${d.cap} · 限价内可承接 ${d.availableBudget} U · 本单预算 ${d.budget} U`,'muted'));
   if(d?.quantity)box.append(el('p',`发送前本地快照 · 限价 ${d.cap} · 限价内共 ${d.availableShares} 份 · 本单 ${d.quantity} 份`,'muted'));
+  if(o.receipt){
+    const detail=receiptDetails(o.receipt);
+    detail.open=!!document.getElementById('receipt-'+o.id)?.open;detail.id='receipt-'+o.id;box.append(detail);
+  }
+  if(o.reviewConflict)box.append(el('p','复核发现同市场活动，保持冻结，请核实远端订单 ID。','warning'));
   if(o.legacyReview){
+    const manual=o.legacyReview.kind==='manual_v1';
     const fok=o.legacyReview.kind==='fok_not_filled';
-    const label=fok?'复核历史FOK拒单':'复核历史金额拒单';
-    const confirmation=fok?'确认平台无此单成交或扣款，复核历史FOK拒单':'确认平台无此单成交，复核历史金额拒单';
-    box.append(el('p',fok?'旧回执提示限价内无法整单成交。请在原账户核验成交与资金记录，确认没有本单成交和扣款后再复核。':'旧金额拒单可专门复核，需要原账户及你确认平台无成交，空查询不会自动解冻。','muted'));
+    const label=manual?'复核旧版试单':fok?'复核历史FOK拒单':'复核历史金额拒单';
+    const confirmation=manual?'确认原账户无此试单成交和扣款，复核旧版试单':fok?'确认平台无此单成交或扣款，复核历史FOK拒单':'确认平台无此单成交，复核历史金额拒单';
+    box.append(el('p',manual?'旧版未保存完整回执。请等本场结束，核实原账户的订单、成交和资金记录。只有确认本单未成交且未扣款，才可复核。':fok?'旧回执提示限价内无法整单成交。请在原账户核验成交与资金记录，确认没有本单成交和扣款后再复核。':'旧金额拒单可专门复核，需要原账户及你确认平台无成交，空查询不会自动解冻。','muted'));
     box.append(button(label,async()=>{
       if(!confirm(`${label} · ${time(o.createdUs)} · ${o.side} · ${o.market.slug} · 冻结 ${money(o.reserve)} U\n请在原账户核对平台成交和资金记录。只读查询有冲突或失败时保持冻结。通过后只释放本单冻结，不推进档位、不重发，不开启实盘。确认已核实本单无成交、无扣款？`))return;
       await action('/api/orders/review-legacy-rejection',{orderId:o.id,confirmation},'已提交历史拒单复核，结果见本订单核对进度。完成前保持冻结。');

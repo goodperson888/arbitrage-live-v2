@@ -295,36 +295,55 @@ class VenueTransport:
     def submit(self, order):
         # The host persists SUBMITTING before entering this method. No retry here.
         signed = self.prepared.pop(order["id"])
-        try:
-            with fok_receipt.capture() as seen:
+        import httpx
+        from polymarket.errors import RequestRejectedError
+
+        def uncertain(info):
+            if info['reason'] in ('http_400', 'structured'):
+                info = fok_receipt.public(dict(info, reason='mismatch'))
+            prefix = 'FOK 未整单成交提示，' if info.get('fokMessage') else ''
+            detail = '，SDK 提示 ' + info['sdkMessage'] if info.get('sdkMessage') else ''
+            error = Rejected(prefix + info['message'] + '，保持UNKNOWN，禁止自动重试' + detail)
+            error.receipt = info
+            raise error from None
+
+        with fok_receipt.capture() as seen:
+            try:
                 result = self.client.post_order(signed)
-        except Exception as exc:
-            # Only the SDK's structured HTTP rejection is allowed through the
-            # scrubber. Arbitrary exceptions can contain signed request bodies.
-            from polymarket.errors import RequestRejectedError
-            if isinstance(exc, RequestRejectedError):
-                if (exc.status == 400 and exc.code is None and exc.restriction is None
-                        and str(exc) == fok_receipt.MESSAGE and seen == ['http_400']
-                        and fok_receipt.eligible(signed, order)):
-                    return dict(rejected=True, code='fok_not_filled', message=fok_receipt.MESSAGE,
-                                rejectionEvidence=dict(source='venue_http_400_fok', httpStatus=400))
-                if rejection_message(str(exc)) == fok_receipt.MESSAGE:
-                    # Do not let an ambiguous new response appear as a pre-0.2.26 legacy candidate.
-                    raise Rejected('FOK拒单回执不完整或存在冲突，保持UNKNOWN，禁止自动重试') from None
-                definite = definite_amount_rejection(exc)
-                if definite:
-                    return definite
-                message = rejection_message(str(exc))
-                raise Rejected("平台HTTP拒绝，须按UNKNOWN核对；" + message) from None
-            raise
+            except Exception as exc:
+                timeout = any(isinstance(cause, (TimeoutError, httpx.TimeoutException))
+                              for cause in (exc, exc.__cause__))
+                rejected_http = isinstance(exc, RequestRejectedError)
+                info = fok_receipt.evidence(seen, fallback='timeout' if timeout else 'missing',
+                                            sdk_message=str(exc) if rejected_http else None,
+                                            sdk_status=exc.status if rejected_http else None)
+                if isinstance(exc, RequestRejectedError):
+                    if (exc.status == 400 and exc.code in (None, *fok_receipt.CODES) and exc.restriction is None
+                            and str(exc) == fok_receipt.MESSAGE and info['reason'] == 'http_400'
+                            and fok_receipt.eligible(signed, order)):
+                        return dict(rejected=True, code='fok_not_filled', message=fok_receipt.MESSAGE,
+                                    receipt=info, rejectionEvidence=dict(source='venue_http_400_fok', httpStatus=400))
+                    definite = definite_amount_rejection(exc)
+                    if (definite and info['reason'] == 'other' and info.get('httpStatus') == 400
+                            and info.get('body') == {'error': str(exc)} and info.get('otherFields') == 0):
+                        definite['receipt'] = fok_receipt.public(dict(info, reason='minimum'))
+                        return definite
+                uncertain(info)
         if not result.ok:
-            message = rejection_message(getattr(result, "message", ""))
-            if result.code == 'fok_not_filled' and seen and (
-                    seen != ['structured'] or not fok_receipt.eligible(signed, order)):
-                raise Rejected('FOK拒单回执不完整或存在冲突，保持UNKNOWN，禁止自动重试')
-            if result.code == "unknown" or getattr(result, "order_id", None) or getattr(result, "trade_ids", ()):
-                raise Rejected("平台返回无法确定是否接受的回执；必须按UNKNOWN核对；" + message)
-            return dict(rejected=True, code=result.code, **(dict(message=message) if message else {}))
+            info = fok_receipt.evidence(seen, sdk_message=getattr(result, 'message', ''))
+            if result.code == 'unknown' or getattr(result, 'order_id', None) or getattr(result, 'trade_ids', ()):
+                uncertain(info)
+            if result.code == 'fok_not_filled':
+                if info['reason'] != 'structured' or not fok_receipt.eligible(signed, order):
+                    uncertain(info)
+                return dict(rejected=True, code=result.code, message=fok_receipt.MESSAGE, receipt=info)
+            if info['reason'] != 'other' or info.get('otherFields') != 0:
+                uncertain(info)
+            rejected = dict(rejected=True, code=result.code,
+                            receipt=fok_receipt.public(dict(info, reason='sdk_rejected')))
+            if result.code == 'canceled':
+                rejected['message'] = 'Order canceled at placement'
+            return rejected
         return dict(remoteId=str(result.order_id), status=result.status, tradeIds=list(result.trade_ids))
 
     def reconcile(self, order):
