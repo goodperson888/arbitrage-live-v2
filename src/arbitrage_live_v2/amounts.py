@@ -10,7 +10,10 @@ from decimal import Decimal as D, ROUND_CEILING, ROUND_FLOOR
 from .common import Rejected, dec
 from .pricing import fee_per_share, quote_budget
 
-VERSION = 1
+VERSION = 2
+CENT = D('.01')
+# Up to 200 upward half-unit roundings at the five-decimal settlement precision.
+ROUNDING_BUFFER = D('.001')
 MODES = {"total", "principal"}
 SHARE_DECIMALS = {D(".1"): 3, D(".01"): 4, D(".005"): 5, D(".0025"): 6, D(".001"): 5, D(".0001"): 6}
 
@@ -22,14 +25,30 @@ def mode(config):
     return value
 
 
-def plan(nominal, cap, fee):
-    """Pinned SDK BUY amount, plus a conservative, cent-rounded fee reserve.
+def fee_ratio(cap, fee):
+    """Maximize fee per dollar of BUY principal, not fee per signed share.
 
-    Use unrounded amount/cap for the SDK max_spend guard. Across eligible prices
-    the fee per share peaks at min(cap, .5), including caps above .5. A 1e-5
-    rounding allowance (only for nonzero fees) is included before rounding up.
-    The unused reserve is never charged; accounting uses confirmed fills only.
+    r*p**(e-1)*(1-p)**e is decreasing for e<=1. For e>1 its peak
+    is (e-1)/(2e-1). The reconciliation parser accepts prices down to 1e-6.
+    A weighted average over multiple execution prices cannot exceed this bound.
     """
+    rate = dec(fee['rate'], minimum=0, maximum=1)
+    exponent = dec(fee['exponent'], minimum=0, maximum=10)
+    if not rate or exponent == 1:
+        return rate
+    minimum = D('.000001')
+    price = minimum if exponent < 1 else min(dec(cap), max(minimum, (exponent - 1) / (2 * exponent - 1)))
+    return fee_per_share(price, rate, exponent) / price
+
+
+def principal_limit(total, cap, fee):
+    ratio = fee_ratio(cap, fee)
+    available = dec(total) - (ROUNDING_BUFFER if ratio else 0)
+    return (available / (1 + ratio)).quantize(CENT, rounding=ROUND_FLOOR)
+
+
+def plan(nominal, cap, fee):
+    """Keep the signed principal intact and reserve fees across eligible prices."""
     nominal, cap = dec(nominal, minimum=".01"), dec(cap)
     tick = dec(fee["tickSize"])
     if tick not in SHARE_DECIMALS:
@@ -39,10 +58,9 @@ def plan(nominal, cap, fee):
         raise Rejected("原策略限价没有合法FOK tick；不自动抬价")
     principal = nominal.quantize(D(".01"), rounding=ROUND_FLOOR)
     shares = (principal / cap).quantize(D(10) ** -SHARE_DECIMALS[tick], rounding=ROUND_FLOOR)
-    unit = fee_per_share(min(cap, D(".5")), dec(fee["rate"], minimum=0, maximum=1),
-                         dec(fee["exponent"], minimum=0, maximum=10))
-    reserve = ((principal / cap * unit + D(".00001")).quantize(D(".01"), rounding=ROUND_CEILING)
-               if unit else D(0))
+    ratio = fee_ratio(cap, fee)
+    reserve = ((principal * ratio + ROUNDING_BUFFER).quantize(CENT, rounding=ROUND_CEILING)
+               if ratio else D(0))
     return dict(amountPolicyVersion=VERSION, amountMode="principal", nominalAmount=str(nominal),
                 principal=str(principal), shares=str(shares), feeReserve=str(reserve),
                 budget=str(principal + reserve), cap=str(cap), feeIncluded=False)
@@ -50,7 +68,15 @@ def plan(nominal, cap, fee):
 
 def quote(levels, nominal, cap, fee, config):
     if mode(config) == "total":
-        return quote_budget(levels, nominal, cap, rate=fee["rate"], exponent=fee["exponent"])
+        result = quote_budget(levels, nominal, cap, rate=fee["rate"], exponent=fee["exponent"])
+        if result:
+            # Keep the original depth test; cap only the order submitted to the SDK.
+            limit = principal_limit(nominal, cap, fee)
+            if limit <= 0:
+                raise Rejected('含费预算不足以覆盖手续费和最小本金精度')
+            result['signingPrincipal'] = str(min(dec(result['principal']), limit).quantize(CENT, rounding=ROUND_FLOOR))
+            result['amountPolicyVersion'] = VERSION
+        return result
     result = plan(nominal, cap, fee)
     left = dec(result["shares"])
     principal = fee_cost = worst = D(0)
@@ -80,11 +106,14 @@ def migrate(store, state):
 
     changed = False
     for config in [state["config"], *(i["config"] for i in state["instances"].values())]:
-        mode(config)
-        if "amountMode" not in config or "amountPolicyVersion" not in config:
+        version = config.get('amountPolicyVersion', 1)
+        if type(version) is not int or version not in (1, VERSION):
+            raise Rejected('未知金额策略版本')
+        if version == 1 or 'amountMode' not in config:
             config.setdefault("amountMode", "total")
-            config.setdefault("amountPolicyVersion", VERSION)
+            config["amountPolicyVersion"] = VERSION
             changed = True
+        mode(config)
     if changed:
         for inst in state["instances"].values():
             previous = inst["configHash"]

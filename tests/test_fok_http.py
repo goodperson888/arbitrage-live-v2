@@ -170,7 +170,7 @@ def test_manual_receipt_archive(env,monkeypatch,status,body,reason,released):
     order=state['orders'][key]
     assert order['receipt']['reason']==reason and calls==['/order']
     assert order['status']==('REJECTED' if released else 'UNKNOWN')
-    assert order['reserve']==('0' if released else '1.02')
+    assert order['reserve']==('0' if released else '1.08')
     assert order['execution']['shares']=='1.1111' and state['instances'][instance]['account']['step']==0
     assert not recovery.legacy_candidate(state,order) and not state['fills']
     record=next(e for e in env.store.events() if e['type'] in ('ORDER_ACK','ORDER_UNKNOWN'))

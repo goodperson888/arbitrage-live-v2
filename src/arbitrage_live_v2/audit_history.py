@@ -31,6 +31,8 @@ GROUPS = {
     },
     'order': {
         'MANUAL_PREVIEW': '手动预检',
+        'ORDER_BUDGET_EXCEEDED': '确认成本超过订单预算，暂停新增交易',
+        'LEGACY_FEE_REVIEWED': '旧版费用已复核，保留原成交与损益，仍为观察模式',
         'RISK_REJECTED': '账户或风控拦截', 'EXECUTION_RULE_REJECTED': '本地订单约束拦截',
         'SIGN_GATE_REJECTED': '签名前复查拦截', 'SEND_GATE_REJECTED': '发送前复查拦截',
         'PREPARE_REJECTED': '签名准备失败', 'ORDER_INTENT': '本地订单意图',
@@ -123,6 +125,10 @@ REVIEW = {
 
 
 def _order_evidence(row, data):
+    if row['type'] in ('ORDER_BUDGET_EXCEEDED', 'LEGACY_FEE_REVIEWED'):
+        for field in ('fee', 'excess', 'confirmedCost', 'newBudget', 'principal', 'budget'):
+            if (value := _number(data.get(field))) is not None:
+                row[field] = value
     if row['type'] == 'ORDER_SUBMITTING':
         depth = audit.mapping(data.get('liquidity'))
         # Only the pre-send snapshot, never an assertion about the matching engine.

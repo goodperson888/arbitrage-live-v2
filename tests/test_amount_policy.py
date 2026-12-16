@@ -133,7 +133,7 @@ def test_fee_total_is_checked_before_sign_and_again_before_send(audit_env):
     e.engine.configure(dict(maxOrder="1"))
     s = e.engine.state()
     check = next(c for c in s["readiness"]["checks"] if c["id"] == "risk")
-    assert not check["passed"] and "1.04" in check["message"]
+    assert not check["passed"] and "1.08" in check["message"]
     e.engine.configure(dict(maxOrder="2000"))
     e.engine.enable("开启真实交易")
     e.engine.enqueue = lambda *_: None
@@ -160,8 +160,8 @@ def test_next_eight_plus_fee_cannot_cross_daily_hard_limit(audit_env):
         day = risk.project(s, s["instances"][key], e.now, "0")["dayUtc"]
         s["daily"][day] = "-7"
     c = e.engine.state()["capital"]
-    assert c["plan"]["nextAmount"] == "8" and c["plan"]["nextBudget"] == "8.29"
-    assert c["projection"]["projectedDailyLoss"] == "15.29"
+    assert c["plan"]["nextAmount"] == "8" and c["plan"]["nextBudget"] == "8.57"
+    assert c["projection"]["projectedDailyLoss"] == "15.57"
     assert any(v["field"] == "maxDailyLoss" for v in c["projection"]["issues"])
     e.engine.tick(e.feed.value, e.now)
     drain(e.engine)
@@ -210,7 +210,7 @@ def test_retry_reuses_nominal_and_never_adds_fees_twice(audit_env):
     orders = list(s["orders"].values())
     assert len(orders) == e.transport.posts == 3
     assert {o["nominalAmount"] for o in orders} == {"1"}
-    assert {o["budget"] for o in orders} == {"1.04"}
+    assert {o["budget"] for o in orders} == {"1.08"}
     assert {o["execution"]["principal"] for o in orders} == {"1.00"}
 
 
@@ -232,10 +232,10 @@ def test_unknown_fee_change_displays_committed_risk_without_double_count(audit_e
     order_id = fail_once(e, "timeout")
     e.feed.value["fee"]["rate"] = ".14"
     c = e.engine.state()["capital"]
-    assert c["plan"]["nextBudget"] == "1.08"
-    assert c["projection"]["candidateBudget"] == "1.04"
+    assert c["plan"]["nextBudget"] == "1.15"
+    assert c["projection"]["candidateBudget"] == "1.08"
     assert c["projection"]["incrementalRisk"] == "0"
-    assert c["projection"]["exposure"] == e.store.read()["orders"][order_id]["reserve"] == "1.04"
+    assert c["projection"]["exposure"] == e.store.read()["orders"][order_id]["reserve"] == "1.08"
 
 
 def test_entry_report_preserves_amount_meaning_and_sanitized_fee_numbers(audit_env):
@@ -249,7 +249,7 @@ def test_entry_report_preserves_amount_meaning_and_sanitized_fee_numbers(audit_e
     assert decision["budget"] == "1" and decision["budgetMeaning"] == "strategy_rung"
     candidate = decision["preflight"][0]
     assert candidate["nominalAmount"] == "1" and candidate["principal"] == "1.00"
-    assert candidate["budget"] == "1.04" and candidate["feeReserve"] == "0.04"
+    assert candidate["budget"] == "1.08" and candidate["feeReserve"] == "0.08"
     assert not any(key in canonical(report).decode() for key in ("instanceId", "orderId", "PRIVATE_KEY"))
 
 
@@ -347,7 +347,7 @@ def test_changed_fee_rejects_without_enlarging_frozen_amount(audit_env, phase):
         e.engine._submit(order_id)
     s, _ = unchanged(e, key, before)
     order = next(iter(s["orders"].values()))
-    assert order["status"] == "REJECTED" and order["reserve"] == "0" and order["budget"] == "1.04"
+    assert order["status"] == "REJECTED" and order["reserve"] == "0" and order["budget"] == "1.08"
     assert e.transport.posts == 0 and e.transport.prepares == (phase == "after_sign")
 
 
@@ -404,7 +404,7 @@ def test_real_transport_boundary_passes_one_dollar_principal_and_extra_fee():
     try:
         transport.prepare(req)
         kwargs = next(v for k, v in sdk.calls if k == "sign")
-        assert kwargs["amount"] == D("1.00") and kwargs["max_spend"] == "1.04"
+        assert kwargs["amount"] == D("1.00") and kwargs["max_spend"] == "1.08"
         assert not any(k == "post" for k, _ in sdk.calls)
     finally:
         transport.close()

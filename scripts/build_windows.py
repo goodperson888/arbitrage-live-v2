@@ -89,7 +89,7 @@ def smoke_test(executable, descriptor):
         raise RuntimeError("Frozen distribution is missing the entry explanation")
     if health.get("entryAuditPolicyVersion") != ENTRY_AUDIT_VERSION:
         raise RuntimeError("Frozen distribution is missing bounded entry audit evidence")
-    if health.get("amountPolicyVersion") != 1 or health.get("principalAmountSelfCheck") is not True:
+    if health.get("amountPolicyVersion") != 2 or health.get("principalAmountSelfCheck") is not True:
         raise RuntimeError("Frozen distribution is missing principal plus fee reserve checks")
     if health.get("accountRecoveryPolicyVersion") != 2:
         raise RuntimeError("Frozen distribution is missing same-account recovery")

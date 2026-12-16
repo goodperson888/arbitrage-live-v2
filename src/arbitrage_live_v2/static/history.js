@@ -78,6 +78,8 @@
       else if(d.availableBudget!=null)facts.push(`限价内可承接 ${d.availableBudget} U · 本单预算 ${d.budget??'未知'} U`);
     }
     if(e.httpStatus)facts.push(`HTTP ${e.httpStatus}`);
+    if(e.excess)facts.push(`超过原预算 ${e.excess} U`);
+    if(e.newBudget)facts.push(`复核含费预算 ${e.newBudget} U`);
     if(e.recognitionToSendUs!=null)facts.push(`识别至发送 ${ms(e.recognitionToSendUs)}`);
     if(e.httpResponseUs!=null)facts.push(`请求往返 ${ms(e.httpResponseUs)}`);
     if(e.accountRead)facts.push(accountFacts(e.accountRead));

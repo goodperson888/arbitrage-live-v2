@@ -63,7 +63,7 @@
 <p id="test-depth-time" class="muted"></p><div id="test-depth" class="table-wrap"></div>
 <div class="config-actions"><button type="button" class="button quiet" id="test-up">预检 UP ↑</button><button type="button" class="button quiet" id="test-down">预检 DOWN ↓</button></div>
 <p id="test-feedback" class="muted" role="status"></p><p id="test-last" class="notice" role="status" hidden></p></article>
-<article class="panel"><div class="panel-heading"><h2>真实订单</h2><span class="muted">最近100笔及全部未决 · 观察信号见审计事件</span></div><div id="order-recovery" class="notice" role="status" hidden></div><div id="order-list" class="table-wrap"></div></article>
+<article class="panel"><div class="panel-heading"><h2>真实订单</h2><span class="muted">最近100笔及全部未决 · 悬浮查看状态，点击展开详情</span></div><div id="order-recovery" class="notice" role="status" hidden></div><div id="order-list" class="table-wrap"></div></article>
 <article class="panel"><div class="panel-heading"><h2>持仓与官方结算</h2><span class="muted">赢单兑付与可用余额独立核对</span></div><div id="positions" class="table-wrap"></div></article>
 <article class="panel"><h2>关联超时订单</h2><p class="muted">仅在平台核验过具体订单ID后关联；没有查到订单不会自动释放资金。关联操作保留审计记录。</p><form id="bind-form" class="inline-form"><label>本地订单<select name="orderId" id="unknown-select" required><option value="">没有待关联订单</option></select></label><label>已核验的远端订单ID<input name="remoteId" placeholder="0x…" required minlength="66" maxlength="66" autocomplete="off"></label><button class="button quiet" type="submit">关联并核对</button></form></article></section>
 
@@ -72,7 +72,7 @@
 <article class="panel"><h2>当前资金计划与停档原因</h2><p class="muted">日亏以官方结果本地入账的UTC日累计，对应北京时间当日08:00至次日08:00；跨日只更换日亏窗口，不重置倍投。赢后按原规则回首档，不保证整轮回本。</p><div id="capital-plan"></div></article>
 <div class="two-columns"><article class="panel"><h2>运行金额与上限</h2><p class="muted">各项硬上限始终包含本金与费用。暂停且无未结交易时可修改；未完成轮次不能改变首档或金额口径。日亏与回撤检查“全部未结风险 + 下一单全损”，超过硬上限即拒绝。</p><form id="config-form" class="config-grid">
 <label>资金运行方案<select name="capitalMode"><option value="custom">自定义硬限额（允许提前停档）</option><option value="full">完整资金计划（保存时检查限额兼容）</option></select><small>完整计划不保证余额、流动性或网络可走完。</small></label>
-<label>订单金额口径<select name="amountMode"><option value="total">含费总预算（保留原配置）</option><option value="principal">本金固定，所有档位手续费另计</option></select><small>本金模式按1、2、4…逐档签名本金，另留实际费率所需手续费；总支出与风险会增加，先预检再保存，不自动提高硬上限。含费模式会从本档金额扣出费用，1U签名本金可能低于平台最低金额。</small></label>
+<label>订单金额口径<select name="amountMode"><option value="total">含费总预算（保留原配置）</option><option value="principal">本金固定，所有档位手续费另计</option></select><small>本金模式按1、2、4…逐档签名本金，按市场费率预留不同成交价下的费用和取整余量；总支出与风险会增加，先预检再保存，不自动提高硬上限。含费模式会从本档金额扣出费用，1U签名本金可能低于平台最低金额。</small></label>
 <label>首档金额 / U<input name="baseAmount" type="number" min="0.01" max="1000000" step="0.01" placeholder="留空使用策略包的 1U"><small>按所选口径解释，签名本金按分向下取整。原始首个1U理论信号保持不变；手续费另计仍不保证最低份额、价格精度、深度或平台校验通过。</small></label>
 <label>最低份额校验<select name="minOrderPolicy"><option value="venue">仅提示，由平台最终判断（允许尝试1U）</option><option value="strict">按盘口元数据在本地严格拦截</option></select><small>仅提示不保证平台接受；仍检查价格tick、精度、余额和硬限额，不自动加额凑份额。</small></label>
 <label>额外盘口余量<select name="depthHeadroomEnabled"><option value="false">关闭，只要求限价内完整深度</option><option value="true">开启，限制盘口占用比例</option></select><small>新配置默认关闭。旧版保存的80%继续保留，需审阅后保存才能关闭。</small></label>

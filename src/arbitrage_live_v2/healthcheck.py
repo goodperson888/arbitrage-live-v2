@@ -58,7 +58,7 @@ def check():
     if recovery.due() != "binance_transport":
         raise RuntimeError("Public connection recovery self-check failed")
     amount = amounts.plan("1", ".5", dict(rate=".07", exponent="1", tickSize=".01"))
-    if amount["principal"] != "1.00" or amount["budget"] != "1.04":
+    if amount["principal"] != "1.00" or amount["budget"] != "1.08":
         raise RuntimeError("Principal plus fee reserve self-check failed")
     return dict(
         application="arbitrage-live-v2", version=__version__, runtime=core.descriptor, sdk=sdk, offline=True,

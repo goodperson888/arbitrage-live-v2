@@ -225,8 +225,49 @@ function receiptDetails(info){
   box.append(el('pre',JSON.stringify(info,null,2)));
   return box;
 }
-function orderRecoveryCell(o){
+const ledgerTip=el('div',undefined,'ledger-tooltip');
+ledgerTip.hidden=true;ledgerTip.setAttribute('role','tooltip');document.body.append(ledgerTip);
+const hideLedgerTip=()=>{ledgerTip.hidden=true;};
+addEventListener('scroll',hideLedgerTip,true);addEventListener('resize',hideLedgerTip);
+addEventListener('keydown',e=>{if(e.key==='Escape')hideLedgerTip();});
+function compactStatus(key,label,content,alert=false){
+  const box=el('details',undefined,'ledger-status'),summary=el('summary',label,alert?'ledger-warn':'');
+  box.id='status-'+key;box.open=!!document.getElementById(box.id)?.open;
+  summary.setAttribute('aria-label',`${label}，点击查看详情`);
+  function show(){
+    if(box.open)return;
+    ledgerTip.textContent=[...content.children].map(c=>c.querySelector('summary')?.textContent||c.textContent).join('\n');
+    ledgerTip.hidden=false;
+    const r=summary.getBoundingClientRect(),t=ledgerTip.getBoundingClientRect();
+    ledgerTip.style.left=Math.max(8,Math.min(r.left,innerWidth-t.width-12))+'px';
+    ledgerTip.style.top=Math.max(8,r.bottom+t.height+12<innerHeight?r.bottom+6:r.top-t.height-6)+'px';
+  }
+  summary.onmouseenter=summary.onfocus=show;
+  summary.onmouseleave=summary.onblur=summary.onclick=hideLedgerTip;
+  box.append(summary,content);return box;
+}
+function positionStatus(p){
+  const label=p.status==='OPEN'?'待结算':p.won?'已结算 · 待赎回':'已结算';
+  return compactStatus('position-'+p.id,label,idCell(p.resolution?.conditionId,`${statusNames[p.status]} · ${p.collateralStatus||'等待官方结果'}`));
+}
+function orderRecoveryCell(o,act){
   const box=idCell(o.remoteId,`${statusNames[o.status]||o.status}${o.reason?' · '+o.reason:''}`);
+  const pos=state.positions.find(p=>p.orderId===o.id);
+  if(pos&&Number(o.confirmedQuantity)>0){
+    const principal=Number(o.confirmedCost)-Number(pos.fee);
+    const reserve=Number(o.budget)-Number(o.execution?.principal);
+    box.append(el('p',`成交本金 ${money(principal)} U · 均价 ${money(principal/Number(o.confirmedQuantity))} · 估算手续费 ${money(pos.fee)} U${Number.isFinite(reserve)?' · 原预留 '+money(reserve)+' U':''}`,'muted'));
+  }
+  if(o.feeReviewed)box.append(el('p','旧版费用已复核，原成交和损益已保留。','muted'));
+  if(o.feeReview){
+    const r=o.feeReview;
+    box.append(el('p',`旧版费用超出预算 ${money(r.excess)} U，已暂停新增交易。按本单费率重新计算，含费预算为 ${money(r.newBudget)} U。`,'error-text'));
+    box.append(el('p',r.settled?'请恢复原账户，核实官网成交和扣款后复核。':'等待官方结算后可复核。','muted'));
+    if(r.settled)act.append(button('复核旧版手续费',async()=>{
+      if(!confirm(`${time(o.createdUs)} · ${o.side} · ${o.market.slug}\n原预算 ${o.budget} U，记账成本 ${o.confirmedCost} U，含估算手续费 ${r.fee} U。\n已核实原账户的成交和扣款一致？程序将只读核对订单、成交和余额。通过后仅解除本次费用停机，保留账目，仍为观察模式。`))return;
+      await action('/api/orders/review-fee',{orderId:o.id,fingerprint:r.fingerprint,confirmation:'已核实原账户成交与扣款，复核旧版手续费'},'正在复核旧版费用，结果见本订单核对进度。');
+    },'quiet'));
+  }
   if(o.reconciliation){const r=o.reconciliation;box.append(el('p',`最近核对 ${time(r.atUs)}：${r.message}`,r.status==='failed'?'error-text':'muted'));}
   const d=o.sendLiquidity;
   if(d?.availableBudget&&!d.quantity)box.append(el('p',`发送前本地快照 · 限价 ${d.cap} · 限价内可承接 ${d.availableBudget} U · 本单预算 ${d.budget} U`,'muted'));
@@ -242,12 +283,14 @@ function orderRecoveryCell(o){
     const label=manual?'复核旧版试单':fok?'复核历史FOK拒单':'复核历史金额拒单';
     const confirmation=manual?'确认原账户无此试单成交和扣款，复核旧版试单':fok?'确认平台无此单成交或扣款，复核历史FOK拒单':'确认平台无此单成交，复核历史金额拒单';
     box.append(el('p',manual?'旧版未保存完整回执。请等本场结束，核实原账户的订单、成交和资金记录。只有确认本单未成交且未扣款，才可复核。':fok?'旧回执提示限价内无法整单成交。请在原账户核验成交与资金记录，确认没有本单成交和扣款后再复核。':'旧金额拒单可专门复核，需要原账户及你确认平台无成交，空查询不会自动解冻。','muted'));
-    box.append(button(label,async()=>{
+    act.append(button(label,async()=>{
       if(!confirm(`${label} · ${time(o.createdUs)} · ${o.side} · ${o.market.slug} · 冻结 ${money(o.reserve)} U\n请在原账户核对平台成交和资金记录。只读查询有冲突或失败时保持冻结。通过后只释放本单冻结，不推进档位、不重发，不开启实盘。确认已核实本单无成交、无扣款？`))return;
       await action('/api/orders/review-legacy-rejection',{orderId:o.id,confirmation},'已提交历史拒单复核，结果见本订单核对进度。完成前保持冻结。');
     },'quiet'));
   }
-  return box;
+  const alert=o.feeReview||o.integrityIssue||o.reviewConflict||o.status==='UNKNOWN';
+  const label=o.feeReview?(o.feeReview.settled?'已成交 · 费用待复核':'已成交 · 等待结算'):o.feeReviewed?'已成交 · 已复核':o.integrityIssue?'成交异常':o.status==='UNKNOWN'?'待核对':statusNames[o.status]||o.status;
+  return compactStatus('order-'+o.id,label,box,alert);
 }
 let manualPreview=null, manualBusy=false;
 let depthRequest=0,depthTimer,manualContext;
@@ -324,7 +367,8 @@ async function previewManual(side){
     if(p.capMode==='custom'&&Number(p.cap)>Number(p.strategyCap))review.append(el('p','本次允许高于策略限价买入，请核对价格。','notice danger'));
     kv(review,'金额口径',p.amountMode==='principal'?'本金 1 U，费用另计':'含费总预算 1 U');
     kv(review,'签名本金 / 费用空间',`${p.principal} / ${p.feeReserve} U`);
-    kv(review,'含费支出上限',`${p.budget} U`);kv(review,'限价 / 签名份额',`${p.cap} / ${p.shares} 份`);
+    kv(review,'含费风控预算',`${p.budget} U`);kv(review,'限价 / 签名份额',`${p.cap} / ${p.shares} 份`);
+    review.append(el('p','成交价低于限价时，实际买到的份额可能更多。已按每单位本金的费用上限预留，未使用的部分不计入成本。','muted'));
     review.append(el('p',p.liquidity,'muted'));
     for(const text of p.warnings)review.append(el('p',text,'notice'));
     hint.dataset.result=`${side} 已预检，未发送。确认有效期 ${p.ttl} 秒。`;
@@ -351,13 +395,20 @@ $('#test-form').onsubmit=async event=>{
   }catch(error){hint.dataset.result=`${error.message} 请先核对下方订单记录。`;}
   finally{manualBusy=false;await refresh();renderManual();}
 };
+let lastLedger;
 function renderOrders(){
   const context=JSON.stringify([state.active,state.market?.slug,state.liveEnabled]);
   if(context!==manualContext){
     if(manualContext!==undefined){resetTestLimit();$('#test-feedback').dataset.result='';}
     manualContext=context;
   }
-  renderManual();refreshTestDepth();const note=$('#order-recovery');note.textContent=state.accountRecovery?.message||'';note.hidden=!state.accountRecovery?.sameAccountRequired;table($('#order-list'),['本地订单 / 实例','市场 / 方向','预算 / 冻结','实际确认','状态','操作'],[...state.orders].reverse().map(o=>{const act=el('div');if(openStates.has(o.status)){act.append(button('核对',()=>action('/api/orders/reconcile',{orderId:o.id},'已提交只读核对，结果见该笔订单下方的核对进度。')));if(o.remoteId)act.append(button('撤单并核对',()=>action('/api/orders/cancel',{orderId:o.id},'已安排撤单；资金在成交核对后释放。'),'quiet danger'));}return[idCell(o.id,`${short(o.instanceId)} · ${o.manualTest?'手动试单':o.attempt>1?'重试'+(o.attempt-1):'首次'}`),idCell(o.market.slug,o.side),`${money(o.budget)} / ${money(o.reserve)} U`,`${money(o.confirmedQuantity)} 份 / ${money(o.confirmedCost)} U`,orderRecoveryCell(o),act];}),'尚无真实订单。');table($('#positions'),['持仓 / 实例','方向 / 市场','数量 / 成本','结果 / 损益','状态'],[...state.positions].reverse().map(p=>[idCell(p.id,p.manualTest?'手动试单':short(p.instanceId)),idCell(p.market.slug,p.side),`${money(p.quantity)} 份 / ${money(p.cost)} U`,p.pnl===undefined?'等待官方结果':`${p.won?'胜':'负'} / ${money(p.pnl)} U`,idCell(p.resolution?.conditionId,`${statusNames[p.status]}${p.collateralStatus?' · '+p.collateralStatus:''}`)]),'暂无真实持仓。');const select=$('#unknown-select'),old=select.value;select.replaceChildren();state.orders.filter(o=>o.status==='UNKNOWN'&&!o.remoteId).forEach(o=>{const opt=el('option',`${short(o.id)} · ${o.side}`);opt.value=o.id;select.append(opt);});if(!select.children.length){const opt=el('option','没有待关联订单');opt.value='';select.append(opt);}if([...select.options].some(o=>o.value===old))select.value=old;}
+  renderManual();refreshTestDepth();const note=$('#order-recovery');const feeOrder=state.orders.find(o=>o.feeReview);
+  note.textContent=feeOrder?`该笔成交的记账成本超过原预算约 ${money(feeOrder.feeReview.excess)} U，已暂停新增交易。${feeOrder.feeReview.settled?'恢复原账户后，请在下方核对该笔成交并点击「复核旧版手续费」。':'等待该笔官方结算后可复核。'}`:state.halted||state.accountRecovery?.message||'';
+  note.hidden=!state.halted&&!state.accountRecovery?.sameAccountRequired;
+  const ledger=JSON.stringify([state.orders,state.positions]);
+  if(ledger===lastLedger)return;
+  hideLedgerTip();lastLedger=ledger;
+  table($('#order-list'),['本地订单 / 实例','市场 / 方向','预算 / 冻结','实际确认','状态','操作'],[...state.orders].reverse().map(o=>{const act=el('div');if(openStates.has(o.status)){act.append(button('核对',()=>action('/api/orders/reconcile',{orderId:o.id},'已提交只读核对，结果见该笔订单下方的核对进度。')));if(o.remoteId)act.append(button('撤单并核对',()=>action('/api/orders/cancel',{orderId:o.id},'已安排撤单；资金在成交核对后释放。'),'quiet danger'));}return[idCell(o.id,`${short(o.instanceId)} · ${o.manualTest?'手动试单':o.attempt>1?'重试'+(o.attempt-1):'首次'}`),idCell(o.market.slug,o.side),`${money(o.budget)} / ${money(o.reserve)} U`,`${money(o.confirmedQuantity)} 份 / ${money(o.confirmedCost)} U`,orderRecoveryCell(o,act),act];}),'尚无真实订单。');table($('#positions'),['持仓 / 实例','方向 / 市场','数量 / 成本','结果 / 损益','状态'],[...state.positions].reverse().map(p=>[idCell(p.id,p.manualTest?'手动试单':short(p.instanceId)),idCell(p.market.slug,p.side),`${money(p.quantity)} 份 / ${money(p.cost)} U`,p.pnl===undefined?'等待官方结果':`${p.won?'胜':'负'} / ${money(p.pnl)} U`,positionStatus(p)]),'暂无真实持仓。');const select=$('#unknown-select'),old=select.value;select.replaceChildren();state.orders.filter(o=>o.status==='UNKNOWN'&&!o.remoteId).forEach(o=>{const opt=el('option',`${short(o.id)} · ${o.side}`);opt.value=o.id;select.append(opt);});if(!select.children.length){const opt=el('option','没有待关联订单');opt.value='';select.append(opt);}if([...select.options].some(o=>o.value===old))select.value=old;}
 function renderInstances(){table($('#instances'),['实例','策略包','状态','真实档位','已实现损益','恢复'],[...state.instances].reverse().map(i=>[idCell(i.id,time(i.createdUs)),short(i.contentHash),i.status==='active'?'当前实例':'已归档',i.account.failureStopped?'11档失败已停止':`${i.account.step+1} 档`,`${money(i.account.pnl)} U`,button('继续此实例',()=>action('/api/activate',{contentHash:i.contentHash,instanceId:i.id},'已恢复观察；档位、未完成轮次和全局限制保留。'))]),'激活策略后创建实例。');}
 function renderNetwork(){
   const n=state.network,form=$('#network-form');$('#network-panel').hidden=!n;if(!n)return;

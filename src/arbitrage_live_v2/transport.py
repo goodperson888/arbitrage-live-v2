@@ -4,7 +4,7 @@ import os
 import re
 import threading
 from dataclasses import asdict
-from decimal import Decimal as D, ROUND_FLOOR
+from decimal import Decimal as D
 
 from .common import SECRET_KEYS, Rejected, dec, digest, now_us
 from .trade_reconciliation import account_trades, settlement
@@ -255,10 +255,10 @@ class VenueTransport:
 
     def prepare(self, request):
         from .order_rules import check
-        check(request["budget"], request["cap"], request["quote"], request["execution"]["rules"])
+        checked = check(request["budget"], request["cap"], request["quote"], request["execution"]["rules"])
         self.connect()
         metadata_warmed = self.metadata.seed(self.client, request)
-        amount = dec(request["quote"]["principal"]).quantize(D("0.01"), rounding=ROUND_FLOOR)
+        amount = dec(checked['principal'])
         if amount <= 0:
             raise Rejected("预算精度不足")
         signed = self.client.create_market_order(

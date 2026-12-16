@@ -50,6 +50,10 @@ def check(budget, cap, quote, rules, *, encoded=None):
     rate, exponent = dec(rules["rate"]), dec(rules["exponent"])
     unit = fee_per_share(cap, rate, exponent)
     requested = dec(quote["principal"]).quantize(D(".01"), rounding=ROUND_FLOOR)
+    if quote.get('amountMode') != 'principal' and quote.get('amountPolicyVersion') == amounts.VERSION:
+        requested = min(requested, amounts.principal_limit(budget, cap, rules))
+        if requested != dec(quote.get('signingPrincipal')):
+            raise Rejected('含费预算与签名本金不符，请重新预检')
     # Same fee guard as the pinned SDK; max_spend already includes the fee.
     amount = min(requested, budget / (1 + unit / cap)).quantize(D(".01"), rounding=ROUND_FLOOR)
     extra = {}

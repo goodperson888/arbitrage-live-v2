@@ -68,8 +68,10 @@ def obligations(state):
             [p for p in state["positions"].values() if p["status"] == "OPEN"])
 
 
-def require_same_account(state, candidate):
+def require_same_account(state, candidate, *, reviewed_order=None):
     orders, positions = obligations(state)
+    if reviewed_order is not None:
+        orders.append(reviewed_order)
     external = state["wallet"].get("externalOrders")
     if not orders and not positions and not external:
         return False

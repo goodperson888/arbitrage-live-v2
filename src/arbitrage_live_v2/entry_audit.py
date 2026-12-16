@@ -40,6 +40,7 @@ GAP_LABELS = {
     'legacy': '旧记录未保存具体中断来源，无法追溯确认',
 }
 ENTRY_KINDS = (
+    'ORDER_BUDGET_EXCEEDED', 'LEGACY_FEE_REVIEWED',
     'MANUAL_PREVIEW',
     'ENTRY_CHECK', 'ATTEMPT', 'PROBE_SEEN', 'OBSERVED_INTENT', 'RESIZE_REJECTED',
     'NO_FILL', 'RISK_REJECTED', 'EXECUTION_RULE_REJECTED', 'SIGN_GATE_REJECTED',
@@ -142,7 +143,7 @@ def evidence(inst, view, budget, mode):
     account = inst['account' if mode == 'live' else 'observer']
     return dict(version=VERSION, code=actual, label=LABELS[actual], reason=inst['reason'],
                 mode=mode, side=view.get('side'), budget=str(budget),
-                amountMode=inst['config'].get('amountMode', 'total'), amountPolicyVersion=1,
+                amountMode=inst['config'].get('amountMode', 'total'), amountPolicyVersion=inst['config'].get('amountPolicyVersion', 1),
                 budgetMeaning='strategy_rung', feeIncluded=inst['config'].get('amountMode', 'total') == 'total',
                 minOrderPolicy=inst['config']['minOrderPolicy'],
                 level=None if account.get('failureStopped') else account['step']+1,
@@ -194,7 +195,7 @@ def public_report(store):
                     preflight=[candidate(v) for v in preflight],
                     feeIncluded=raw.get('amountMode', 'total') != 'principal',
                     amountMode='principal' if raw.get('amountMode') == 'principal' else 'total',
-                    budgetMeaning='strategy_rung', amountPolicyVersion=1)
+                    budgetMeaning='strategy_rung', amountPolicyVersion=2 if raw.get('amountPolicyVersion') == 2 else 1)
         # Already-sanitized persisted candidates have no nested SDK details.
         for source, target in zip(preflight, item['preflight']):
             target['code'] = source.get('code') if isinstance(source.get('code'), str) and source['code'] in {*LABELS, 'passed'} else 'unavailable'

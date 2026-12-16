@@ -37,7 +37,7 @@ def initial_state():
             baseAmount=None,
             capitalMode="custom",
             amountMode="total",
-            amountPolicyVersion=1,
+            amountPolicyVersion=2,
             riskVersion=2,
             maxDepthUsagePct="80",
             executionPolicyVersion=2,

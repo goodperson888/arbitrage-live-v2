@@ -14,7 +14,7 @@ from .core import run_config_hash
 from .pricing import fresh, quote_budget
 from . import amounts, availability, incident
 from .account_health import AccountHealth
-from . import recovery, manual_test, fok_receipt
+from . import recovery, manual_test, fok_receipt, fee_review
 from .transport import DisabledTransport, rejection_message
 
 UNRESOLVED = {"INTENT", "PREPARED", "SUBMITTING", "ACKNOWLEDGED", "PARTIAL", "UNKNOWN", "CANCEL_REQUESTED"}
@@ -989,6 +989,7 @@ class Engine:
                 "submit": self._submit,
                 "reconcile": self._reconcile,
                 "review_rejection": lambda key: self._review_rejection(key, review),
+                "review_fee": lambda key: fee_review.run(self, key, review),
                 "cancel": self._cancel,
                 "wallet": lambda _: self.sync_wallet(background=True),
                 "prewarm": self._warm_market,
@@ -1469,7 +1470,10 @@ class Engine:
                                  confirmedObservedUs=confirmed_us, exchangeExecutionUs=None, **link(order))
             cost, quantity = dec(order["confirmedCost"]), dec(order["confirmedQuantity"])
             if cost > dec(order["budget"]) + D("0.000001"):
-                state["halted"] = "真实成交超过订单预算，已停止新增交易并保留实际账目"
+                if not state['halted']:
+                    state['halted'] = fee_review.HALT
+                self.store.event('ORDER_BUDGET_EXCEEDED', orderId=key, budget=order['budget'],
+                                 confirmedCost=str(cost), excess=str(cost-dec(order['budget'])), **link(order))
                 self._disable_live("budget_breach")
             order["reserve"] = str(max(D(0), dec(order["budget"]) - cost))
             order["pendingSettlementIds"] = sorted(waiting)
@@ -1645,6 +1649,8 @@ class Engine:
         issues = readiness.failures(checks)
         status = readiness.summary(checks, state, inst, snap, now, live_enabled=self.live_enabled)
         for order in state["orders"].values():
+            if candidate := fee_review.candidate(state, order):
+                order['feeReview'] = candidate
             order["legacyReview"] = recovery.legacy_candidate(state, order)
         credentials = self.transport.credential_status() if hasattr(type(self.transport), "credential_status") else {}
         return dict(
