@@ -6,6 +6,7 @@ import sqlite3
 
 from . import __version__, account_health, availability, entry_audit as audit, incident, live_control, fok_receipt, recovery
 from .common import Rejected
+from .manual_depth import REASONS as MANUAL_REASONS
 
 SLOT = 300_000_000
 BEIJING = timezone(timedelta(hours=8))
@@ -29,6 +30,7 @@ GROUPS = {
         'TRIGGER_SEEN': '策略触发', 'WINDOW_ENDED': '跟随窗口结束', 'BANKROLL_STOP': '资金不足停止',
     },
     'order': {
+        'MANUAL_PREVIEW': '手动预检',
         'RISK_REJECTED': '账户或风控拦截', 'EXECUTION_RULE_REJECTED': '本地订单约束拦截',
         'SIGN_GATE_REJECTED': '签名前复查拦截', 'SEND_GATE_REJECTED': '发送前复查拦截',
         'PREPARE_REJECTED': '签名准备失败', 'ORDER_INTENT': '本地订单意图',
@@ -143,6 +145,29 @@ def _order_evidence(row, data):
             row.update(code=code, message=REVIEW[code])
 
 
+def _manual_preview(row, data):
+    outcome = data.get('outcome')
+    if not isinstance(outcome, str) or outcome not in (*MANUAL_REASONS, *audit.LABELS):
+        outcome = 'blocked'
+    code = data.get('code')
+    detail = {}
+    if isinstance(code, str) and code in MANUAL_REASONS:
+        detail.update(code=code, message=MANUAL_REASONS[code])
+    for key in ('cap', 'strategyCap', 'bestAsk', 'tickSize', 'minShares', 'eligibleLevels', 'availableShares',
+                'requiredShares', 'shares', 'requiredBudget', 'availableBudget', 'budget', 'effectiveUsagePct'):
+        if (value := _number(data.get(key))) is not None:
+            detail[key] = value
+    if data.get('capMode') in ('strategy', 'custom'):
+        detail['capMode'] = data['capMode']
+    if data.get('amountMode') in ('principal', 'total'):
+        row.update(amountMode=data['amountMode'], budget='1')
+    if data.get('minimumWarning') is True:
+        detail['minimumWarning'] = True
+    reason = MANUAL_REASONS.get(outcome) or audit.LABELS[outcome]
+    row.update(code=outcome, previewDepth=detail,
+               message=reason if outcome == 'ready' else '预检未通过，未发送 · ' + reason)
+
+
 def _event(at, kind, data, db):
     row = dict(time=_time(at), type=kind, message=GROUPS[GROUP[kind]][kind])
     if kind.startswith('ORDER_'):
@@ -153,7 +178,9 @@ def _event(at, kind, data, db):
         row['side'] = data['side']
     if kind in ('ATTEMPT', 'RESIZE_REJECTED', 'BANKROLL_STOP') and (value := _number(data.get('budget'))):
         row['budget'] = value
-    if kind == 'ENTRY_CHECK':
+    if kind == 'MANUAL_PREVIEW':
+        _manual_preview(row, data)
+    elif kind == 'ENTRY_CHECK':
         _entry(row, data)
         if blocks := incident.public_blocks(data):
             row['dataBlocks'] = blocks

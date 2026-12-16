@@ -206,9 +206,11 @@ def make_server(engine, *, host="127.0.0.1", port=8782):
                 elif path == "/api/wallet/sync":
                     engine.enqueue("wallet")
                     result = dict(queued=True)
-                elif path in ('/api/orders/test-preview', '/api/orders/test-submit'):
+                elif path in ('/api/orders/test-depth', '/api/orders/test-preview', '/api/orders/test-submit'):
                     from . import manual_test
-                    result = (manual_test.preview if path.endswith('preview') else manual_test.submit)(engine, data)
+                    handler = {'test-depth': manual_test.depth, 'test-preview': manual_test.preview,
+                               'test-submit': manual_test.submit}[path.rsplit('/', 1)[1]]
+                    result = handler(engine, data)
                 elif path == "/api/orders/reconcile":
                     engine.reconcile(data.get("orderId"), data.get("remoteId"))
                     result = dict(queued=True)

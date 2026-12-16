@@ -61,6 +61,16 @@
       e.message,e.records&&`合并 ${e.records} 条`];
     box.append(el('div',title.filter(Boolean).join(' · ')));
     const facts=Object.entries(e.metrics||{}).map(([k,v])=>`${k} ${v}`);
+    if(e.previewDepth){
+      const d=e.previewDepth;
+      facts.push(`${d.capMode==='custom'?'自定义':'策略'}限价 ${d.cap??'—'}`,`卖一 ${d.bestAsk??'—'}`);
+      if(d.availableShares!=null)facts.push(`限价内 ${d.eligibleLevels} 档共 ${d.availableShares} 份`);
+      if(d.requiredShares!=null)facts.push(`需至少 ${d.requiredShares} 份`);
+      if(d.requiredBudget!=null)facts.push(`可承接 ${d.availableBudget} U，需 ${d.requiredBudget} U`);
+      if(d.tickSize)facts.push(`价格步长 ${d.tickSize}`);
+      if(d.minimumWarning)facts.push('最低份额仅警告');
+      if(d.message&&!e.message.includes(d.message))facts.push(d.message);
+    }
     if(e.sendDepth){
       const d=e.sendDepth;
       facts.push(`发送前本地快照 · 限价 ${d.cap??'未知'}`);

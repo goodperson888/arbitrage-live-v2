@@ -475,7 +475,7 @@ class Engine:
             (dec(p["cost"]) for p in state["positions"].values() if p["status"] == "OPEN"), D(0)
         )
 
-    def _execution_checks(self, state, inst, snap, now, *, budget, order_id=None, resuming=False):
+    def _execution_checks(self, state, inst, snap, now, *, budget, order_id=None, resuming=False, manual_cap=None):
         core_status = self.core.status
         data_status = dict(ready=False, message="共享核心或策略尚未就绪")
         preview = []
@@ -489,11 +489,12 @@ class Engine:
             nominal = order.get("nominalAmount", budget) if order else budget
             if order:
                 risk_budget = order.get("budget", budget)
-            preview = order_rules.preview(snap, now, nominal, self.core.runtime.price_cap(spec),
+            price_cap = self.core.runtime.price_cap(spec) if manual_cap is None else manual_cap
+            preview = order_rules.preview(snap, now, nominal, price_cap,
                                           inst["config"]["maxBookAgeUs"], inst["config"])
             if amounts.mode(inst["config"]) == "principal" and not order and dec(nominal) > 0:
                 try:
-                    risk_budget = amounts.plan(nominal, self.core.runtime.price_cap(spec), snap["fee"])["budget"]
+                    risk_budget = amounts.plan(nominal, price_cap, snap["fee"])["budget"]
                 except (Rejected, KeyError, TypeError):
                     pass  # Fee/tick checks below fail closed; this is only a risk lower bound.
         basis = getattr(self.feed, "time_basis", None)

@@ -155,3 +155,93 @@ def test_restart_does_not_replay_manual_intent(env, monkeypatch):
         assert not env.transport.posts and not restored.live_enabled
     finally:
         restored.close()
+
+
+def test_custom_cap_only_for_reviewed_direction_and_multilevel_fok(env):
+    from arbitrage_live_v2.audit_history import report
+    import json
+    instance = setup(env)
+    before = env.store.read()['instances'][instance]
+    book = env.feed.value['books']['DOWN']
+    book.update(asks=[['0.54', '1000'], ['0.52', '0.5'], ['0.53', '1.4']], minOrderSize='5')
+    window = dict(startUs=START, endUs=START+300000000, view='order')
+    assert manual.depth(env.engine, {})['rows'][1]['code'] == 'above_cap'
+    with pytest.raises(Rejected, match='最低卖价高于限价'):
+        manual.preview(env.engine, dict(side='DOWN'))
+    with pytest.raises(Rejected, match='累计深度不足'):
+        manual.preview(env.engine, dict(side='DOWN', customCap='0.52'))
+    p = manual.preview(env.engine, dict(side='DOWN', customCap='0.53'))
+    assert p['capMode'] == 'custom' and p['cap'] == '0.53' and p['shares'] == '1.8867'
+    assert D(p['strategyCap']) == D('.5') and p['warnings']
+    row = manual.depth(env.engine, dict(customCap='0.53'))['rows'][1]
+    assert row['availableShares'] == '1.9' and row['eligibleLevels'] == 2 and row['code'] == 'passed'
+    events = report(env.store, window)['slots'][0]['events']
+    assert [e['previewDepth']['code'] for e in events] == ['above_cap','depth','passed']
+    assert events[0]['previewDepth']['availableShares'] == '0' and events[2]['previewDepth']['bestAsk'] == '0.52'
+    assert all(e['manualTest'] and e['side'] == 'DOWN' for e in events)
+    assert p['token'] not in json.dumps(events) and not env.transport.prepares
+    data = dict(token=p['token'], confirmation=manual.CONFIRM)
+    with pytest.raises(Rejected):
+        manual.submit(env.engine, dict(data, customCap='0.90'))
+    key = send(env, data)
+    assert env.transport.posts == 1
+    order = env.store.read()['orders'][key]
+    assert order['cap'] == '0.53' and order['capMode'] == 'custom' and D(order['strategyCap']) == D('.50')
+    assert order['sendLiquidity']['eligibleLevels'] == 2
+    assert env.store.read()['instances'][instance]['configHash'] == before['configHash']
+    assert manual.depth(env.engine, {})['rows'][1]['code'] == 'above_cap'
+
+
+@pytest.mark.parametrize('bad', ['0.501','0.001','0','1.00','1e-1','NaN',None,True,0.51,''])
+def test_custom_price_rejects_bad_tick_or_input_without_reusing_old_preview(env, bad):
+    setup(env)
+    data = preview(env)
+    with pytest.raises(Rejected, match='限价'):
+        manual.preview(env.engine, dict(side='DOWN',customCap=bad))
+    with pytest.raises(Rejected):
+        manual.submit(env.engine, data)
+    assert not env.transport.prepares and not env.store.read()['orders']
+
+
+def test_reviewed_lower_price_is_used_after_signing(env):
+    setup(env)
+    p = manual.preview(env.engine, dict(side='UP',customCap='0.40'))
+    prepare = env.transport.prepare
+    def changed(order):
+        assert order['cap'] == '0.40'
+        env.feed.value['books']['UP']['asks'] = [['.41', '1000']]
+        return prepare(order)
+    env.transport.prepare = changed
+    key = send(env, dict(token=p['token'],confirmation=manual.CONFIRM))
+    assert env.transport.prepares == 1 and not env.transport.posts
+    assert env.store.read()['orders'][key]['status'] == 'REJECTED'
+
+
+def test_manual_depth_respects_saved_headroom_and_stale_books(env):
+    setup(env, depthHeadroomEnabled=True, maxDepthUsagePct='80')
+    env.feed.value['books']['UP']['asks'] = [['.48','2.1']]
+    env.feed.value['books']['DOWN']['receivedUs'] = START
+    up, down = manual.depth(env.engine, {})['rows']
+    assert up['code'] == 'headroom' and D(up['requiredShares']) == D('2.5')
+    assert down['code'] == 'book' and 'bestAsk' not in down
+    with pytest.raises(Rejected, match='DOWN缺少'):
+        manual.preview(env.engine, dict(side='UP'))
+    env.feed.value['books']['DOWN']['receivedUs'] = env.engine.clock()
+    with pytest.raises(Rejected, match='盘口余量'):
+        manual.preview(env.engine, dict(side='UP'))
+    assert not env.transport.posts
+
+
+def test_manual_total_depth_and_custom_price_obey_budget_and_global_risk(env):
+    activate(env)
+    env.engine.sync_wallet()
+    env.feed.value['books']['DOWN']['asks'] = [['0.56','1'],['0.57','2']]
+    row = manual.depth(env.engine,dict(customCap='0.57'))['rows'][1]
+    assert row['code']=='passed' and D(row['requiredBudget'])==1 and D(row['availableBudget'])>1
+    p = manual.preview(env.engine,dict(side='DOWN',customCap='0.57'))
+    assert p['amountMode']=='total' and D(p['budget'])==1
+    with env.store.transaction() as s:
+        s['wallet']['balance']='0.99'
+    with pytest.raises(Rejected):
+        manual.submit(env.engine,dict(token=p['token'],confirmation=manual.CONFIRM))
+    assert not env.transport.posts

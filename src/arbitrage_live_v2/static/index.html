@@ -56,7 +56,11 @@
 
 <section data-page="orders" hidden><div class="page-heading"><div><p class="eyebrow">ORDER & POSITION LEDGER</p><h1>订单与持仓</h1><p class="muted">提交回执、链上确认与市场结算分别记录。UNKNOWN 订单先核对，再释放预算。</p></div><button id="sync-orders" class="button quiet">核对所有未决订单</button></div>
 <article class="panel" id="manual-panel"><div class="panel-heading"><h2>手动试单</h2><span class="badge subtle">单次 FOK · 1 U</span></div>
-<p class="muted">先暂停自动实盘，选择当前 BTC 五分钟市场的方向。预检不签名、不发单。确认后会使用真实资金，沿用已保存的金额口径、策略限价和风控，不自动重试。试单计入账户总损益，不影响策略档位。</p>
+<p class="muted">先暂停自动实盘，选择当前 BTC 五分钟市场的方向。预检不签名、不发单。确认后会使用真实资金，沿用已保存的金额口径和风控，不自动重试。试单计入账户总损益，不影响策略档位。</p>
+<div class="inline-form"><label>试单限价<select id="test-cap-mode" autocomplete="off"><option value="strategy">跟随策略限价</option><option value="custom">自定义本次限价</option></select></label>
+<label id="test-price-field" hidden>最高买入价（0 到 1 之间）<input id="test-price" type="text" inputmode="decimal" maxlength="6" placeholder="例如 0.53" autocomplete="off"></label></div>
+<p id="test-custom-note" class="notice" hidden>本次可以高于策略限价。允许在你填写的价格以内跨档买入，不修改自动策略。请核对最高买入价。</p>
+<p id="test-depth-time" class="muted"></p><div id="test-depth" class="table-wrap"></div>
 <div class="config-actions"><button type="button" class="button quiet" id="test-up">预检 UP ↑</button><button type="button" class="button quiet" id="test-down">预检 DOWN ↓</button></div>
 <p id="test-feedback" class="muted" role="status"></p><p id="test-last" class="notice" role="status" hidden></p></article>
 <article class="panel"><div class="panel-heading"><h2>真实订单</h2><span class="muted">最近100笔及全部未决 · 观察信号见审计事件</span></div><div id="order-recovery" class="notice" role="status" hidden></div><div id="order-list" class="table-wrap"></div></article>

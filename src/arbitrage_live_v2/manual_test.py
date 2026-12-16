@@ -5,15 +5,15 @@ from decimal import Decimal as D
 import time
 from uuid import uuid4
 
-from . import readiness
+from . import readiness, entry_audit, manual_depth
+from .manual_depth import NOMINAL
 from .common import Rejected, canonical, dec, digest
 
-NOMINAL = '1'
 TTL = 30
 CONFIRM = '确认真实试单'
 
 
-def checks(engine, state, inst, snap, now, order=None):
+def checks(engine, state, inst, snap, now, order=None, *, cap=None):
     if engine.live_enabled or engine.closing:
         raise Rejected('请先暂停自动实盘，保持应用运行后再试单')
     if any(p['status'] == 'OPEN' for p in state['positions'].values()):
@@ -25,7 +25,8 @@ def checks(engine, state, inst, snap, now, order=None):
     # Only signal timing and signal-specific indicators are irrelevant to a manual BUY.
     # At preview the chosen side is checked by _register, not the two-side summary.
     items = engine._execution_checks(state, inst, snap, now, budget=D(NOMINAL),
-                                     order_id=order['id'] if order else None)
+                                     order_id=order['id'] if order else None,
+                                     manual_cap=order['cap'] if order else cap)
     ignored = {'entry', 'data', 'spot'}
     if not order:
         ignored.add('minimum')
@@ -39,34 +40,80 @@ def checks(engine, state, inst, snap, now, order=None):
         raise Rejected('单次试单授权已失效')
 
 
-def candidate(engine, state, side, request_id):
-    if side not in ('UP', 'DOWN'):
-        raise Rejected('请明确选择 UP 或 DOWN')
+def depth(engine, data):
+    if set(data) - {'customCap'}:
+        raise Rejected('只允许指定试单限价')
+    custom = manual_depth.custom_price(data)
+    with engine.lock:
+        state = engine.store.read()
+        inst = engine._active(state)
+        strategy = engine.core.runtime.price_cap(state['bundles'][inst['contentHash']]['strategy']['definition'])
+        snap, now = engine.feed.snapshot(), engine.clock()
+    rows = [manual_depth.side_depth(snap, now, side, inst['config'], strategy, custom) for side in ('UP', 'DOWN')]
+    for row in rows:
+        row['message'] = manual_depth.REASONS[row['code']]
+    return dict(atUs=now, market=(snap.get('market') or {}).get('slug'), rows=rows)
+
+
+def candidate(engine, state, side, request_id, custom, snap, now, evidence):
     inst = engine._active(state)
-    snap, now = engine.feed.snapshot(), engine.clock()
-    checks(engine, state, inst, snap, now)
-    engine._require_account(state)
     bundle = engine.core.validate(canonical(state['bundles'][inst['contentHash']]))
-    pending = dict(side=side, budget=NOMINAL, decisionUs=now, market=snap['market'],
-                   cap=str(engine.core.runtime.price_cap(bundle['strategy']['definition'])))
+    strategy = str(engine.core.runtime.price_cap(bundle['strategy']['definition']))
+    row = manual_depth.side_depth(snap, now, side, inst['config'], strategy, custom)
+    evidence.update(row)
+    cap = custom or strategy
+    if row['code'] == 'custom_tick':
+        error = Rejected(manual_depth.message(row))
+        error.depth_code = row['code']
+        raise error
+    checks(engine, state, inst, snap, now, cap=cap)
+    engine._require_account(state)
+    if row['code'] in ('above_cap', 'empty', 'depth', 'headroom', 'fee', 'book'):
+        error = Rejected(manual_depth.message(row))
+        error.depth_code = row['code']
+        raise error
+    pending = dict(side=side, budget=NOMINAL, decisionUs=now, market=snap['market'], cap=cap)
     order = engine._register(state, inst, pending, snap['fee'], None, snap, now, manual_request=request_id)
-    bound = {k: order[k] for k in ('id', 'instanceId', 'market', 'session', 'configHash', 'side', 'cap',
+    order.update(strategyCap=strategy, capMode=row['capMode'])
+    bound = {k: order[k] for k in ('id', 'instanceId', 'market', 'session', 'configHash', 'side', 'cap', 'capMode', 'strategyCap',
                                     'clockGeneration', 'publicGeneration', 'execution', 'budget')}
     bound.update(walletEpoch=state.get('walletEpoch', 0), owner=state.get('accountIdentity'))
     return order, digest(bound)
 
 
 def preview(engine, data):
-    if set(data) != {'side'}:
-        raise Rejected('试单仅允许选择方向')
+    if set(data) - {'side', 'customCap'} or data.get('side') not in ('UP', 'DOWN'):
+        raise Rejected('请选择 UP 或 DOWN，最多指定本次试单限价')
     with engine.lock:
         engine.manual_ticket = None
-        state = engine.store.read()
         token = uuid4().hex
-        order, binding = candidate(engine, state, data['side'], token)
-        engine.manual_ticket = (token, time.monotonic() + TTL, order['side'], binding)
+        failure = None
+        with engine.store.transaction() as state:
+            snap, now = engine.feed.snapshot(), engine.clock()
+            evidence = dict(side=data['side'], capMode='custom' if 'customCap' in data else 'strategy')
+            try:
+                custom = manual_depth.custom_price(data)
+                order, binding = candidate(engine, state, data['side'], token, custom, snap, now, evidence)
+                outcome = 'ready'
+            except Rejected as exc:
+                failure = exc
+                outcome = entry_audit.code(exc)
+                if hasattr(exc, 'depth_code'):
+                    outcome = exc.depth_code
+                elif '自定义限价' in str(exc):
+                    outcome = 'precision'
+                elif '有效的新推送' in str(exc):
+                    outcome = 'book'
+                elif outcome == 'signal':
+                    outcome = 'blocked'
+            engine.store.event('MANUAL_PREVIEW', at_us=now, manualTest=True, outcome=outcome, **evidence)
+        # Return the rejection only after the independent preview evidence is durable.
+        if failure is not None:
+            raise failure
+        engine.manual_ticket = (token, time.monotonic() + TTL, order['side'], binding, custom)
         execution = order['execution']
-        return dict(token=token, ttl=TTL, market=order['market']['slug'], side=order['side'],
+        return dict(token=token, ttl=TTL, capMode=order['capMode'], strategyCap=order['strategyCap'],
+                    bestAsk=evidence.get('bestAsk'), market=order['market']['slug'], side=order['side'],
                     endUs=order['market']['endUs'], cap=order['cap'], shares=execution['shares'],
                     budget=order['budget'], principal=execution['principal'], amountMode=order['amountMode'],
                     feeReserve=str(dec(order['budget']) - dec(execution['principal'])),
@@ -82,7 +129,8 @@ def submit(engine, data):
             raise Rejected('预检已过期或已使用，请核对订单记录后重新预检')
         engine.manual_ticket = None
         with engine.store.transaction() as state:
-            order, binding = candidate(engine, state, ticket[2], ticket[0])
+            order, binding = candidate(engine, state, ticket[2], ticket[0], ticket[4],
+                                       engine.feed.snapshot(), engine.clock(), {})
             if binding != ticket[3] or time.monotonic() >= ticket[1]:
                 raise Rejected('场次、账户、价格或签名金额变化，请重新预检')
             engine._record_intent(state, order, None)
