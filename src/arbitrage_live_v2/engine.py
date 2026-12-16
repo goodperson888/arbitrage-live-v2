@@ -1649,8 +1649,11 @@ class Engine:
         issues = readiness.failures(checks)
         status = readiness.summary(checks, state, inst, snap, now, live_enabled=self.live_enabled)
         for order in state["orders"].values():
-            if candidate := fee_review.candidate(state, order):
+            candidate, issue = fee_review.assessment(state, order)
+            if candidate:
                 order['feeReview'] = candidate
+            elif issue:
+                order['feeReviewBlock'] = issue
             order["legacyReview"] = recovery.legacy_candidate(state, order)
         credentials = self.transport.credential_status() if hasattr(type(self.transport), "credential_status") else {}
         return dict(

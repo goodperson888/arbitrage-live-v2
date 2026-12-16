@@ -6,7 +6,7 @@ exchange fill guarantee. This module performs no network, signing or mutation.
 
 from __future__ import annotations
 
-from . import risk
+from . import fee_review, risk
 from .pricing import fresh
 
 VERSION = 2
@@ -29,7 +29,8 @@ def checks(state, inst, snap, now, *, budget, context, order_id=None):
         "本次连接配置已生效" if not context["restartRequired"] else
         "本地代理配置已保存，请关闭当前应用后重新启动，使新配置生效", "关闭应用后重新启动")
     add("ledger", "账本与运行异常", not state["halted"] and not context["error"],
-        state["halted"] or context["error"] or "账本未被停用，执行循环无已知异常", "暂停并检查诊断与审计记录", "orders")
+        state["halted"] or context["error"] or "账本未被停用，执行循环无已知异常",
+        "查看超预算订单和复核条件" if state["halted"] == fee_review.HALT else "暂停并检查诊断与审计记录", "orders")
     worker = context.get("worker")
     add("worker", "执行循环", worker is None or worker["ready"],
         worker["message"] if worker else "执行器由当前宿主驱动", "重新启动应用并核对未决订单", "orders")

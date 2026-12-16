@@ -9,6 +9,11 @@ HALT = '真实成交超过订单预算，已停止新增交易并保留实际账
 CONFIRM = '已核实原账户成交与扣款，复核旧版手续费'
 
 
+# Legacy price × size can have a decimal tail. This absolute bound is a
+# millionth of one encoded 1e-6 U unit, applied once to the whole order.
+LEGACY_PRINCIPAL_TAIL = D('1e-12')
+
+
 def _fills(rows):
     result = {}
     for row in rows:
@@ -19,26 +24,38 @@ def _fills(rows):
     return result
 
 
+class _Blocked(Exception):
+    def __init__(self, code, message):
+        self.issue = dict(code=code, message=message)
+
+
 def _candidate(state, order):
     key = order['id']
-    if (state['halted'] != HALT or order.get('amountPolicyVersion') != 1 or order.get('amountMode') != 'principal'
-            or order['status'] != 'FILLED' or order.get('feeReviewed') or not order.get('remoteId')
-            or order.get('integrityIssue') or order.get('pendingSettlementIds') or dec(order['reserve'])
+    if (state['halted'] != HALT or order.get('feeReviewed')
             or dec(order['confirmedCost']) <= dec(order['budget']) + D('.000001')):
         return None
+    if order.get('amountPolicyVersion') != 1 or order.get('amountMode') != 'principal':
+        raise _Blocked('policy', '本单不属于旧版另计手续费的本金订单，不能按旧版手续费解除停机。')
+    if order['status'] != 'FILLED' or order.get('pendingSettlementIds') or dec(order['reserve']):
+        raise _Blocked('pending', '本单尚未全部确认或仍有冻结，请先核对未决订单。')
+    if not order.get('remoteId'):
+        raise _Blocked('remote', '缺少平台订单编号，无法核对原成交。')
     # The legacy halt did not carry an order ID. Never guess among multiple breaches.
     if any(o.get('integrityIssue') or (not o.get('feeReviewed') and o['id'] != key
            and dec(o['confirmedCost']) > dec(o['budget']) + D('.000001')) for o in state['orders'].values()):
-        return None
+        raise _Blocked('conflict', '有其他超预算记录或成交异常，无法确定唯一停机原因。')
     execution, signed, cap = order['execution'], order['prepared'], dec(order['cap'])
     rules = execution['rules']
     identity = recovery.identity(signed['maker'], signed['signer'])
-    if (not identity or identity != order['accountIdentity'] or signed['orderType'] != 'FOK'
-            or rules['orderType'] != 'FOK' or rules['side'] != 'BUY'
-            or any(signed[k] != execution[k] for k in ('makerAmount', 'takerAmount'))
-            or any(dec(rules[k]) != dec(order['fee'][k]) for k in ('rate', 'exponent'))
+    if not identity or identity != order['accountIdentity']:
+        raise _Blocked('identity', '原签名与订单账户指纹不一致或缺失。')
+    if (signed['orderType'] != 'FOK' or rules['orderType'] != 'FOK' or rules['side'] != 'BUY'
             or order['tokenId'] != order['market']['tokenByOutcome'][order['side']]):
-        return None
+        raise _Blocked('market', '无法确认原单为对应市场和方向的 FOK 买单。')
+    if any(signed[k] != execution[k] for k in ('makerAmount', 'takerAmount')):
+        raise _Blocked('signature', '原签名的金额或份额与下单记录不一致。')
+    if any(dec(rules[k]) != dec(order['fee'][k]) for k in ('rate', 'exponent')):
+        raise _Blocked('rate', '下单与成交记账使用的费率或指数不一致。')
     new = amounts.plan(order['nominalAmount'], cap, rules)
     principal = dec(new['principal'])
     legacy_unit = fee_per_share(min(cap, D('.5')), dec(rules['rate']), dec(rules['exponent']))
@@ -46,31 +63,55 @@ def _candidate(state, order):
     if (not legacy_unit or dec(new['cap']) != cap or principal != dec(signed['makerAmount']) / 1000000
             or dec(new['shares']) != dec(signed['takerAmount']) / 1000000
             or dec(order['budget']) != principal + legacy_fee or dec(order['feeReserve']) != legacy_fee):
-        return None
+        raise _Blocked('plan', '按原限价和费率重算的本金、份额或手续费预留与订单不一致。')
     fills = _fills(f for f in state['fills'].values() if f['orderId'] == key)
-    if not fills or any(not (0 < price <= worst <= cap) or abs(q * price - p) > D('.000001')
-                        for q, p, _, price, worst in fills.values()):
-        return None
+    if not fills:
+        raise _Blocked('fills', '本地缺少这笔订单的确认成交明细。')
+    if any(not (0 < price <= worst <= cap) or abs(q * price - p) > D('.000001')
+           for q, p, _, price, worst in fills.values()):
+        raise _Blocked('price', '成交价格超过限价，或成交金额与数量、价格不一致。')
     quantity, paid, fee = (sum(f[i] for f in fills.values()) for i in range(3))
     pos = state['positions'][key]
-    if (not 0 < paid <= principal or fee > dec(new['feeReserve']) or quantity < dec(new['shares'])
-            or quantity != dec(order['confirmedQuantity']) or paid + fee != dec(order['confirmedCost'])
-            or pos['orderId'] != key or quantity != dec(pos['quantity']) or dec(pos['cost']) != paid + fee
+    # Only the historical eligibility check gets a tolerance. Keep original
+    # values for cost, audit, holdings and exact remote fill comparison.
+    if paid <= 0 or paid - principal > LEGACY_PRINCIPAL_TAIL:
+        raise _Blocked('principal', f'成交明细本金 {paid} U 不在签名本金 {principal} U 范围内，不能认定仅手续费超额。')
+    if fee <= legacy_fee:
+        raise _Blocked('fee', '记账手续费未超过原预留，无法按手续费超额复核。')
+    if fee > dec(new['feeReserve']):
+        raise _Blocked('fee', f'记账手续费 {fee} U 超过重新计算的预留 {new["feeReserve"]} U。')
+    if (quantity < dec(new['shares']) or quantity != dec(order['confirmedQuantity'])
+            or paid + fee != dec(order['confirmedCost'])):
+        raise _Blocked('totals', '成交明细合计与订单确认份额、成本或整单要求不一致。')
+    if (pos['orderId'] != key or quantity != dec(pos['quantity']) or dec(pos['cost']) != paid + fee
             or dec(pos['fee']) != fee or pos['side'] != order['side']):
-        return None
+        raise _Blocked('position', '持仓与成交明细的方向、数量、费用或成本不一致。')
     settled = pos['status'] == 'RESOLVED' and pos['resolution']['source'] == 'CLOB tokens.winner' and (
         pos['resolution']['conditionId'] == order['market']['conditionId'])
+    if not settled and pos['status'] != 'OPEN':
+        raise _Blocked('resolution', '持仓已结束，但无法核验原市场的官方结算来源。')
     fingerprint = digest(dict(order={k: v for k, v in order.items() if k != 'reconciliation'}, position=pos,
                               fills=sorted((k, *map(str, v)) for k, v in fills.items())))
     return dict(settled=settled, principal=str(paid), fee=str(fee), newBudget=new['budget'],
+                principalTail=str(max(D(0), paid - principal)),
                 excess=str(paid + fee - dec(order['budget'])), fingerprint=fingerprint)
 
 
-def candidate(state, order):
+def assessment(state, order):
+    """Return either a review ticket, a safe explanation, or neither for unrelated orders."""
+    if state.get('halted') != HALT or order.get('feeReviewed'):
+        return None, None
     try:
-        return _candidate(state, order)
-    except (Rejected, KeyError, TypeError, ArithmeticError, ValueError):
-        return None
+        return _candidate(state, order), None
+    except _Blocked as exc:
+        return None, exc.issue
+    except (KeyError, TypeError, ArithmeticError, ValueError, AttributeError):
+        # Never surface raw exception data, wallet fields or identifiers.
+        return None, dict(code='evidence', message='原订单、成交或持仓证据缺失或格式异常。')
+
+
+def candidate(state, order):
+    return assessment(state, order)[0]
 
 
 def _check(engine, state, key, fingerprint):

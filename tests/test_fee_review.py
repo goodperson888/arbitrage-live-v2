@@ -14,7 +14,7 @@ from test_manual_test import setup, manual, send
 WALLET = '0x' + '1'*40
 
 
-def example(env, *, legacy=True, settle=True):
+def example(env, *, legacy=True, settle=True, size="2.0833", price=".48", winner="UP"):
     instance = setup(env)
     env.feed.value['fee']['rate'] = '.05'
     env.feed.value['books']['UP']['asks'] = [['.48', '47298.57']]
@@ -29,12 +29,12 @@ def example(env, *, legacy=True, settle=True):
         o.update(accountIdentity=recovery.identity(WALLET, WALLET), prepared=dict(
             maker=WALLET, signer=WALLET, makerAmount='1000000', takerAmount='1111100', orderType='FOK'))
         s['accountIdentity'] = o['accountIdentity']
-    trade = SimpleNamespace(size='2.0833', price='.48', id='fixture', transaction_hash='mock', status='CONFIRMED')
+    trade = SimpleNamespace(size=size, price=price, id='fixture', transaction_hash='mock', status='CONFIRMED')
     report = dict(terminal=True, originalQuantity='1.1111', fills=[settlement(trade, o)])
     env.engine.apply_report(key, report)
     if settle:
         with env.store.transaction() as s:
-            label = dict(winner='UP', receivedUs=START+360000000, source='CLOB tokens.winner',
+            label = dict(winner=winner, receivedUs=START+360000000, source='CLOB tokens.winner',
                          conditionId=o['market']['conditionId'])
             env.engine._settle(s, {o['market']['marketId']: label}, START+360000000)
     proof = recovery.AccountProof(o['accountIdentity'], o['accountIdentity'], WALLET, 0)
@@ -121,3 +121,68 @@ def test_total_keeps_budget_and_does_not_change_theory():
     with pytest.raises(Rejected):
         order_rules.check('1', '.9', dict(q, signingPrincipal='.99'), rules)
     assert D(amounts.quote_budget(levels, '1', '.9', rate='.05', exponent=1)['principal']) > D('.95')
+
+
+@pytest.mark.parametrize('size,blocked', [('2.083333', False), ('2.083334', True)])
+def test_legacy_loss_precision_and_review_entry(env, size, blocked):
+    key, instance, _ = example(env, size=size, winner='DOWN')
+    before = env.store.read()
+    row = env.engine.state()['orders'][0]
+    assert round(D(row['confirmedCost']), 4) == D('1.0260')
+    assert round(D(row['confirmedQuantity']), 4) == D('2.0833')
+    assert before['positions'][key]['won'] is False
+    assert before['halted'] == fee_review.HALT
+    assert env.store.read() == before
+    if blocked:
+        assert 'feeReview' not in row and row['feeReviewBlock']['code'] == 'principal'
+        assert '1.00000032' in row['feeReviewBlock']['message']
+        with pytest.raises(Rejected):
+            fee_review.request(env.engine, dict(orderId=key, confirmation=fee_review.CONFIRM))
+        assert env.store.read() == before
+    else:
+        assert 'feeReviewBlock' not in row and row['feeReview']['settled']
+        fee_review.request(env.engine, dict(orderId=key, confirmation=fee_review.CONFIRM,
+                                            fingerprint=row['feeReview']['fingerprint']))
+        drain(env.engine)
+        state = env.store.read()
+        assert state['halted'] is None and state['pnl'] == before['pnl']
+        assert state['instances'][instance] == before['instances'][instance]
+    assert env.transport.posts == 1 and not env.engine.live_enabled
+
+
+@pytest.mark.parametrize('field,code', [('accountIdentity', 'identity'), ('prepared', 'evidence'),
+                                       ('feeReserve', 'plan'), ('remoteId', 'remote')])
+def test_unavailable_review_has_safe_reason(env, field, code):
+    key, _, _ = example(env, winner='DOWN')
+    with env.store.transaction() as s:
+        s['orders'][key][field] = '0.01' if field == 'feeReserve' else None
+    row = env.engine.state()['orders'][0]
+    assert 'feeReview' not in row and row['feeReviewBlock']['code'] == code
+    assert WALLET not in str(row['feeReviewBlock'])
+    assert env.store.read()['halted'] == fee_review.HALT
+
+
+@pytest.mark.parametrize('remote_diff', [False, True])
+def test_legacy_price_times_size_decimal_tail(env, remote_diff):
+    key, _, report = example(env, size='2.083334', price='0.4799998464000492', winner='DOWN')
+    before = env.store.read()
+    row = env.engine.state()['orders'][0]
+    assert row['confirmedCost'] == '1.0260000000000001000328'
+    assert before['halted'] == fee_review.HALT
+    assert 'feeReview' in row, row.get('feeReviewBlock')
+    ticket = row['feeReview']
+    assert ticket['settled'] and ticket['principal'] == '1.0000000000000001000328'
+    assert D(ticket['principalTail']) == D('1.000328e-16')
+    if remote_diff:
+        report['fills'][0]['principal'] = '1.00'
+    fee_review.request(env.engine, dict(orderId=key, confirmation=fee_review.CONFIRM,
+                                        fingerprint=ticket['fingerprint']))
+    drain(env.engine)
+    after = env.store.read()
+    assert after['halted'] == (fee_review.HALT if remote_diff else None)
+    assert ('feeReviewed' in after['orders'][key]) == (not remote_diff)
+    assert after['orders'][key]['confirmedCost'] == row['confirmedCost']
+    for field in ('positions', 'fills', 'instances', 'daily', 'cycles', 'pnl'):
+        assert after[field] == before[field]
+    assert env.transport.posts == 1 and not env.engine.live_enabled
+    env.store.verify_events()
