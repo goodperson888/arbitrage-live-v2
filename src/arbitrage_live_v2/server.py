@@ -115,6 +115,17 @@ def make_server(engine, *, host="127.0.0.1", port=8782):
             try:
                 self.local()
                 if not hmac.compare_digest(self.headers.get("X-CSRF-Token", ""), csrf):
+                    # Windows can reset a socket closed with unread POST data,
+                    # hiding the 400 response. Discard only a small bounded body,
+                    # without parsing it or invoking any application handler.
+                    length = self.headers.get("Content-Length", "")
+                    if (not self.headers.get("Transfer-Encoding") and len(length) <= 6
+                            and length.isascii() and length.isdigit() and 0 < int(length) <= 262144):
+                        self.connection.settimeout(1)
+                        try:
+                            self.rfile.read(int(length))
+                        except OSError:
+                            pass
                     raise Rejected("操作会话已失效，请刷新页面")
                 if self.headers.get("Content-Type", "").split(";")[0] != "application/json":
                     raise Rejected("只接受application/json")
