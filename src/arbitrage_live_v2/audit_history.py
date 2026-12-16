@@ -212,6 +212,9 @@ def _event(at, kind, data, db):
         reason = audit.code(data.get('reason') or data.get('reasons'))
         if reason in ('depth', 'minimum', 'precision', 'fee', 'risk', 'book', 'clock', 'market_buy_minimum'):
             row['message'] += ' · ' + audit.LABELS[reason]
+    if data.get('manualTest') is True:
+        row['manualTest'] = True
+        row['message'] = '手动试单 · ' + row['message']
     return row
 
 

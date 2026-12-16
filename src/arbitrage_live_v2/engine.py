@@ -14,7 +14,7 @@ from .core import run_config_hash
 from .pricing import fresh, quote_budget
 from . import amounts, availability, incident
 from .account_health import AccountHealth
-from . import recovery
+from . import recovery, manual_test
 from .transport import DisabledTransport, rejection_message
 
 UNRESOLVED = {"INTENT", "PREPARED", "SUBMITTING", "ACKNOWLEDGED", "PARTIAL", "UNKNOWN", "CANCEL_REQUESTED"}
@@ -87,6 +87,7 @@ class Engine:
         self.clock_hold = None
         self.live_enabled = False  # Never persisted; restart cannot silently re-enable trading.
         self.network_settings = None
+        self.manual_ticket = self.manual_authorized = None
         self.session = uuid4().hex
         self.lock = threading.RLock()
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="v2-orders")
@@ -291,6 +292,7 @@ class Engine:
 
     def pause(self, reason="用户暂停"):
         # Revocation does not wait for an outstanding request to return.
+        self.manual_ticket = self.manual_authorized = None
         was_enabled = self.live_enabled
         self.live_enabled = False
         with self.store.transaction() as state:
@@ -307,6 +309,7 @@ class Engine:
 
     def _disable_live(self, code, *, at_us=None):
         # All callers already hold the transition's Store transaction.
+        self.manual_ticket = self.manual_authorized = None
         was_enabled = self.live_enabled
         self.live_enabled = False
         self.clock_hold = None
@@ -452,6 +455,7 @@ class Engine:
             inst["account"]["stopped"] = False
             if self._clock_generation is None:
                 self._clock_generation = snap['feed']['timeSync'].get('generation') or None
+            self.manual_ticket = None
             self.live_enabled = True
             self.store.event(
                 "LIVE_ENABLED", instanceId=inst["id"], configHash=inst["configHash"], session=self.session
@@ -841,11 +845,13 @@ class Engine:
         for key in dispatch:
             self.enqueue("submit", key)
 
-    def _register(self, state, inst, pending, fee, quote, snap, now, *, identified_ns=None):
+    def _register(self, state, inst, pending, fee, quote, snap, now, *, identified_ns=None, manual_request=None):
         attempt = pending.get("attempt", 1)
         identity = dict(instance=inst["id"], market=pending["market"]["marketId"], side=pending["side"])
         if attempt > 1:
             identity.update(rootOrderId=pending["rootOrderId"], attempt=attempt)
+        if manual_request:
+            identity.update(manualRequest=manual_request)
         key = digest(identity)
         if key in state["orders"]:
             raise Rejected("该实例本场方向已存在订单，禁止重复发送")
@@ -909,12 +915,19 @@ class Engine:
                 version=amounts.VERSION, mode=order["amountMode"], nominalAmount=order["nominalAmount"],
                 principal=execution["principal"], feeReserve=order["feeReserve"], totalBudget=order["budget"],
                 shares=execution["shares"], accounting="confirmed_principal_plus_confirmed_fee_once")
+        if manual_request:
+            order.update(manualTest=True, cycleId='manual-' + key)
+            return order
+        inst["account"]["pending"]["orderId"] = key
+        self._record_intent(state, order, identified_ns)
+        return order
+
+    def _record_intent(self, state, order, identified_ns):
+        key = order['id']
         state["orders"][key] = order
         self.timings.begin(key, identified_ns)
         order["executionTiming"] = self.timings.snapshot(key)
-        inst["account"]["pending"]["orderId"] = key
-        self.store.event("ORDER_INTENT", at_us=now, order=deepcopy(order), **link(order))
-        return order
+        self.store.event("ORDER_INTENT", at_us=order['createdUs'], order=deepcopy(order), **link(order))
 
     def _cancel_retries(self, state, reason, inst=None):
         for item in ([inst] if inst else state["instances"].values()):
@@ -1010,8 +1023,17 @@ class Engine:
 
     def _send_review(self, state, order, snap, now):
         inst = state["instances"][order["instanceId"]]
-        issues = self._gates(state, inst, snap, now, budget=dec(order["budget"]), order_id=order["id"])
-        if not self.live_enabled or state["active"] != inst["id"] or order["session"] != self.session:
+        if order.get('manualTest'):
+            issues = []
+            try:
+                manual_test.checks(self, state, inst, snap, now, order)
+            except Rejected as exc:
+                issues.append(str(exc))
+        else:
+            issues = self._gates(state, inst, snap, now, budget=dec(order["budget"]), order_id=order["id"])
+            if not self.live_enabled:
+                issues.append("实盘授权已撤销或策略已切换")
+        if state["active"] != inst["id"] or order["session"] != self.session:
             issues.append("实盘授权已撤销或策略已切换")
         if order.get("clockGeneration", 0) != snap["feed"].get("timeSync", {}).get("generation", 0):
             issues.append("应用时间基准已重新校准；旧订单意图失效，等待新行情与新机会")
@@ -1059,7 +1081,8 @@ class Engine:
         order.update(status="REJECTED", reserve="0", reason="；".join(issues))
         order["executionTiming"] = self.timings.snapshot(order["id"], "rejected")
         self._clear_pending(state, order)
-        state["instances"][order["instanceId"]]["reason"] = order["reason"]
+        if not order.get('manualTest'):
+            state["instances"][order["instanceId"]]["reason"] = order["reason"]
         self.store.event(phase, orderId=order["id"], reasons=issues, cycleId=order["cycleId"],
                          configHash=order["configHash"], riskVersion=capital.VERSION,
                          executionTiming=deepcopy(order["executionTiming"]), **link(order))
@@ -1102,6 +1125,8 @@ class Engine:
                     self.transport.discard(key)
                 return
             self.core.require()
+            if order.get('manualTest'):
+                self.manual_authorized = None
             # Older total-budget plans gate in U. Keep those rules and report the signed
             # shares and visible quantity independently of the fee-inclusive capacity.
             quote['liquidity'].setdefault('quantity', order['execution']['shares'])
@@ -1162,8 +1187,9 @@ class Engine:
                              venueMessage=message, rejectionEvidence=result.get("rejectionEvidence"))
                 self._clear_pending(state, order)
                 inst = state["instances"][order["instanceId"]]
-                inst["reason"] = reason
-                if (self.live_enabled and not self.clock_hold and state['active'] == inst['id']
+                if not order.get('manualTest'):
+                    inst["reason"] = reason
+                if (not order.get('manualTest') and self.live_enabled and not self.clock_hold and state['active'] == inst['id']
                         and order['session'] == self.session and order.get('clockGeneration', 0) == (self._clock_generation or 0)):
                     retry, stopped = execution_retry.schedule(order, inst, self.clock(), self.session)
                     if retry:
@@ -1258,7 +1284,7 @@ class Engine:
             note["lastEventUs"] = now if emit else event_us
             order["reconciliation"] = note
             if emit:
-                self.store.event("ORDER_RECONCILE_STATUS", orderId=key, **note)
+                self.store.event("ORDER_RECONCILE_STATUS", orderId=key, **link(order), **note)
 
     def _reconcile(self, key):
         order = self.store.read()["orders"][key]
@@ -1392,14 +1418,15 @@ class Engine:
                 state["fills"][unique] = evidence
                 order["confirmedCost"] = str(dec(order["confirmedCost"]) + cost)
                 order["confirmedQuantity"] = str(dec(order["confirmedQuantity"]) + quantity)
-                account["cash"] = str(dec(account["cash"]) - cost)
-                account["cycleInvested"] = str(dec(account["cycleInvested"]) + cost)
-                account["cycleFees"] = str(dec(account["cycleFees"]) + fee)
+                if not order.get('manualTest'):
+                    account["cash"] = str(dec(account["cash"]) - cost)
+                    account["cycleInvested"] = str(dec(account["cycleInvested"]) + cost)
+                    account["cycleFees"] = str(dec(account["cycleFees"]) + fee)
                 position = state["positions"].setdefault(
                     key,
                     dict(
                         id=key,
-                        cycleId=account["cycleId"],
+                        cycleId=order.get('cycleId', account['cycleId']),
                         orderId=key,
                         instanceId=inst["id"],
                         market=order["market"],
@@ -1414,7 +1441,8 @@ class Engine:
                 position["quantity"] = str(dec(position["quantity"]) + quantity)
                 position["cost"] = str(dec(position["cost"]) + cost)
                 position["fee"] = str(dec(position["fee"]) + fee)
-                account["position"] = key
+                if not order.get('manualTest'):
+                    account["position"] = key
                 self._invalidate_wallet(state)
                 confirmed_us = self.clock()
                 if order.get("comparisonEvidence"):
@@ -1489,33 +1517,34 @@ class Engine:
             won = position["side"] == label["winner"]
             payout = dec(position["quantity"]) if won else D(0)
             pnl = payout - dec(position["cost"])
-            a["cash"], a["pnl"] = str(dec(a["cash"]) + payout), str(dec(a["pnl"]) + pnl)
-            a["cyclePnl"] = str(dec(a["cyclePnl"]) + pnl)
-            a["cycleTrades"] += 1
-            a["wins" if won else "losses"] += 1
-            for current, maximum in (
-                ("lossStreak", "maxLossStreak"),
-                ("segmentLossStreak", "maxSegmentLossStreak"),
-            ):
-                a[current] = 0 if won else a[current] + 1
-                a[maximum] = max(a[maximum], a[current])
-            if a["segmentResetPending"]:
-                a["segmentLossStreak"], a["segmentResetPending"] = 0, False
-            cap = not won and a["sizing"] == "martin11" and a["step"] == 10
-            if won:
-                self._finish(state, inst, a, "win", now)
-            elif cap:
-                self._finish(state, inst, a, "failure", now)
-                a.update(stopped=True, failureStopped=True, stopReason="11档失败，实例停止")
-                self._disable_live("martin_cap", at_us=now)
-            elif a["sizing"] == "martin11":
-                a["step"] += 1
-            if a["gapPending"] and not won and not cap:
-                self._finish(state, inst, a, "gap", now)
-            if won or cap or a["gapPending"]:
-                a["window"] = None
-            a["gapPending"], a["position"] = False, None
-            a["availableUs"] = max(label["receivedUs"], position["market"]["endUs"] + 60000000)
+            if not order.get('manualTest'):
+                a["cash"], a["pnl"] = str(dec(a["cash"]) + payout), str(dec(a["pnl"]) + pnl)
+                a["cyclePnl"] = str(dec(a["cyclePnl"]) + pnl)
+                a["cycleTrades"] += 1
+                a["wins" if won else "losses"] += 1
+                for current, maximum in (
+                    ("lossStreak", "maxLossStreak"),
+                    ("segmentLossStreak", "maxSegmentLossStreak"),
+                ):
+                    a[current] = 0 if won else a[current] + 1
+                    a[maximum] = max(a[maximum], a[current])
+                if a["segmentResetPending"]:
+                    a["segmentLossStreak"], a["segmentResetPending"] = 0, False
+                cap = not won and a["sizing"] == "martin11" and a["step"] == 10
+                if won:
+                    self._finish(state, inst, a, "win", now)
+                elif cap:
+                    self._finish(state, inst, a, "failure", now)
+                    a.update(stopped=True, failureStopped=True, stopReason="11档失败，实例停止")
+                    self._disable_live("martin_cap", at_us=now)
+                elif a["sizing"] == "martin11":
+                    a["step"] += 1
+                if a["gapPending"] and not won and not cap:
+                    self._finish(state, inst, a, "gap", now)
+                if won or cap or a["gapPending"]:
+                    a["window"] = None
+                a["gapPending"], a["position"] = False, None
+                a["availableUs"] = max(label["receivedUs"], position["market"]["endUs"] + 60000000)
             position.update(
                 status="RESOLVED",
                 payout=str(payout),
@@ -1539,8 +1568,8 @@ class Engine:
                 winner=label["winner"],
                 payout=str(payout),
                 pnl=str(pnl),
-                nextStep=a["step"],
-                account=deepcopy(a),
+                nextStep=None if order.get('manualTest') else a["step"],
+                account=None if order.get('manualTest') else deepcopy(a),
                 orderId=order["id"],
                 comparisonEvidence=evidence_copy(order),
                 **link(order),

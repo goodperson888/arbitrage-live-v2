@@ -117,6 +117,8 @@ def decision_evidence(instance, bundle, pending, snapshot, account_before, mode)
 
 def link(order):
     """Legacy orders have no invented decision identity."""
+    if order.get('manualTest'):
+        return {'manualTest': True}
     return {"decisionId": order["decisionId"]} if order.get("decisionId") else {}
 
 

@@ -85,6 +85,9 @@ def checks(state, inst, snap, now, *, budget, context, order_id=None):
     add("orders", "未决订单与恢复", not unresolved,
         "没有待核对订单" if not unresolved else "存在未决订单，先对账",
         "核对未决订单；UNKNOWN确认前不释放冻结或重复下单", "orders")
+    if any(p.get('manualTest') and p['status'] == 'OPEN' for p in state['positions'].values()):
+        add('manual_position', '手动试单持仓', False, '手动试单已成交，等待官方结算后才可开启自动实盘',
+            '在订单与持仓核对试单', 'orders')
     settlement = snap.get("health", {}).get("polymarket_settlement", {})
     settlement_failed = settlement.get("status") in {"reconnecting", "blocked"}
     add("settlement", "官方结算通道", not settlement_failed,
