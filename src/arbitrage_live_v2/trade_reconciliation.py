@@ -9,6 +9,7 @@ from decimal import Decimal as D, ROUND_HALF_UP
 from .common import Rejected, dec
 from .account_health import mark_step
 from .pricing import fee_per_share
+from .review_diagnostics import ReviewConflict
 
 MAX_SCAN_ROWS = 5000
 
@@ -68,7 +69,52 @@ def settlement(trade, order):
                 transactionHash=trade.transaction_hash, worstPrice=str(max(p for p, _ in parts)))
 
 
-def collect(client, remote, order):
+def cross_check_fills(client, order, ids):
+    """Two authenticated projections of a previously confirmed, settled FOK BUY only."""
+    if not ids or len(ids) > 200 or not set(order.get('tradeIds', ())).issubset(ids):
+        raise ReviewConflict('receipt')
+    condition = order['market']['conditionId']
+
+    def read(trade_id=None):
+        filters = dict(id=trade_id) if trade_id else dict(market=condition, asset_id=order['tokenId'])
+        found = {}
+        for index, trade in enumerate(account_trades(client, maker_address=order['prepared']['maker'], **filters)):
+            if index >= MAX_SCAN_ROWS:
+                raise ReviewConflict('scan_limit')
+            key = str(trade.id)
+            if not trade_id and trade.taker_order_id != order['remoteId'] and key not in ids:
+                continue  # Unrelated activity in the same market.
+            if trade.taker_order_id != order['remoteId']:
+                raise ReviewConflict('order_id')
+            if key not in ids or (trade_id and key != trade_id):
+                raise ReviewConflict('unexpected')
+            if trade.maker_address.lower() != order['prepared']['maker'].lower():
+                raise ReviewConflict('wallet')
+            if (str(trade.market) != condition or str(trade.asset_id) != order['tokenId']
+                    or trade.side != 'BUY' or trade.trader_side != 'TAKER'):
+                raise ReviewConflict('market')
+            if key in found:
+                raise ReviewConflict('duplicate')
+            if trade.status != 'CONFIRMED':
+                raise ReviewConflict('unconfirmed')
+            found[key] = settlement(trade, order)
+        if found.keys() != ({trade_id} if trade_id else ids):
+            raise ReviewConflict('incomplete')
+        return found
+
+    mark_step('trade_id')
+    individual = {key: read(key)[key] for key in sorted(ids)}
+    mark_step('trade_market')
+    market = read()
+    fields = ('quantity', 'price', 'principal', 'fee', 'worstPrice')
+    if any(individual[k]['transactionHash'] != market[k]['transactionHash'] or
+           any(dec(individual[k][f]) != dec(market[k][f]) for f in fields) for k in ids):
+        raise ReviewConflict('mismatch')
+    return list(market.values())
+
+
+def collect(client, remote, order, *, maker_address=None):
+    account_filter = dict(maker_address=maker_address) if maker_address else {}
     associated = tuple(getattr(remote, "associate_trades", ()) or ())
     required = set(associated) | set(order.get("tradeIds", [])) | set(order.get("pendingSettlementIds", []))
     if len(required) > 200:
@@ -97,7 +143,7 @@ def collect(client, remote, order):
 
     for trade_id in sorted(required):
         mark_step('trade_id')
-        for trade in account_trades(client, id=trade_id):
+        for trade in account_trades(client, id=trade_id, **account_filter):
             if str(trade.id) != trade_id:
                 raise Rejected("按成交ID查询返回了其他成交，资金继续冻结")
             accept(trade, linked=True)
@@ -107,7 +153,7 @@ def collect(client, remote, order):
         # market/token, then match the exact taker order id before any accounting.
         mark_step('trade_market')
         for index, trade in enumerate(account_trades(client,
-            market=order["market"]["conditionId"], asset_id=order["tokenId"]
+            market=order["market"]["conditionId"], asset_id=order["tokenId"], **account_filter
         )):
             if index >= MAX_SCAN_ROWS:
                 raise Rejected("账户成交核对超过单次安全扫描上限，结果未确认，资金继续冻结")

@@ -358,6 +358,39 @@ class VenueTransport:
             raise recovery.RecoveryError("remote_id_required", "缺少远端订单ID；已查询订单和成交，空结果不能证明零成交。请关联平台已核验ID；符合条件的历史拒单可使用专门复核入口，资金继续冻结")
         mark_step('order')
         remote = client.get_order(order_id=order["remoteId"])
+        return self._order_report(client, remote, order)
+
+    def lookup_fee_order(self, order):
+        """Split the pinned SDK get_order at its null-to-404 conversion, only for fee review."""
+        from polymarket._internal.actions import account
+        from polymarket.errors import RequestRejectedError
+
+        mark_step('connect')
+        client = self._reader()
+        mark_step('order')
+        key = order['remoteId']
+        path, params = account.build_get_order_request(order_id=key)
+        try:
+            data = client._ctx.secure_clob.get_json(path, params=params)
+        except RequestRejectedError as exc:
+            if exc.status != 404:
+                raise
+            return 'http_404', None
+        if data is None:
+            return 'empty_order', None
+        remote = account.parse_open_order(data, order_id=key)
+        mark_step('order_check')
+        if str(remote.id) != key:
+            raise Rejected('平台返回的订单编号与原订单不一致，保持停机')
+        return 'original', self._order_report(client, remote, order, maker_address=order['prepared']['maker'])
+
+    def fee_trade_evidence(self, order, ids):
+        from .trade_reconciliation import cross_check_fills
+        mark_step('connect')
+        return cross_check_fills(self._reader(), order, ids)
+
+    @staticmethod
+    def _order_report(client, remote, order, *, maker_address=None):
         mark_step('order_check')
         if (
             str(remote.asset_id) != order["tokenId"]
@@ -374,7 +407,7 @@ class VenueTransport:
             raise Rejected("远端订单的原始数量与签名意图不符")
         from .trade_reconciliation import collect
 
-        executions, missing = collect(client, remote, order)
+        executions, missing = collect(client, remote, order, maker_address=maker_address)
         mark_step('fills_check')
         trades = [settlement(t, order) for t in executions]
         # NEX FAILED may later become CONFIRMED, including after a restart.

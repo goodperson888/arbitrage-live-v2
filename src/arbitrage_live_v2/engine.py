@@ -16,6 +16,7 @@ from .pricing import fresh, quote_budget
 from . import amounts, availability, incident
 from .account_health import AccountHealth, review_step
 from . import recovery, manual_test, fok_receipt, fee_review
+from .review_diagnostics import ReviewConflict
 from .transport import DisabledTransport, rejection_message
 
 UNRESOLVED = {"INTENT", "PREPARED", "SUBMITTING", "ACKNOWLEDGED", "PARTIAL", "UNKNOWN", "CANCEL_REQUESTED"}
@@ -336,7 +337,15 @@ class Engine:
             if hasattr(type(self.transport), 'prepare_account_read'):
                 health.measure('connect', self.transport.prepare_account_read)
             wallet = health.measure('balance', self.transport.wallet)
+            if review_step.get() is not None:
+                try:
+                    for field in ('balance', 'allowance'):
+                        dec(wallet.get(field), minimum=0)
+                except Rejected:
+                    raise ReviewConflict('balance') from None
             opens = health.measure('orders', self.transport.open_orders)
+            if review_step.get() is not None and opens:
+                raise ReviewConflict('open_orders')
             proof = health.measure('commit', self._identity)
         except Exception as exc:
             now = self.clock()

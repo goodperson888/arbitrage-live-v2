@@ -1,10 +1,12 @@
 """Narrow adjudication of a settled v1 BUY whose only overrun was its fee."""
 from decimal import Decimal as D, ROUND_CEILING
+import re
 
 from . import runtime_errors
 from . import account_health, amounts, recovery, review_diagnostics
 from .common import Rejected, dec, digest, safe_error
 from .pricing import fee_per_share
+from .review_diagnostics import ReviewConflict
 
 HALT = '真实成交超过订单预算，已停止新增交易并保留实际账目'
 CONFIRM = '已核实原账户成交与扣款，复核旧版手续费'
@@ -92,7 +94,9 @@ def _candidate(state, order):
     if not settled and pos['status'] != 'OPEN':
         raise _Blocked('resolution', '持仓已结束，但无法核验原市场的官方结算来源。')
     fingerprint = digest(dict(order={k: v for k, v in order.items() if k != 'reconciliation'}, position=pos,
-                              fills=sorted((k, *map(str, v)) for k, v in fills.items())))
+                              fills=sorted((k, *map(str, v)) for k, v in fills.items()),
+                              references=sorted((k, f.get('transactionHash')) for k, f in state['fills'].items()
+                                                if f['orderId'] == key)))
     return dict(settled=settled, principal=str(paid), fee=str(fee), newBudget=new['budget'],
                 principalTail=str(max(D(0), paid - principal)),
                 excess=str(paid + fee - dec(order['budget'])), fingerprint=fingerprint)
@@ -146,8 +150,33 @@ def request(engine, data):
     return dict(queued=True)
 
 
+def _cross_check(engine, state, order, local):
+    account_health.mark_step('settlement')
+    key = order['id']
+    pos = state['positions'][key]
+    winner = pos['resolution']['winner']
+    won = winner == order['side']
+    payout = dec(pos['quantity']) if won else D(0)
+    if (winner not in ('UP', 'DOWN') or pos['won'] is not won or dec(pos['payout']) != payout
+            or dec(pos['pnl']) != payout - dec(pos['cost'])
+            or pos['market']['conditionId'] != order['market']['conditionId']
+            or pos['market']['marketId'] != order['market']['marketId']):
+        raise ReviewConflict('resolution')
+    if not local or any(not isinstance(i, str) or not i.strip() or
+                        state['fills'].get(order['remoteId'] + ':' + i) != f for i, f in local.items()):
+        raise ReviewConflict('link')
+    rows = engine.transport.fee_trade_evidence(order, set(local))
+    account_health.mark_step('fills_check')
+    if not rows or _fills(rows) != _fills(local.values()):
+        raise ReviewConflict('fill')
+    if any(local[row['id']].get('transactionHash') and
+           local[row['id']]['transactionHash'] != row.get('transactionHash') for row in rows):
+        raise ReviewConflict('transaction')
+
+
 def run(engine, key, info):
     token = account_health.review_step.set('precheck')
+    evidence = {}
     try:
         with engine.lock:
             state = engine.store.read()
@@ -155,31 +184,46 @@ def run(engine, key, info):
             epoch = state.get('walletEpoch', 0)
         engine._reconcile_note(key, 'running', 'fee_review_running', review_diagnostics.LABELS['fee_review_running'])
         account_health.mark_step('lookup')
-        report = engine.transport.reconcile(state['orders'][key])
-        account_health.mark_step('fills_check')
-        remote = _fills(report['fills'])
-        if (report.get('terminal') is not True or not remote
-                or dec(report['originalQuantity']) != dec(state['orders'][key]['execution']['shares'])
-                or remote != _fills(f for f in state['fills'].values() if f['orderId'] == key)):
-            raise Rejected('远端订单或成交明细仍有差异，保持停机')
+        order = state['orders'][key]
+        local = {f['id']: f for f in state['fills'].values() if f['orderId'] == key}
+        if hasattr(type(engine.transport), 'lookup_fee_order'):
+            if not re.fullmatch(r'0x[0-9a-fA-F]{64}', order['remoteId']):
+                raise ReviewConflict('order_hash')
+            source, report = engine.transport.lookup_fee_order(order)
+        else:
+            source, report = 'original', engine.transport.reconcile(order)
+        if source in review_diagnostics.LOOKUP:
+            evidence['orderLookup'] = source
+            progress = review_diagnostics.public(dict(code='fee_review_running', **evidence))
+            engine._reconcile_note(key, 'running', **progress)
+            _cross_check(engine, state, order, local)
+        else:
+            account_health.mark_step('fills_check')
+            remote = _fills(report['fills'])
+            if (report.get('terminal') is not True or not remote
+                    or dec(report['originalQuantity']) != dec(order['execution']['shares'])
+                    or remote != _fills(local.values())):
+                raise Rejected('远端订单或成交明细仍有差异，保持停机')
         account_health.mark_step('wallet')
-        engine.sync_wallet()
+        sample = engine.sync_wallet()
         account_health.mark_step('finalize')
         with engine.lock, engine.store.transaction() as state:
             _check(engine, state, key, info['fingerprint'])
             now = engine.clock()
-            if (state.get('walletEpoch', 0) != epoch or not 0 <= now-state['wallet']['atUs'] <= state['config']['maxWalletAgeUs']):
-                raise Rejected('账户变化或资金快照过期，请重新核对')
-            state['orders'][key]['feeReviewed'] = dict(info, atUs=now, operatorConfirmed=True)
+            if (state.get('walletEpoch', 0) != epoch or not sample['atUs']
+                    or not 0 <= now-sample['atUs'] <= state['config']['maxWalletAgeUs']
+                    or any(sample[k] != state['wallet'][k] for k in ('atUs', 'balance', 'allowance'))):
+                raise ReviewConflict('snapshot')
+            state['orders'][key]['feeReviewed'] = dict(info, atUs=now, operatorConfirmed=True, **evidence)
             state['halted'] = None
             engine.manual_ticket = engine.manual_authorized = None
-            engine.store.event('LEGACY_FEE_REVIEWED', orderId=key, at_us=now, **info)
-            engine._record_reconciliation(state['orders'][key], 'complete', 'fee_reviewed',
-                                          review_diagnostics.LABELS['fee_reviewed'])
+            engine.store.event('LEGACY_FEE_REVIEWED', orderId=key, at_us=now, **info, **evidence)
+            result = review_diagnostics.public(dict(code='fee_reviewed', **evidence))
+            engine._record_reconciliation(state['orders'][key], 'complete', **result)
     except Exception as exc:
         runtime_errors.capture(engine.store, 'review_fee', exc, stage=account_health.review_step.get())
-        result = review_diagnostics.failure(exc)
-        if isinstance(exc, Rejected):
+        result = review_diagnostics.failure(exc, **evidence)
+        if isinstance(exc, Rejected) and not isinstance(exc, ReviewConflict):
             result['message'] += ' · ' + safe_error(exc)
         engine._reconcile_note(key, 'failed', **result)
     finally:

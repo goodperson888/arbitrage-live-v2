@@ -267,7 +267,7 @@ function orderRecoveryCell(o,act){
     const reserve=Number(o.budget)-Number(o.execution?.principal);
     box.append(el('p',`成交本金 ${money(principal)} U · 均价 ${money(principal/Number(o.confirmedQuantity))} · 估算手续费 ${money(pos.fee)} U${Number.isFinite(reserve)?' · 原预留 '+money(reserve)+' U':''}`,'muted'));
   }
-  if(o.feeReviewed)box.append(el('p','旧版费用已复核，原成交和损益已保留。','muted'));
+  if(o.feeReviewed&&o.reconciliation?.code!=='fee_reviewed')box.append(el('p','旧版费用已复核，原成交和损益已保留。','muted'));
   if(o.feeReviewBlock){
     const issue=o.feeReviewBlock;
     box.append(el('p',`复核阻断 [${issue.code}] ${issue.message}`,'error-text'));
@@ -282,7 +282,7 @@ function orderRecoveryCell(o,act){
     if(r.settled){
       const progress=feeProgress(o);
       const review=button(progress?.busy?'复核中…':'复核旧版手续费',async()=>{
-      if(!confirm(`${time(o.createdUs)} · ${o.side} · ${o.market.slug}\n原预算 ${o.budget} U，记账成本 ${o.confirmedCost} U，含估算手续费 ${r.fee} U。\n已核实原账户的成交和扣款一致？程序将只读核对订单、成交和余额。通过后仅解除本次费用停机，保留账目，仍为观察模式。`))return;
+      if(!confirm(`${time(o.createdUs)} · ${o.side} · ${o.market.slug}\n原预算 ${o.budget} U，记账成本 ${o.confirmedCost} U，含估算手续费 ${r.fee} U。\n已核实原账户的成交和扣款一致？程序将只读核对订单、成交、余额和挂单。若原单返回 404 或空值，将按成交编号和市场交叉核验。证据不足时保持暂停。\n通过后仅解除本次费用停机，保留账目，仍为观察模式。`))return;
       feeSubmit={id:o.id,previous:JSON.stringify(o.reconciliation),busy:true,message:'正在提交只读复核…'};
       renderOrders();
       try{
@@ -320,7 +320,7 @@ function orderRecoveryCell(o,act){
   }
   const alert=o.feeReviewBlock||o.feeReview||o.integrityIssue||o.reviewConflict||o.status==='UNKNOWN';
   const progress=o.feeReview&&feeProgress(o);
-  const label=o.feeReviewBlock?'超预算 · 暂不可复核':progress?.busy?'已成交 · 复核中':progress?.failed?'已成交 · 复核失败':o.feeReview?(o.feeReview.settled?'已成交 · 费用待复核':'已成交 · 等待结算'):o.feeReviewed?'已成交 · 已复核':o.integrityIssue?'成交异常':o.status==='UNKNOWN'?'待核对':statusNames[o.status]||o.status;
+  const label=o.feeReviewBlock?'超预算 · 暂不可复核':progress?.busy?'已成交 · 复核中':progress?.failed?'已成交 · 复核失败':o.feeReview?(o.feeReview.settled?'已成交 · 费用待复核':'已成交 · 等待结算'):o.feeReviewed?.orderLookup?'已成交 · 交叉复核通过':o.feeReviewed?'已成交 · 已复核':o.integrityIssue?'成交异常':o.status==='UNKNOWN'?'待核对':statusNames[o.status]||o.status;
   return compactStatus('order-'+o.id,label,box,alert);
 }
 let manualPreview=null, manualBusy=false;
