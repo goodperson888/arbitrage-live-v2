@@ -1,16 +1,19 @@
 """Read-only time slices of the audit chain. Only fixed labels and typed evidence leave here."""
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+import heapq
 import json
 import sqlite3
 
 from . import __version__, account_health, availability, entry_audit as audit, incident, live_control, fok_receipt, recovery
 from .common import Rejected
+from . import review_diagnostics, runtime_errors
 from .manual_depth import REASONS as MANUAL_REASONS
 
 SLOT = 300_000_000
 BEIJING = timezone(timedelta(hours=8))
 GROUPS = {
+    'errors': {'RUNTIME_ERROR': '运行异常'},
     'account': account_health.EVENTS,
     'control': {
         'PROCESS_STARTED': '进程启动，默认观察', 'LIVE_ENABLED': '明确开启实盘', 'LIVE_PAUSED': '暂停请求',
@@ -114,8 +117,9 @@ REVIEW = {
     'remote_id_required': '缺少远端订单 ID，空查询不能证明零成交',
     'legacy_review_required': '等待操作员复核历史拒单',
     'legacy_review_complete': '历史拒单复核已完成',
+    'legacy_review_failed': '历史拒单复核失败，保持冻结',
     'conflicting_activity': '同市场存在订单或成交冲突，保持冻结',
-    'review_failed': '历史拒单复核失败，保持冻结',
+    'review_failed': '复核失败，旧版未区分手续费与拒单复核',
     'scan_incomplete': '只读扫描未完成，保持冻结',
     'query_failed': '平台查询失败，保持冻结',
     'credentials_missing': '等待恢复原账户凭据',
@@ -157,7 +161,9 @@ def _order_evidence(row, data):
         row.update(code='legacy_fok_reviewed', message='历史 FOK 拒单已复核，释放冻结，不推进档位')
     if row['type'] == 'ORDER_RECONCILE_STATUS':
         code = data.get('code')
-        if isinstance(code, str) and code in REVIEW:
+        if result := review_diagnostics.public(data):
+            row.update(result)
+        elif isinstance(code, str) and code in REVIEW:
             row.update(code=code, message=REVIEW[code])
 
 
@@ -339,19 +345,31 @@ def report(store, data):
         db.execute('BEGIN')
         previous = _prior(db, start)
         hours = availability.hourly(db, start, end)
-        for at, kind, body in db.execute(sql, (start, end, *kinds)):
+        stream = db.execute(sql, (start, end, *kinds))
+        if view in ('all', 'errors'):
+            errors = ((row['firstUs'], 'RUNTIME_ERROR', row) for row in runtime_errors.rows(db, start, end))
+            stream = heapq.merge(stream, errors, key=lambda row: row[0])
+        for at, kind, body in stream:
             total += 1
             if total > 50000:
                 raise Rejected('匹配超过 5 万条记录，请缩短查询时段或按类别筛选')
             slot = slots[at - at % SLOT]
             slot['count'] += 1
+            if kind == 'RUNTIME_ERROR' and isinstance(body, dict):
+                body.update(type=kind, time=_time(at))
+                if body['lastUs'] != at:
+                    body['through'] = _time(body['lastUs'])
+                slot['events'].append(body)
+                previous_review = None
+                continue
             details = audit.mapping(json.loads(body))
             event = _event(at, kind, details, db)
             # Group repeat checks only for the same local order, outcome and five-minute slot.
             # Keep order IDs entirely outside the report, including intermediate event objects.
             review_key = None
             if kind == 'ORDER_RECONCILE_STATUS' and details.get('orderId') and 'code' in event:
-                review_key = (slot['start'], details['orderId'], event['code'], details.get('status'))
+                review_key = (slot['start'], details['orderId'], event['code'], details.get('status'),
+                              event.get('stage'), event.get('failureCode'), event.get('httpStatus'))
                 if previous_review == review_key:
                     last = slot['events'][-1]
                     last.update(through=event['time'], records=last.get('records', 1)+1)
@@ -376,4 +394,4 @@ def report(store, data):
                 hourly=hours, blockedSignals=list(groups.values()) if view == 'all' else None,
                 sampleScope='双侧盘口和校时按已采样秒统计。执行条件通过率按实盘开启秒统计，含挂起。未采样秒未知。',
                 signalScope='按五分钟、实例与方向汇总首次受阻原因。仅核对查询内同场后续意图与发送，不能据此认定本可成交。',
-                scope='按事件发生时间分组。只含筛选命中的审计记录和此前最后一次启停。回执可能跨场，预检不代表已发单。')
+                scope='含筛选命中的审计记录和此前最后一次启停。运行异常按分钟内同类首次时间归组，次数见 records。预检不代表已发单。')

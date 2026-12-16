@@ -77,7 +77,7 @@
       if(d.availableShares!=null)facts.push(`限价内共 ${d.availableShares} 份 · 本单 ${d.quantity??'未知'} 份`);
       else if(d.availableBudget!=null)facts.push(`限价内可承接 ${d.availableBudget} U · 本单预算 ${d.budget??'未知'} U`);
     }
-    if(e.httpStatus)facts.push(`HTTP ${e.httpStatus}`);
+    if(e.httpStatus&&e.code!=='fee_review_failed'&&e.type!=='RUNTIME_ERROR')facts.push(`HTTP ${e.httpStatus}`);
     if(e.excess)facts.push(`超过原预算 ${e.excess} U`);
     if(e.newBudget)facts.push(`复核含费预算 ${e.newBudget} U`);
     if(e.recognitionToSendUs!=null)facts.push(`识别至发送 ${ms(e.recognitionToSendUs)}`);
@@ -116,7 +116,9 @@
       report.hourly.map(h=>[h.hour.slice(5),`${h.sampled} / ${h.seconds}`,rate(h.books,h.sampled),rate(h.clock,h.sampled),
         h.sampled?h.enabled:'—',rate(h.ready,h.enabled)]),'无采样');
     $('#history-context').textContent=previous?`时段前最后一条启停记录 · ${previous.time} · ${previous.message}`:'时段前未找到启停记录。';
-    $('#history-count').textContent=`${report.count} 条记录 · ${report.slots.length} 个时段`;
+    const errors=report.slots.flatMap(s=>s.events).filter(e=>e.type==='RUNTIME_ERROR');
+    const occurrences=errors.reduce((n,e)=>n+e.records,0);
+    $('#history-count').textContent=`${report.count} 条记录 · ${report.slots.length} 个时段`+(errors.length?` · 运行异常 ${occurrences} 次`:'');
     for(const s of report.slots){
       const row=el('details',undefined,'history-slot'), head=el('summary');
       const span=`${s.start.slice(5,16)} – ${s.end.slice(11,16)}`;

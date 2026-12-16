@@ -16,6 +16,20 @@ START = int(datetime.fromisoformat('2026-12-15T04:00:00+08:00').timestamp()) * 1
 WINDOW = dict(startUs=START, endUs=START + 3 * SLOT)
 
 
+def test_legacy_rejection_and_untrusted_review_fields(env):
+    from arbitrage_live_v2 import review_diagnostics
+    with env.store.transaction():
+        env.store.event('ORDER_RECONCILE_STATUS', at_us=START, code='review_failed',
+                        message='RequestRejectedError；详情未写入日志，请检查连接和配置')
+        env.store.event('ORDER_RECONCILE_STATUS', at_us=START+1, code='fee_review_failed',
+                        message='SENSITIVE', stage='SENSITIVE', failureCode='SENSITIVE', httpStatus=999,
+                        errorType='SENSITIVE', orderId='SENSITIVE')
+    events = report(env.store, WINDOW)['slots'][0]['events']
+    assert 'RequestRejectedError' in events[0]['message'] and '拒单' not in events[0]['message']
+    assert 'httpStatus' not in events[1] and 'stage' not in events[1]
+    assert 'SENSITIVE' not in str([events, review_diagnostics.recent(env.store)])
+
+
 def test_old_ledger_range_across_many_pages_and_prior_control(tmp_path):
     directory = tmp_path / '旧账本 #1'
     store = Store(directory)

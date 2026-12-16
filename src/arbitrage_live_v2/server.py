@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+from . import runtime_errors
 from .common import Rejected, canonical, safe_error, strict_json
 from .diagnostics import DIAGNOSTIC_FILENAME, DiagnosticDownloads
 from .diagnostic_files import DiagnosticFile
@@ -109,6 +110,7 @@ def make_server(engine, *, host="127.0.0.1", port=8782):
                     return self.send(200, (static / name).read_bytes(), mime)
                 self.send(404, {"error": "不存在的页面"})
             except Exception as exc:
+                runtime_errors.capture(engine.store, 'state', exc)
                 self.send(400 if isinstance(exc, Rejected) else 500, dict(error=safe_error(exc)))
 
         def do_POST(self):
@@ -229,6 +231,7 @@ def make_server(engine, *, host="127.0.0.1", port=8782):
                     return self.send(404, dict(error="不存在的操作"))
                 self.send(200, dict(ok=True, result=result))
             except Exception as exc:
+                runtime_errors.capture(engine.store, 'action', exc)
                 self.send(
                     400 if isinstance(exc, (Rejected, ValueError)) else 500, dict(error=safe_error(exc))
                 )

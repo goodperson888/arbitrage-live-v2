@@ -15,7 +15,7 @@ from .sdk_compat import status as sdk_status
 from .book_metrics import public_minute
 from .book_freshness import POLICY_VERSION, REASONS as BOOK_REASONS
 from .time_sync import REASONS
-from . import account_health, incident
+from . import account_health, incident, review_diagnostics, runtime_errors
 from .feed_health import POLICY_VERSION as HEALTH_POLICY_VERSION, connectivity, public_channel
 from .feed_recovery import public_view as recovery_view
 from .live_control import snapshot as live_control_snapshot
@@ -192,6 +192,8 @@ def report(engine):
                 marketTiming=market_timing,
                 execution=engine.execution_status(market=snap.get("market")),
                 accountHealth=engine.account_health.snapshot(),
+                recentReviews=review_diagnostics.recent(engine.store),
+                recentErrors=runtime_errors.latest(engine.store),
                 accountTransitions=[dict(account_health.public(e['details']), atUs=e['atUs'], type=e['type'])
                                     for e in engine.store.control_events(tuple(account_health.EVENTS), limit=8)],
                 channels=channels, bookTiming=books, bookFreshnessPolicyVersion=POLICY_VERSION,

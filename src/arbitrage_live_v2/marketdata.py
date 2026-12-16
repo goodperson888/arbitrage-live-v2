@@ -7,6 +7,7 @@ import threading
 import time
 from copy import deepcopy
 
+from . import runtime_errors
 from .common import Rejected, dec
 from .application_clock import ApplicationClock
 from .book_freshness import REASONS as BOOK_REASONS, VERIFY_INTERVAL_SECONDS, decision_book, snapshot_proof
@@ -406,6 +407,7 @@ class Feed:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                runtime_errors.capture(self.store, 'market', exc)
                 self._health(name, "reconnecting", failure=failure_info(exc),
                              error=connection_error(exc, self.proxy), nextRetryUs=self.now_us() + delay * 1_000_000)
                 with self.lock:
@@ -651,6 +653,7 @@ class Feed:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            runtime_errors.capture(self.store, 'snapshot', exc)
             with self.lock:
                 if active():
                     self.recovery.observe("book_snapshot_" + side.lower(), failure=failure_info(exc))
@@ -685,6 +688,7 @@ class Feed:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                runtime_errors.capture(self.store, 'fee', exc)
                 self._health("polymarket_fee", "blocked", failure=failure_info(exc),
                              phase="fee_metadata", error=connection_error(exc, self.proxy))
                 await asyncio.sleep(2)

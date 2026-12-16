@@ -101,6 +101,12 @@ class Store:
             clock INTEGER NOT NULL, enabled INTEGER NOT NULL, ready INTEGER NOT NULL);
           CREATE TABLE IF NOT EXISTS observations (
             at_us INTEGER PRIMARY KEY, body TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS runtime_errors (
+            minute INTEGER NOT NULL, fingerprint TEXT NOT NULL, body TEXT NOT NULL,
+            first_us INTEGER NOT NULL, last_us INTEGER NOT NULL, n INTEGER NOT NULL,
+            PRIMARY KEY(minute,fingerprint));
+          CREATE INDEX IF NOT EXISTS runtime_error_first ON runtime_errors(first_us);
+          CREATE INDEX IF NOT EXISTS runtime_error_last ON runtime_errors(last_us);
           CREATE TABLE IF NOT EXISTS entities (
             kind TEXT NOT NULL, id TEXT NOT NULL, body BLOB NOT NULL,
             status TEXT NOT NULL, at_us INTEGER NOT NULL, owner TEXT NOT NULL,

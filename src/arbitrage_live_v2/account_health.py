@@ -1,5 +1,6 @@
 """Per-process account read health. Only numeric evidence and fixed codes cross the boundary."""
 from copy import deepcopy
+from contextvars import ContextVar
 from threading import Lock
 import time
 
@@ -16,6 +17,15 @@ FAILURES = {'timeout': '请求超时', 'proxy': '代理连接失败', 'connect':
 NETWORK = {'timeout', 'proxy', 'connect', 'protocol', 'transport'}
 EVENTS = {'ACCOUNT_READ_FAILED': '账户核对失败', 'ACCOUNT_READER_RESET': '已释放异常查询连接，下次查询重新连接',
           'ACCOUNT_READ_RECOVERED': '账户核对已恢复'}
+
+# Only active inside a fee review on the serial reader. Never infer the step
+# from last_error: that may describe a different background wallet sample.
+review_step = ContextVar('review_step', default=None)
+
+
+def mark_step(stage):
+    if review_step.get() is not None:
+        review_step.set(stage)
 
 
 def failure(exc):
@@ -87,6 +97,7 @@ class AccountHealth:
             self.current = dict(startedUs=now, timingsUs={})
 
     def measure(self, stage, fn):
+        mark_step(stage)
         with self._lock:
             self.current['stage'] = stage
             start = self._mono()

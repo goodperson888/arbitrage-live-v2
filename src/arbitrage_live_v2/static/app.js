@@ -250,6 +250,15 @@ function positionStatus(p){
   const label=p.status==='OPEN'?'待结算':p.won?'已结算 · 待赎回':'已结算';
   return compactStatus('position-'+p.id,label,idCell(p.resolution?.conditionId,`${statusNames[p.status]} · ${p.collateralStatus||'等待官方结果'}`));
 }
+let feeSubmit=null;
+function feeProgress(o){
+  const n=o.reconciliation;
+  if(feeSubmit?.id===o.id&&feeSubmit.previous===JSON.stringify(n))return feeSubmit;
+  if(!n||(!n.code?.startsWith('fee_review')&&!['reviewing','review_failed'].includes(n.code)))return null;
+  const busy=['queued','running'].includes(n.status),failed=n.status==='failed';
+  const message=n.code==='review_failed'?'上次复核失败，旧版未记录具体步骤和状态码。'+n.message:n.message;
+  return {busy,failed,message:`${time(n.atUs)} · ${message}`};
+}
 function orderRecoveryCell(o,act){
   const box=idCell(o.remoteId,`${statusNames[o.status]||o.status}${o.reason?' · '+o.reason:''}`);
   const pos=state.positions.find(p=>p.orderId===o.id);
@@ -270,10 +279,24 @@ function orderRecoveryCell(o,act){
     if(Number(r.principalTail)>0)box.append(el('p',`明细计算本金 ${r.principal} U，微小尾差仅用于判定能否复核，原账目保留。`,'muted'));
     box.append(el('p',`旧版费用超出预算 ${money(r.excess)} U，已暂停新增交易。按本单费率重新计算，含费预算为 ${money(r.newBudget)} U。`,'error-text'));
     box.append(el('p',r.settled?'请恢复原账户，核实官网成交和扣款后复核。':'等待官方结算后可复核。','muted'));
-    if(r.settled)act.append(button('复核旧版手续费',async()=>{
+    if(r.settled){
+      const progress=feeProgress(o);
+      const review=button(progress?.busy?'复核中…':'复核旧版手续费',async()=>{
       if(!confirm(`${time(o.createdUs)} · ${o.side} · ${o.market.slug}\n原预算 ${o.budget} U，记账成本 ${o.confirmedCost} U，含估算手续费 ${r.fee} U。\n已核实原账户的成交和扣款一致？程序将只读核对订单、成交和余额。通过后仅解除本次费用停机，保留账目，仍为观察模式。`))return;
-      await action('/api/orders/review-fee',{orderId:o.id,fingerprint:r.fingerprint,confirmation:'已核实原账户成交与扣款，复核旧版手续费'},'正在复核旧版费用，结果见本订单核对进度。');
-    },'quiet'));
+      feeSubmit={id:o.id,previous:JSON.stringify(o.reconciliation),busy:true,message:'正在提交只读复核…'};
+      renderOrders();
+      try{
+        await api('/api/orders/review-fee',{orderId:o.id,fingerprint:r.fingerprint,confirmation:'已核实原账户成交与扣款，复核旧版手续费'});
+        feeSubmit=null;
+      }catch(e){
+        feeSubmit={...feeSubmit,busy:false,failed:true,message:`复核请求未确认 · ${e.message}`};
+      }
+      await refresh();renderOrders();
+      },'quiet');
+      review.disabled=!!progress?.busy;
+      act.append(review);
+      if(progress)act.append(el('div',progress.failed?'复核失败，详见上方':progress.message,progress.failed?'error-text':'muted'));
+    }
   }
   if(o.reconciliation){const r=o.reconciliation;box.append(el('p',`最近核对 ${time(r.atUs)}：${r.message}`,r.status==='failed'?'error-text':'muted'));}
   const d=o.sendLiquidity;
@@ -296,7 +319,8 @@ function orderRecoveryCell(o,act){
     },'quiet'));
   }
   const alert=o.feeReviewBlock||o.feeReview||o.integrityIssue||o.reviewConflict||o.status==='UNKNOWN';
-  const label=o.feeReviewBlock?'超预算 · 暂不可复核':o.feeReview?(o.feeReview.settled?'已成交 · 费用待复核':'已成交 · 等待结算'):o.feeReviewed?'已成交 · 已复核':o.integrityIssue?'成交异常':o.status==='UNKNOWN'?'待核对':statusNames[o.status]||o.status;
+  const progress=o.feeReview&&feeProgress(o);
+  const label=o.feeReviewBlock?'超预算 · 暂不可复核':progress?.busy?'已成交 · 复核中':progress?.failed?'已成交 · 复核失败':o.feeReview?(o.feeReview.settled?'已成交 · 费用待复核':'已成交 · 等待结算'):o.feeReviewed?'已成交 · 已复核':o.integrityIssue?'成交异常':o.status==='UNKNOWN'?'待核对':statusNames[o.status]||o.status;
   return compactStatus('order-'+o.id,label,box,alert);
 }
 let manualPreview=null, manualBusy=false;
@@ -413,12 +437,14 @@ function renderOrders(){
   note.textContent=feeOrder?`该笔成交的记账成本超过原预算约 ${money(feeOrder.feeReview.excess)} U，已暂停新增交易。${feeOrder.feeReview.settled?'恢复原账户后，请在下方核对该笔成交并点击「复核旧版手续费」。':'等待该笔官方结算后可复核。'}`:state.halted||state.accountRecovery?.message||'';
   const blocked=state.orders.find(o=>o.feeReviewBlock);
   note.classList.toggle('danger',!!state.halted);
+  const progress=feeOrder&&feeProgress(feeOrder);
+  if(progress)note.textContent=`原订单已成交，新增交易仍暂停。${progress.message}`;
   if(blocked){
     const issue=blocked.feeReviewBlock;
     note.textContent=`已暂停新增交易。${time(blocked.createdUs)} 订单暂不可复核 [${issue.code}] ${issue.message} 点击「查看复核原因」核对明细。`;
   }
   note.hidden=!state.halted&&!state.accountRecovery?.sameAccountRequired;
-  const ledger=JSON.stringify([state.orders,state.positions]);
+  const ledger=JSON.stringify([state.orders,state.positions,progress]);
   if(ledger===lastLedger)return;
   hideLedgerTip();lastLedger=ledger;
   table($('#order-list'),['本地订单 / 实例','市场 / 方向','预算 / 冻结','实际确认','状态','操作'],[...state.orders].reverse().map(o=>{const act=el('div');if(openStates.has(o.status)){act.append(button('核对',()=>action('/api/orders/reconcile',{orderId:o.id},'已提交只读核对，结果见该笔订单下方的核对进度。')));if(o.remoteId)act.append(button('撤单并核对',()=>action('/api/orders/cancel',{orderId:o.id},'已安排撤单；资金在成交核对后释放。'),'quiet danger'));}return[idCell(o.id,`${short(o.instanceId)} · ${o.manualTest?'手动试单':o.attempt>1?'重试'+(o.attempt-1):'首次'}`),idCell(o.market.slug,o.side),`${money(o.budget)} / ${money(o.reserve)} U`,`${money(o.confirmedQuantity)} 份 / ${money(o.confirmedCost)} U`,orderRecoveryCell(o,act),act];}),'尚无真实订单。');table($('#positions'),['持仓 / 实例','方向 / 市场','数量 / 成本','结果 / 损益','状态'],[...state.positions].reverse().map(p=>[idCell(p.id,p.manualTest?'手动试单':short(p.instanceId)),idCell(p.market.slug,p.side),`${money(p.quantity)} 份 / ${money(p.cost)} U`,p.pnl===undefined?'等待官方结果':`${p.won?'胜':'负'} / ${money(p.pnl)} U`,positionStatus(p)]),'暂无真实持仓。');const select=$('#unknown-select'),old=select.value;select.replaceChildren();state.orders.filter(o=>o.status==='UNKNOWN'&&!o.remoteId).forEach(o=>{const opt=el('option',`${short(o.id)} · ${o.side}`);opt.value=o.id;select.append(opt);});if(!select.children.length){const opt=el('option','没有待关联订单');opt.value='';select.append(opt);}if([...select.options].some(o=>o.value===old))select.value=old;}

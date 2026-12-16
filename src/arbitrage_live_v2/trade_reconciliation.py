@@ -7,6 +7,7 @@ trade ids and matched quantity remain obligations until independently resolved.
 from decimal import Decimal as D, ROUND_HALF_UP
 
 from .common import Rejected, dec
+from .account_health import mark_step
 from .pricing import fee_per_share
 
 MAX_SCAN_ROWS = 5000
@@ -95,6 +96,7 @@ def collect(client, remote, order):
         found[key] = trade
 
     for trade_id in sorted(required):
+        mark_step('trade_id')
         for trade in account_trades(client, id=trade_id):
             if str(trade.id) != trade_id:
                 raise Rejected("按成交ID查询返回了其他成交，资金继续冻结")
@@ -103,6 +105,7 @@ def collect(client, remote, order):
     if not associated or known < dec(remote.size_matched):
         # Official GET /data/trades is authenticated and paginated. Filter by
         # market/token, then match the exact taker order id before any accounting.
+        mark_step('trade_market')
         for index, trade in enumerate(account_trades(client,
             market=order["market"]["conditionId"], asset_id=order["tokenId"]
         )):

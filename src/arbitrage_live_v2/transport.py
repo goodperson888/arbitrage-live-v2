@@ -8,6 +8,7 @@ from decimal import Decimal as D
 
 from .common import SECRET_KEYS, Rejected, dec, digest, now_us
 from .trade_reconciliation import account_trades, settlement
+from .account_health import mark_step
 from .credential_bootstrap import FIELDS, bootstrap, require_sdk, validate_values
 from . import fok_receipt, recovery
 
@@ -347,6 +348,7 @@ class VenueTransport:
         return dict(remoteId=str(result.order_id), status=result.status, tradeIds=list(result.trade_ids))
 
     def reconcile(self, order):
+        mark_step('connect')
         client = self._reader()
         if not order.get("remoteId"):
             # A timeout before acknowledgement has no verifiable remote identity.
@@ -354,7 +356,9 @@ class VenueTransport:
             self.open_orders()
             list(account_trades(client, market=order["market"]["conditionId"]))
             raise recovery.RecoveryError("remote_id_required", "缺少远端订单ID；已查询订单和成交，空结果不能证明零成交。请关联平台已核验ID；符合条件的历史拒单可使用专门复核入口，资金继续冻结")
+        mark_step('order')
         remote = client.get_order(order_id=order["remoteId"])
+        mark_step('order_check')
         if (
             str(remote.asset_id) != order["tokenId"]
             or str(remote.market) != order["market"]["conditionId"]
@@ -371,6 +375,7 @@ class VenueTransport:
         from .trade_reconciliation import collect
 
         executions, missing = collect(client, remote, order)
+        mark_step('fills_check')
         trades = [settlement(t, order) for t in executions]
         # NEX FAILED may later become CONFIRMED, including after a restart.
         pending = missing or any(t["status"] != "CONFIRMED" for t in trades)

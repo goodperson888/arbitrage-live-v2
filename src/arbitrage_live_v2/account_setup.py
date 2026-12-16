@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 
+from . import runtime_errors
 from .common import Rejected
 from .credential_bootstrap import BootstrapError, CONFIRMATION, require_sdk
 
@@ -76,6 +77,7 @@ class AccountSetup:
                         engine._credentials_changed(state, "CREDENTIAL_BOOTSTRAP_SUCCEEDED", identity)
                         self.status = dict(status="succeeded", message="交易API凭据已保存到本次进程，敏感输入已清空。请点击“只读核对余额”；尚未开启实盘。")
                 except Exception as exc:
+                    runtime_errors.capture(engine.store, 'credentials', exc)
                     # Provider errors can contain keys, response bodies and signed headers.
                     message = str(exc) if isinstance(exc, BootstrapError) else "生成／恢复失败，原本地凭据未修改；请检查账户、应用校时与本地代理"
                     with engine.lock, engine.store.transaction():

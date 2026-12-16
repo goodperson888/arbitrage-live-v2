@@ -1,7 +1,8 @@
 """Narrow adjudication of a settled v1 BUY whose only overrun was its fee."""
 from decimal import Decimal as D, ROUND_CEILING
 
-from . import amounts, recovery
+from . import runtime_errors
+from . import account_health, amounts, recovery, review_diagnostics
 from .common import Rejected, dec, digest, safe_error
 from .pricing import fee_per_share
 
@@ -135,24 +136,35 @@ def request(engine, data):
     key = data['orderId']
     with engine.lock:
         info = _check(engine, engine.store.read(), key, data.get('fingerprint'))
+        job = engine.jobs.get('review_fee:' + key)
+        if job and not job.done():
+            raise Rejected('本单正在复核，请等待结果')
+        # The worker acquires the same lock before starting. Only display queued
+        # after submission succeeds, and before it can record the result.
         engine.enqueue('review_fee', key, review=info)
+        engine._reconcile_note(key, 'queued', 'fee_review_queued', review_diagnostics.LABELS['fee_review_queued'])
     return dict(queued=True)
 
 
 def run(engine, key, info):
+    token = account_health.review_step.set('precheck')
     try:
         with engine.lock:
             state = engine.store.read()
             _check(engine, state, key, info['fingerprint'])
             epoch = state.get('walletEpoch', 0)
-        engine._reconcile_note(key, 'running', 'reviewing', '正在只读复核原账户成交和余额')
+        engine._reconcile_note(key, 'running', 'fee_review_running', review_diagnostics.LABELS['fee_review_running'])
+        account_health.mark_step('lookup')
         report = engine.transport.reconcile(state['orders'][key])
+        account_health.mark_step('fills_check')
         remote = _fills(report['fills'])
         if (report.get('terminal') is not True or not remote
                 or dec(report['originalQuantity']) != dec(state['orders'][key]['execution']['shares'])
                 or remote != _fills(f for f in state['fills'].values() if f['orderId'] == key)):
             raise Rejected('远端订单或成交明细仍有差异，保持停机')
+        account_health.mark_step('wallet')
         engine.sync_wallet()
+        account_health.mark_step('finalize')
         with engine.lock, engine.store.transaction() as state:
             _check(engine, state, key, info['fingerprint'])
             now = engine.clock()
@@ -162,6 +174,13 @@ def run(engine, key, info):
             state['halted'] = None
             engine.manual_ticket = engine.manual_authorized = None
             engine.store.event('LEGACY_FEE_REVIEWED', orderId=key, at_us=now, **info)
-        engine._reconcile_note(key, 'complete', 'fee_reviewed', '旧版费用已复核，保留原成交与损益，仍为观察模式')
+            engine._record_reconciliation(state['orders'][key], 'complete', 'fee_reviewed',
+                                          review_diagnostics.LABELS['fee_reviewed'])
     except Exception as exc:
-        engine._reconcile_note(key, 'failed', 'review_failed', safe_error(exc))
+        runtime_errors.capture(engine.store, 'review_fee', exc, stage=account_health.review_step.get())
+        result = review_diagnostics.failure(exc)
+        if isinstance(exc, Rejected):
+            result['message'] += ' · ' + safe_error(exc)
+        engine._reconcile_note(key, 'failed', **result)
+    finally:
+        account_health.review_step.reset(token)

@@ -9,6 +9,7 @@ import threading
 import time
 from pathlib import Path
 
+from . import runtime_errors
 from .common import safe_error
 from .core import PortableCore
 from .engine import Engine, UNRESOLVED
@@ -43,6 +44,9 @@ class Worker:
             asyncio.set_event_loop(self.loop)
             try:
                 self.loop.run_until_complete(self.feed.run())
+            except Exception as exc:
+                runtime_errors.capture(self.engine.store, 'feed', exc)
+                raise
             finally:
                 self.loop.close()
 
@@ -75,6 +79,7 @@ class Worker:
                                 self.engine.enqueue("reconcile", order["id"])
                         last_reconcile = now
                 except Exception as exc:
+                    runtime_errors.capture(self.engine.store, 'decision', exc)
                     error = safe_error(exc)
                     if error != self.engine.error:
                         self.engine.error = error

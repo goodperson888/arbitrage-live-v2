@@ -186,3 +186,100 @@ def test_legacy_price_times_size_decimal_tail(env, remote_diff):
         assert after[field] == before[field]
     assert env.transport.posts == 1 and not env.engine.live_enabled
     env.store.verify_events()
+
+
+@pytest.mark.parametrize('step,status', [('order', 404), ('trade_id', 401), ('trade_market', 429),
+                                         ('balance', 403), ('orders', 400)])
+def test_review_failure_is_attributed_to_this_read(env, step, status):
+    from arbitrage_live_v2 import audit_history, diagnostics
+    from arbitrage_live_v2.transport import VenueTransport
+    from conftest import NOW
+    pytest.importorskip('polymarket')
+    from polymarket._internal.actions.account import parse_open_order
+    from polymarket.errors import RequestRejectedError
+
+    key, _, _ = example(env, size='2.083334', price='0.4799998464000492', winner='DOWN')
+    before = env.store.read()
+    order = before['orders'][key]
+    data = dict(orderId=key, confirmation=fee_review.CONFIRM,
+                fingerprint=fee_review.candidate(before, order)['fingerprint'])
+
+    def reject():
+        raise RequestRejectedError('SENSITIVE_FIXTURE', status=status, code='SENSITIVE_FIXTURE')
+
+    def get_order(**kwargs):
+        if step == 'order':
+            return parse_open_order(None, order_id='SENSITIVE_FIXTURE')
+        return SimpleNamespace(asset_id=order['tokenId'], market=order['market']['conditionId'],
+                               side='BUY', maker_address=WALLET, original_size='1.1111', size_matched='2.083334')
+
+    def pages(**filters):
+        def iterate():
+            if ('id' in filters) == (step == 'trade_id'):
+                reject()
+            yield from ()
+        return SimpleNamespace(iter_items=iterate)
+
+    if step in ('balance', 'orders'):
+        setattr(env.transport, 'wallet' if step == 'balance' else 'open_orders', reject)
+    else:
+        sdk = SimpleNamespace(get_order=get_order, list_account_trades=pages)
+        env.transport.reconcile = VenueTransport(environ={}, client=sdk).reconcile
+    fee_review.request(env.engine, data)
+    drain(env.engine)
+    after = env.store.read()
+    note = after['orders'][key]['reconciliation']
+    history = audit_history.report(env.store, dict(startUs=START, endUs=START + audit_history.SLOT, view='order'))
+    event = next(e for e in history['slots'][0]['events'] if e.get('code') == 'fee_review_failed')
+    recent = diagnostics.report(env.engine)['recentReviews'][0]
+    errors = diagnostics.report(env.engine)['recentErrors']
+    assert len(errors) == 1 and errors[0]['area'] == 'review_fee' and errors[0]['stage'] == step
+    assert errors[0]['httpStatus'] == status and errors[0]['records'] == 1
+    assert 'SENSITIVE_FIXTURE' not in str(errors)
+    for row in (note, event, recent):
+        assert row['stage'] == step and row['httpStatus'] == status
+        assert row['errorType'] == 'RequestRejectedError' and str(status) in row['message']
+        assert '拒单' not in row['message']
+    assert note['atUs'] == recent['atUs'] == NOW and event['time'] == audit_history._time(NOW)
+    assert 'SENSITIVE_FIXTURE' not in str([env.store.events(), history, recent, note])
+    assert WALLET not in str([history, recent, note])
+    assert after['halted'] == fee_review.HALT and not env.engine.live_enabled and env.transport.posts == 1
+    assert after['orders'][key]['status'] == 'FILLED'
+    for field in ('positions', 'fills', 'instances', 'daily', 'cycles', 'pnl'):
+        assert after[field] == before[field]
+    env.store.verify_events()
+
+
+def test_review_queue_and_duplicate_click(env):
+    from threading import Event
+    key, _, _ = example(env)
+    ticket = env.engine.state()['orders'][0]['feeReview']
+    data = dict(orderId=key, confirmation=fee_review.CONFIRM, fingerprint=ticket['fingerprint'])
+    waiting = Event()
+    env.engine.read_pool.submit(waiting.wait, 5)
+    try:
+        fee_review.request(env.engine, data)
+        assert env.engine.state()['orders'][0]['reconciliation']['code'] == 'fee_review_queued'
+        with pytest.raises(Rejected, match='正在复核'):
+            fee_review.request(env.engine, data)
+    finally:
+        waiting.set()
+    drain(env.engine)
+    assert env.engine.state()['orders'][0]['reconciliation']['code'] == 'fee_reviewed'
+    assert env.transport.posts == 1 and not env.engine.live_enabled
+
+
+@pytest.mark.parametrize('code', ['fee_review_queued', 'fee_review_running', 'reviewing'])
+def test_restart_interrupted_review_keeps_halt_and_ticket(env, code):
+    from arbitrage_live_v2.engine import Engine
+    key, _, _ = example(env, winner='DOWN')
+    ticket = env.engine.state()['orders'][0]['feeReview']
+    with env.store.transaction() as state:
+        state['orders'][key]['reconciliation'] = dict(code=code, status='running')
+    env.engine.close()
+    env.engine = Engine(env.store, env.core, env.feed, transport=env.transport)
+    row = env.engine.state()['orders'][0]
+    assert row['reconciliation']['code'] == 'fee_review_interrupted'
+    assert row['feeReview'] == ticket and env.store.read()['halted'] == fee_review.HALT
+    assert env.transport.posts == 1 and not env.engine.live_enabled
+    env.store.verify_events()

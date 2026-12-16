@@ -7,13 +7,14 @@ from datetime import datetime, timezone
 from decimal import Decimal as D
 from uuid import uuid4
 
+from . import runtime_errors
 from . import __version__, accounting, capital, risk, order_rules, readiness, liquidity_guard, execution_retry, entry_status, live_control, entry_audit, clock_recovery
 from .audit import ACCOUNT_FIELDS, decision_evidence, decision_id, evidence_copy, link, snapshot_evidence
 from .common import Rejected, canonical, dec, digest, now_us, safe_error
 from .core import run_config_hash
 from .pricing import fresh, quote_budget
 from . import amounts, availability, incident
-from .account_health import AccountHealth
+from .account_health import AccountHealth, review_step
 from . import recovery, manual_test, fok_receipt, fee_review
 from .transport import DisabledTransport, rejection_message
 
@@ -117,6 +118,14 @@ class Engine:
                     except Rejected:
                         state["halted"] = "账本中的策略包与当前核心不兼容；保留原实例对账，禁止新增交易"
             for order in state["orders"].values():
+                previous = order.get('reconciliation') or {}
+                if (previous.get('code') in ('fee_review_queued', 'fee_review_running', 'reviewing')
+                        and order['status'] == 'FILLED'):
+                    # Completion and its note used to be separate transactions.
+                    from .review_diagnostics import LABELS
+                    done = bool(order.get('feeReviewed'))
+                    code = 'fee_reviewed' if done else 'fee_review_interrupted'
+                    self._record_reconciliation(order, 'complete' if done else 'failed', code, LABELS[code])
                 if order["status"] in {"INTENT", "PREPARED"}:
                     # Send was never entered, so this is provably a local cancellation.
                     order.update(status="REJECTED", reserve="0", reason="重启前尚未发送，意图已取消")
@@ -131,6 +140,7 @@ class Engine:
             from .execution_diagnostics import V2ExecutionDiagnostics
             self.execution_diagnostics = V2ExecutionDiagnostics(self.store)
         except Exception as exc:
+            runtime_errors.capture(self.store, 'diagnostics', exc)
             self.diagnostic_error = f'执行诊断暂不可用：{type(exc).__name__}'
 
     def _active(self, state):
@@ -331,6 +341,8 @@ class Engine:
         except Exception as exc:
             now = self.clock()
             data, log, reset, _ = health.finish(now, error=exc)
+            if review_step.get() is None:
+                runtime_errors.capture(self.store, 'account', exc, stage=data.get('stage'))
             with self.store.transaction() as state:
                 state['wallet'].update(atUs=0, status=data['message'])
                 if log:
@@ -596,6 +608,7 @@ class Engine:
                     self.execution_diagnostics.snapshot(diagnostic, now)
                 self._diagnostic_last_us = now
             except Exception as exc:
+                runtime_errors.capture(self.store, 'diagnostics', exc)
                 self.execution_diagnostics.observer.health.update(
                     errors=self.execution_diagnostics.observer.health['errors']+1,
                     error=f'诊断采样：{type(exc).__name__}')
@@ -1013,6 +1026,7 @@ class Engine:
                             elif order["status"] == "SUBMITTING":
                                 order.update(status="UNKNOWN", reason=safe_error(exc))
                         self.store.event("JOB_ERROR", action=action, orderId=order_id, reason=safe_error(exc))
+                    runtime_errors.capture(self.store, 'account' if action == 'wallet' else action, exc)
                 finally:
                     if action == "submit" and hasattr(type(self.transport), "discard"):
                         self.transport.discard(order_id)
@@ -1110,6 +1124,7 @@ class Engine:
                 current = state["orders"][key]
                 if current["status"] == "INTENT":
                     self._reject_send(state, current, "PREPARE_REJECTED", [safe_error(exc)])
+            runtime_errors.capture(self.store, 'prepare', exc)
             return
         self.timings.mark(key, "prepared")
         self.timings.mark(key, "reviewStarted")
@@ -1167,6 +1182,7 @@ class Engine:
                                  comparisonEvidence=evidence_copy(current),
                                  executionTiming=deepcopy(current["executionTiming"]), **link(current))
                 self._disable_live("unknown_order")
+            runtime_errors.capture(self.store, 'submit', exc)
             return
         self.timings.mark(key, "transportReturned")
         retry_armed = False
@@ -1278,19 +1294,22 @@ class Engine:
             self._reconcile_note(order_id, "queued", "queued", "已提交只读核对；请查看本订单核对进度")
             self.enqueue("reconcile", order_id)
 
-    def _reconcile_note(self, key, status, code, message):
+    def _reconcile_note(self, key, status, code, message, **evidence):
         with self.store.transaction() as state:
-            order = state["orders"][key]
-            previous = order.get("reconciliation", {})
-            now = self.clock()
-            note = dict(version=recovery.VERSION, status=status, code=code, message=message, atUs=now)
-            changed = previous.get("code") != code or previous.get("message") != message
-            event_us = previous.get("lastEventUs", 0)
-            emit = status != "running" and (changed or now - event_us >= 60000000)
-            note["lastEventUs"] = now if emit else event_us
-            order["reconciliation"] = note
-            if emit:
-                self.store.event("ORDER_RECONCILE_STATUS", orderId=key, **link(order), **note)
+            self._record_reconciliation(state['orders'][key], status, code, message, **evidence)
+
+    def _record_reconciliation(self, order, status, code, message, **evidence):
+        """Record the outcome in the same transaction as the change it describes."""
+        previous = order.get('reconciliation') or {}
+        now = self.clock()
+        note = dict(version=recovery.VERSION, status=status, code=code, message=message, atUs=now, **evidence)
+        changed = previous.get('code') != code or previous.get('message') != message
+        event_us = previous.get('lastEventUs', 0)
+        emit = status != 'running' and (changed or now - event_us >= 60000000)
+        note['lastEventUs'] = now if emit else event_us
+        order['reconciliation'] = note
+        if emit:
+            self.store.event('ORDER_RECONCILE_STATUS', orderId=order['id'], **link(order), **note)
 
     def _reconcile(self, key):
         order = self.store.read()["orders"][key]
@@ -1308,6 +1327,7 @@ class Engine:
             result = self.transport.reconcile(order)
             self.apply_report(key, result)
         except Exception as exc:
+            runtime_errors.capture(self.store, 'reconcile', exc)
             message = safe_error(exc)
             self._reconcile_note(key, "waiting" if isinstance(exc, recovery.RecoveryError) else "failed",
                                  getattr(exc, "code", "query_failed"), message)
@@ -1376,10 +1396,12 @@ class Engine:
                                  reserve="0", operatorConfirmed=True, **link(current))
             self._reconcile_note(key, "complete", "legacy_review_complete", f"{label}复核完成，仅释放原冻结，不重发、不推进档位，仍为观察模式")
         except Exception as exc:
+            runtime_errors.capture(self.store, 'review_rejection', exc)
             if getattr(exc, 'code', None) == 'conflicting_activity' and confirmed.get('kind') == 'manual_v1':
                 with self.lock, self.store.transaction() as state:
                     state['orders'][key]['reviewConflict'] = True
-            self._reconcile_note(key, "failed", getattr(exc, "code", "review_failed"), safe_error(exc))
+            code = exc.code if isinstance(exc, recovery.RecoveryError) else 'legacy_review_failed'
+            self._reconcile_note(key, 'failed', code, safe_error(exc))
 
     def _cancel(self, key):
         self._require_account(self.store.read())
@@ -1597,7 +1619,8 @@ class Engine:
     def _sample_availability(self, now, snap, config, enabled, ready):
         try:
             availability.record(self.store.db, now, snap, config, enabled, ready)
-        except Exception:
+        except Exception as exc:
+            runtime_errors.capture(self.store, 'diagnostics', exc)
             # Missing diagnostic seconds are unknown. Never change an execution decision.
             return
 
@@ -1620,7 +1643,8 @@ class Engine:
             available = ready['conditionsPassed'] and not ready['waits'] and not suspended
             if view.get('side'):
                 available = available and any(c['allowed'] and c['side'] == view['side'] for c in view['candidates'])
-        except Exception:
+        except Exception as exc:
+            runtime_errors.capture(self.store, 'diagnostics', exc)
             # Supplemental explanation must not change strategy or dispatch.
             evidence = dict(version=entry_audit.VERSION, code="unavailable",
                             label=entry_audit.LABELS["unavailable"], mode=mode,
@@ -1633,8 +1657,8 @@ class Engine:
         if evidence.get('side') or evidence['code'] in ('book', 'clock', 'fee') or suspended:
             try:
                 evidence['networkEvidence'] = incident.capture(snap, now, inst['config'])
-            except Exception:
-                pass  # The underlying decision remains auditable independently.
+            except Exception as exc:
+                runtime_errors.capture(self.store, 'diagnostics', exc)
         self.store.event("ENTRY_CHECK", at_us=now, instanceId=inst["id"],
                          configHash=inst.get("configHash"), **evidence, **repeat)
 
