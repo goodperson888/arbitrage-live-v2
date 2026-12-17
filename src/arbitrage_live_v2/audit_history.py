@@ -146,6 +146,16 @@ def _order_evidence(row, data):
             if type(durations.get(k)) is int and 0 <= durations[k] < 86_400_000_000:
                 row[k] = durations[k]
     if row['type'] in ('ORDER_ACK', 'ORDER_UNKNOWN'):
+        depth = audit.mapping(data.get('rejectionDepth'))
+        if depth.get('status') in ('updated', 'no_update', 'unavailable'):
+            details = dict(status=depth['status'])
+            for name in ('sendAgeUs', 'responseAgeUs'):
+                if type(depth.get(name)) is int and -500_000 <= depth[name] <= 86_400_000_000:
+                    details[name] = depth[name]
+            for name in ('beforeShares', 'availableShares', 'cap', 'quantity'):
+                if (value := _number(depth.get(name))) is not None:
+                    details[name] = value
+            row['rejectionDepth'] = details
         info = fok_receipt.public(data.get('receipt'))
         if info:
             row['receipt'] = info

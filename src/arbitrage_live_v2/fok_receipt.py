@@ -9,7 +9,7 @@ MESSAGE = "order couldn't be fully filled. FOK orders are fully filled or killed
 CONFIRMATION = '确认平台无此单成交或扣款，复核历史FOK拒单'
 OLD_AMBIGUOUS = 'FOK拒单回执不完整或存在冲突，保持UNKNOWN，禁止自动重试'
 REVIEW = '确认原账户无此试单成交和扣款，复核旧版试单'
-VERSION = 2
+VERSION = 3
 _capture = ContextVar('fok_receipt', default=None)
 CODES = ('fok_not_filled', 'FOK_ORDER_NOT_FILLED_ERROR', 'FOK_ORDER_NOT_FILLED')
 IDS = ('orderID', 'orderId', 'order_id')
@@ -20,6 +20,7 @@ EXTRA_NAMES = ('message', 'reason', 'errorCode', 'details', 'data', 'statusCode'
                'filled', 'filledAmount', 'matched', 'sizeMatched', 'remaining', 'timestamp', 'errors')
 SHAPES = ('null', 'true', 'false', 'number', 'empty string', 'string', 'empty array', 'array', 'object')
 LABELS = {
+    'fok_with_id': 'HTTP 400 明确 FOK 未整单成交，附拒单编号',
     'http_400': 'HTTP 400 明确 FOK 未整单成交', 'structured': '平台明确返回 FOK 未整单成交',
     'conflict': '存在订单标识、成交信息或非空状态，不能直接确认零成交',
     'extra': '含有未识别字段或错误码，无法确认零成交', 'other': '未识别的订单回执',
@@ -31,9 +32,14 @@ LABELS = {
 }
 
 
+class _Capture(list):
+    # Keep the reference separate from the redacted list and from accepted orders.
+    rejection_id = None
+
+
 @contextmanager
 def capture():
-    seen = []
+    seen = _Capture()
     token = _capture.set(seen)
     try:
         yield seen
@@ -116,12 +122,12 @@ def _safe_value(key, value):
 
 def public(raw):
     """Apply the same allowlist on ingestion and when exporting stored diagnostics."""
-    if not isinstance(raw, dict) or raw.get('version') != VERSION:
+    if not isinstance(raw, dict) or raw.get('version') not in (2, VERSION):
         return None
     key = raw.get('reason')
     if not isinstance(key, str) or key not in LABELS:
         return None
-    result = dict(version=VERSION, reason=key, message=LABELS[key])
+    result = dict(version=raw['version'], reason=key, message=LABELS[key])
     for name, low, high in [('httpStatus',100,599), ('bytes',0,10**9), ('otherFields',0,4096), ('responses',0,100)]:
         if type(raw.get(name)) is int and low <= raw[name] <= high:
             result[name] = raw[name]
@@ -163,6 +169,12 @@ def _hint(obj):
 def _classify(status, obj):
     if status not in (200, 400):
         return 'unsupported'
+    # Only the exact two-field rejection observed on POST /order. Any extra
+    # evidence (even an empty status) falls through to the conflict checks.
+    if (status == 400 and set(obj) == {'error', 'orderID'} and obj['error'] == MESSAGE
+            and isinstance(obj['orderID'], str) and re.fullmatch(r'0x[0-9a-fA-F]{64}', obj['orderID'])
+            and int(obj['orderID'], 16) != 0):
+        return 'fok_with_id'
     if (any(obj[k] != [] for k in LISTS if k in obj)
             or any(obj[k] != '' and not _zero(obj[k]) for k in AMOUNTS if k in obj)):
         return 'conflict'
@@ -186,7 +198,7 @@ def _classify(status, obj):
     return 'incomplete'
 
 
-def _inspect(response):
+def _inspect(response, capture_state=None):
     status = response.status_code
     media = response.headers.get('content-type', '').partition(';')[0].strip().lower()
     fmt = {'application/json': 'json', 'text/plain': 'text'}.get(media, 'other')
@@ -209,6 +221,8 @@ def _inspect(response):
     extra = [dict(field=k, type=_shape(v)) for k,v in obj.items() if k not in FIELDS]
     info.update(reason=_classify(status, obj), body=obj, otherFields=len(extra), extra=extra, hint=_hint(obj),
                 fokMessage=MESSAGE in (obj.get('error'),obj.get('errorMsg')))
+    if capture_state is not None and info['reason'] == 'fok_with_id':
+        capture_state.rejection_id = obj['orderID']
     return public(info)
 
 
@@ -216,7 +230,7 @@ def observe(response):
     seen = _capture.get()
     if seen is None or response.request.method != 'POST' or response.request.url.path != '/order':
         return
-    seen.append(_inspect(response))
+    seen.append(_inspect(response, seen))
 
 
 def evidence(seen, *, fallback='missing', sdk_message=None, sdk_status=None):

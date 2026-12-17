@@ -302,6 +302,11 @@ function orderRecoveryCell(o,act){
   const d=o.sendLiquidity;
   if(d?.availableBudget&&!d.quantity)box.append(el('p',`发送前本地快照 · 限价 ${d.cap} · 限价内可承接 ${d.availableBudget} U · 本单预算 ${d.budget} U`,'muted'));
   if(d?.quantity)box.append(el('p',`发送前本地快照 · 限价 ${d.cap} · 限价内共 ${d.availableShares} 份 · 本单 ${d.quantity} 份`,'muted'));
+  if(o.rejectionCode==='fok_not_filled'){
+    const r=o.rejectionDepth;
+    box.append(el('p','平台明确零成交，已释放本单冻结，档位不变。'+(o.manualTest?'试单不重发。':'本次拒单不会停止监控。同场重试按原设置执行。'),'muted'));
+    if(r?.status==='updated')box.append(el('p',`收到拒单时本地限价内剩 ${r.availableShares} 份，仅供对照。`,'muted'));
+  }
   if(o.receipt){
     const detail=receiptDetails(o.receipt);
     detail.open=!!document.getElementById('receipt-'+o.id)?.open;detail.id='receipt-'+o.id;box.append(detail);
@@ -312,7 +317,7 @@ function orderRecoveryCell(o,act){
     const fok=o.legacyReview.kind==='fok_not_filled';
     const label=manual?'复核旧版试单':fok?'复核历史FOK拒单':'复核历史金额拒单';
     const confirmation=manual?'确认原账户无此试单成交和扣款，复核旧版试单':fok?'确认平台无此单成交或扣款，复核历史FOK拒单':'确认平台无此单成交，复核历史金额拒单';
-    box.append(el('p',manual?'旧版未保存完整回执。请等本场结束，核实原账户的订单、成交和资金记录。只有确认本单未成交且未扣款，才可复核。':fok?'旧回执提示限价内无法整单成交。请在原账户核验成交与资金记录，确认没有本单成交和扣款后再复核。':'旧金额拒单可专门复核，需要原账户及你确认平台无成交，空查询不会自动解冻。','muted'));
+    box.append(el('p',manual?'旧版未保存完整回执。请等本场结束，核实原账户的订单、成交和资金记录。只有确认本单未成交且未扣款，才可复核。':fok?'旧回执提示限价内无法整单成交。请等本场结束，在原账户核实无本单成交和扣款，再点下方专门复核。通过后需手动开启实盘。':'旧金额拒单可专门复核，需要原账户及你确认平台无成交，空查询不会自动解冻。','muted'));
     act.append(button(label,async()=>{
       if(!confirm(`${label} · ${time(o.createdUs)} · ${o.side} · ${o.market.slug} · 冻结 ${money(o.reserve)} U\n请在原账户核对平台成交和资金记录。只读查询有冲突或失败时保持冻结。通过后只释放本单冻结，不推进档位、不重发，不开启实盘。确认已核实本单无成交、无扣款？`))return;
       await action('/api/orders/review-legacy-rejection',{orderId:o.id,confirmation},'已提交历史拒单复核，结果见本订单核对进度。完成前保持冻结。');

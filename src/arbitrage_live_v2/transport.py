@@ -303,7 +303,7 @@ class VenueTransport:
         from polymarket.errors import RequestRejectedError
 
         def uncertain(info):
-            if info['reason'] in ('http_400', 'structured'):
+            if info['reason'] in ('http_400', 'structured', 'fok_with_id'):
                 info = fok_receipt.public(dict(info, reason='mismatch'))
             prefix = 'FOK 未整单成交提示，' if info.get('fokMessage') else ''
             detail = '，SDK 提示 ' + info['sdkMessage'] if info.get('sdkMessage') else ''
@@ -323,9 +323,10 @@ class VenueTransport:
                                             sdk_status=exc.status if rejected_http else None)
                 if isinstance(exc, RequestRejectedError):
                     if (exc.status == 400 and exc.code in (None, *fok_receipt.CODES) and exc.restriction is None
-                            and str(exc) == fok_receipt.MESSAGE and info['reason'] == 'http_400'
+                            and str(exc) == fok_receipt.MESSAGE and info['reason'] in ('http_400', 'fok_with_id')
                             and fok_receipt.eligible(signed, order)):
                         return dict(rejected=True, code='fok_not_filled', message=fok_receipt.MESSAGE,
+                                    rejectionReference=seen.rejection_id,
                                     receipt=info, rejectionEvidence=dict(source='venue_http_400_fok', httpStatus=400))
                     definite = definite_amount_rejection(exc)
                     if (definite and info['reason'] == 'other' and info.get('httpStatus') == 400

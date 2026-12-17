@@ -82,6 +82,12 @@
     if(e.newBudget)facts.push(`复核含费预算 ${e.newBudget} U`);
     if(e.recognitionToSendUs!=null)facts.push(`识别至发送 ${ms(e.recognitionToSendUs)}`);
     if(e.httpResponseUs!=null)facts.push(`请求往返 ${ms(e.httpResponseUs)}`);
+    if(e.rejectionDepth){
+      const d=e.rejectionDepth;
+      if(d.sendAgeUs!=null)facts.push(`发送前盘口源年龄 ${ms(d.sendAgeUs)}`);
+      if(d.status==='updated')facts.push(`本地限价 ${d.cap} 内，发送前 ${d.beforeShares} 份 → 收到拒单时 ${d.availableShares} 份，本单 ${d.quantity} 份。仅供对照，撮合时盘口未知`);
+      else facts.push(d.status==='no_update'?'收到拒单时本地尚无更新盘口':'收到拒单时缺少有效的同场盘口');
+    }
     if(e.accountRead)facts.push(accountFacts(e.accountRead));
     if(e.unmet)facts.push('未通过 '+e.unmet.join('、'));
     if(e.waiting)facts.push('等待 '+e.waiting.join('、'));

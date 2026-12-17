@@ -1194,6 +1194,9 @@ class Engine:
             runtime_errors.capture(self.store, 'submit', exc)
             return
         self.timings.mark(key, "transportReturned")
+        depth_change = None
+        if result.get('rejected') and result.get('code') == 'fok_not_filled':
+            depth_change = liquidity_guard.rejection_depth(self.feed, snap, now, order, self.clock)
         retry_armed = False
         with self.store.transaction() as state:
             self._invalidate_wallet(state)
@@ -1215,6 +1218,10 @@ class Engine:
                     reason += "；" + message
                 order.update(status="REJECTED", reserve="0", reason=reason, rejectionCode=code,
                              venueMessage=message, rejectionEvidence=result.get("rejectionEvidence"))
+                if code == 'fok_not_filled' and result.get('rejectionReference'):
+                    order['rejectionReference'] = result['rejectionReference']
+                if depth_change:
+                    order['rejectionDepth'] = depth_change
                 self._clear_pending(state, order)
                 inst = state["instances"][order["instanceId"]]
                 if not order.get('manualTest'):
@@ -1249,6 +1256,7 @@ class Engine:
                              receipt=order.get("receipt"),
                              rejectionCode=order.get("rejectionCode"), venueMessage=order.get("venueMessage"),
                              rejectionEvidence=order.get("rejectionEvidence"),
+                             rejectionDepth=order.get('rejectionDepth'),
                              reason=order.get("reason"),
                              comparisonEvidence=evidence_copy(order),
                              executionTiming=deepcopy(order["executionTiming"]), **link(order))
@@ -1374,7 +1382,7 @@ class Engine:
                 if self.live_enabled or not candidate or candidate != confirmed:
                     raise Rejected("复核条件已变化，保持原订单状态")
                 identity = self._identity()
-                if candidate.get('kind') == 'manual_v1' and (not identity or self.clock() < candidate['afterUs']):
+                if 'afterUs' in candidate and (not identity or self.clock() < candidate['afterUs']):
                     raise Rejected('原账户身份或场次结束时间未核准，保持冻结')
             self._reconcile_note(key, "running", "reviewing", "正在原账户只读检查同市场订单与成交冲突")
             evidence = self.transport.review_legacy_rejection(deepcopy(order))
@@ -1406,7 +1414,7 @@ class Engine:
             self._reconcile_note(key, "complete", "legacy_review_complete", f"{label}复核完成，仅释放原冻结，不重发、不推进档位，仍为观察模式")
         except Exception as exc:
             runtime_errors.capture(self.store, 'review_rejection', exc)
-            if getattr(exc, 'code', None) == 'conflicting_activity' and confirmed.get('kind') == 'manual_v1':
+            if getattr(exc, 'code', None) == 'conflicting_activity' and 'afterUs' in confirmed:
                 with self.lock, self.store.transaction() as state:
                     state['orders'][key]['reviewConflict'] = True
             code = exc.code if isinstance(exc, recovery.RecoveryError) else 'legacy_review_failed'
@@ -1688,6 +1696,7 @@ class Engine:
             elif issue:
                 order['feeReviewBlock'] = issue
             order["legacyReview"] = recovery.legacy_candidate(state, order)
+            order.pop('rejectionReference', None)
         credentials = self.transport.credential_status() if hasattr(type(self.transport), "credential_status") else {}
         return dict(
             version=__version__,

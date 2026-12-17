@@ -5,7 +5,7 @@ from __future__ import annotations
 from decimal import Decimal as D, ROUND_FLOOR
 
 from .common import Rejected, dec
-from .pricing import fee_per_share
+from .pricing import fee_per_share, fresh
 
 VERSION = 2
 ORDER_TYPE = "FOK"
@@ -111,6 +111,33 @@ def require(levels, budget, cap, fee, config, *, quantity=None):
     if not result["allowed"]:
         raise Rejected(result["message"])
     return result
+
+
+def rejection_depth(feed, before, sent_us, order, clock):
+    """Best-effort local observations only, after the POST has returned."""
+    try:
+        side = order['side']
+        prior = before['books'][side]
+        result = dict(sendAgeUs=sent_us - prior['sourceUs'], status='unavailable')
+        after = feed.snapshot()
+        now = clock()
+        market = after.get('market') or {}
+        if (market.get('marketId') != order['market']['marketId']
+                or market.get('tokenByOutcome', {}).get(side) != order['tokenId']):
+            return result
+        book = after['books'][side]
+        if not fresh(book, now):
+            return result
+        if book['receivedUs'] <= prior['receivedUs'] or book['sourceUs'] < prior['sourceUs']:
+            return dict(result, status='no_update')
+        cap = dec(order['cap'])
+        shares = sum((dec(size, minimum=0) for price, size in book['asks'] if 0 < dec(price) <= cap), D(0))
+        return dict(result, status='updated', responseAgeUs=now - book['sourceUs'],
+                    availableShares=str(shares), beforeShares=order['sendLiquidity']['availableShares'],
+                    quantity=order['execution']['shares'], cap=str(cap))
+    except Exception:
+        # A diagnostic failure must never turn a known refusal into UNKNOWN.
+        return dict(status='unavailable')
 
 
 def migrate(store, state):

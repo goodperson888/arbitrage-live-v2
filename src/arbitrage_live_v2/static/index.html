@@ -86,7 +86,7 @@
 <label>最低份额校验<select name="minOrderPolicy"><option value="venue">仅提示，由平台最终判断（允许尝试1U）</option><option value="strict">按盘口元数据在本地严格拦截</option></select><small>仅提示不保证平台接受；仍检查价格tick、精度、余额和硬限额，不自动加额凑份额。</small></label>
 <label>额外盘口余量<select name="depthHeadroomEnabled"><option value="false">关闭，只要求限价内完整深度</option><option value="true">开启，限制盘口占用比例</option></select><small>新配置默认关闭。旧版保存的80%继续保留，需审阅后保存才能关闭。</small></label>
 <label>余量开启时占用上限 / %<input name="maxDepthUsagePct" type="number" min="1" max="100" step="0.01" required><small>80%表示100U订单需至少125U含费深度；关闭余量时此数值不生效。汇总策略限价内全部允许档位。</small></label>
-<label>FOK明确零成交后重试<select name="fokRetryEnabled"><option value="false">关闭，本场同方向只试一次</option><option value="true">开启，同一机会有限重试</option></select><small>默认关闭。开启后属于独立执行选项，与原纸上只试一次存在差异；不重新寻找首次信号。</small></label>
+<label>FOK明确零成交后重试<select name="fokRetryEnabled"><option value="false">关闭，本场同方向只试一次</option><option value="true">开启，同一机会有限重试</option></select><small>明确零成交会释放本单冻结，保留档位并继续监控下一场。此开关只控制同一机会的重试，默认关闭。超时或成交证据冲突仍需对账。</small></label>
 <label>最大重试次数（不含首次）<input name="fokMaxRetries" type="number" min="0" max="5" step="1" required><small>例如2表示首次加最多2次，总共最多3次；每次金额与倍投档位保持。</small></label>
 <label>重试间隔 / 毫秒<input name="fokRetryIntervalMs" type="number" min="1000" max="10000" step="1000" required><small>按原1秒决策格检查，不承诺精确毫秒调度。</small></label>
 <label>原机会重试有效期 / 毫秒<input name="fokRetryWindowMs" type="number" min="1000" max="10000" step="1000" required><small>从首次意图开始计时，不延长原入场窗口；到期、信号失效、暂停或重启均结束重试。</small></label>

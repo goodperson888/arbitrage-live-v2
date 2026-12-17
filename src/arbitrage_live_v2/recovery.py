@@ -109,20 +109,34 @@ def minimum_message(message):
     return dict(principal=match[1], minimumPrincipal=match[2])
 
 
+def _redacted_fok_v2(order):
+    # v2 discarded the original hash before persistence. Only nominate this
+    # exact historical shape for review. The mask alone proves nothing.
+    receipt = order.get('receipt')
+    label = fok_receipt.LABELS['conflict']
+    return (order.get('receiptPolicyVersion') == 2
+            and order.get('reason') == f'FOK 未整单成交提示，{label}，保持UNKNOWN，禁止自动重试'
+            and receipt == dict(version=2, reason='conflict', message=label, responses=1,
+                                format='json', httpStatus=400, bytes=161, otherFields=0, fokMessage=True,
+                                body={'error': fok_receipt.MESSAGE, 'orderID': '[已隐藏]'})
+            and not order.get('pendingSettlementIds') and not order.get('rejectionReference'))
+
+
 def legacy_candidate(state, order):
     reason = order.get("reason", "")
     if order.get('status') != 'UNKNOWN' or not isinstance(reason, str):
         return None
     old_manual = (reason == fok_receipt.OLD_AMBIGUOUS and order.get('manualTest') is True
                   and order.get('receiptPolicyVersion') == 1 and 'receipt' not in order)
-    if not old_manual and not reason.startswith(PREFIX):
+    old_fok = _redacted_fok_v2(order)
+    if not (old_manual or old_fok) and not reason.startswith(PREFIX):
         return None
-    if old_manual or reason == PREFIX + fok_receipt.MESSAGE:
+    if old_manual or old_fok or reason == PREFIX + fok_receipt.MESSAGE:
         execution = order.get('execution') or {}
         prepared = order.get('prepared') or {}
         market = order.get('market') or {}
         side = order.get('side')
-        if (('receiptPolicyVersion' in order and not old_manual) or side not in ('UP', 'DOWN') or not market.get('conditionId') or not order.get('tokenId')
+        if (('receiptPolicyVersion' in order and not (old_manual or old_fok)) or side not in ('UP', 'DOWN') or not market.get('conditionId') or not order.get('tokenId')
                 or market.get('tokenByOutcome', {}).get(side) != order['tokenId']
                 or not identity(prepared.get('maker'), prepared.get('signer'))
                 or order.get('legacyRejectionReview') or order.get('rejectionEvidence')
@@ -135,19 +149,19 @@ def legacy_candidate(state, order):
         result = dict(kind='fok_not_filled', principal=str(D(prepared['makerAmount'])/1000000),
                       shares=str(D(prepared['takerAmount'])/1000000), market=market['conditionId'],
                       token=order['tokenId'], side=side)
-        if old_manual:
+        if old_manual or old_fok:
             # v0.2.27/28 discarded the body. Only nominate an intact manual BUY for
             # an operator decision. A failed query or silence is never a release.
             end = market.get('endUs')
             signed = identity(prepared.get('maker'), prepared.get('signer'))
             if (not signed or order.get('accountIdentity') != signed or type(end) is not int
                     or type(order.get('createdUs')) is not int or not 0 < order['createdUs'] < end
-                    or order.get('nominalAmount') != '1' or order.get('attempt') != 1
-                    or order.get('retryContext') or order.get('retryOf')
-                    or order.get('cycleId') != 'manual-' + str(order.get('id'))
+                    or (old_manual and (order.get('nominalAmount') != '1' or order.get('attempt') != 1
+                        or order.get('retryContext') or order.get('retryOf')
+                        or order.get('cycleId') != 'manual-' + str(order.get('id'))))
                     or (order.get('reconciliation') or {}).get('code') == 'conflicting_activity'):
                 return None
-            result.update(kind='manual_v1', afterUs=end, orderFingerprint=digest(dict(
+            result.update(kind='manual_v1' if old_manual else 'fok_not_filled', afterUs=end, orderFingerprint=digest(dict(
                 key=order['id'], prepared=prepared, market=market, execution=execution,
                 created=order['createdUs'], reserve=order.get('reserve'), budget=order.get('budget'))))
     else:

@@ -8,12 +8,14 @@ from polymarket.clients._transport import SyncTransport
 from polymarket._internal.actions.orders.post import parse_order_response
 
 from arbitrage_live_v2 import audit_history, diagnostics, fok_receipt, recovery
-from arbitrage_live_v2.common import Rejected
+from arbitrage_live_v2.common import Rejected, canonical
 from arbitrage_live_v2.transport import VenueTransport
-from conftest import NOW, activate, drain
+from conftest import NOW, START, activate, bundle, drain, snapshot, spec_for
 from test_account_recovery import install_reader, money_unchanged
 
 MSG = fok_receipt.MESSAGE
+REFERENCE = '0x' + 'ba' * 32
+WITH_ID = dict(error=MSG, orderID=REFERENCE)
 STRUCTURED = dict(success=False, errorMsg=MSG, orderID='', status='', makingAmount='', takingAmount='')
 
 
@@ -47,6 +49,10 @@ def mock_submit(env, monkeypatch, status, body):
 
 @pytest.mark.parametrize('status,body,definite', [
     (400, {'error':MSG}, True), (400, MSG, True), (200, STRUCTURED, True),
+    (400, WITH_ID, True), (200, WITH_ID, False), (503, WITH_ID, False),
+    (400, dict(WITH_ID, status='matched'), False), (400, dict(WITH_ID, success=True), False),
+    (400, dict(WITH_ID, tradeIDs=['t']), False), (400, dict(WITH_ID, takingAmount='1'), False),
+    (400, dict(WITH_ID, orderID='0x'+'0'*64), False), (400, dict(WITH_ID, extra='unknown'), False),
     (400, {'error':MSG,'orderID':'x'}, False), (400, {'error':MSG,'tradeIDs':['x']}, False),
     (400, {'error':MSG,'code':'unexpected'}, False), (403, {'error':MSG}, False),
     (400, {'error':MSG+' extra'}, False), (503, {'error':MSG}, False),
@@ -72,6 +78,10 @@ def test_fok_reply_applied_once_without_advancing(env, monkeypatch, status, body
     assert bool(inst['account']['pending']) != definite
     history = audit_history.report(env.store, dict(startUs=NOW-1,endUs=NOW+1,view='order'))
     events = history['slots'][0]['events']
+    assert REFERENCE not in str([history, env.engine.state(), env.store.events(), diagnostics.report(env.engine)])
+    if definite and body == WITH_ID:
+        assert order['rejectionReference'] == REFERENCE and not order.get('remoteId')
+        assert order['receipt']['bytes'] == 161 and order['receipt']['reason'] == 'fok_with_id'
     depth = next(e['sendDepth'] for e in events if e['type']=='ORDER_SUBMITTING')
     assert float(depth['availableShares']) >= float(depth['quantity'])
     if definite:
@@ -92,6 +102,85 @@ def legacy(env, monkeypatch):
         for k in ('makerAmount','takerAmount'):
             order['prepared'][k]=order['execution'][k]
     return key, instance, before, reader
+
+
+@pytest.mark.parametrize('conflict', [None, 'trades', 'opens', 'timeout'])
+def test_v2_redacted_rejection_needs_explicit_review_after_close(env, monkeypatch, conflict):
+    key, instance, before, reader = legacy(env, monkeypatch)
+    with env.store.transaction() as s:
+        order = s['orders'][key]
+        label = fok_receipt.LABELS['conflict']
+        order.update(receiptPolicyVersion=2, accountIdentity=recovery.order_identity(order),
+                     reason=f'FOK 未整单成交提示，{label}，保持UNKNOWN，禁止自动重试',
+                     receipt=dict(version=2, reason='conflict', message=label, responses=1, format='json',
+                                  httpStatus=400, bytes=161, otherFields=0, fokMessage=True,
+                                  body=dict(error=MSG, orderID='[已隐藏]')))
+    assert env.engine.state()['orders'][0]['legacyReview']['kind'] == 'fok_not_filled'
+    for delta in [dict(responses=2), dict(bytes=162), dict(otherFields=1), dict(httpStatus=503),
+                  dict(body=dict(orderID='[已隐藏]', error=MSG, status='matched'))]:
+        assert not recovery.legacy_candidate(s, dict(order, receipt=dict(order['receipt'], **delta)))
+    with pytest.raises(Rejected, match='本场结束'):
+        env.engine.review_legacy_rejection(key, fok_receipt.CONFIRMATION)
+    env.engine.clock = lambda: order['market']['endUs'] + 1
+    with pytest.raises(Rejected, match='明确确认'):
+        env.engine.review_legacy_rejection(key, '')
+    if conflict == 'timeout':
+        reader.list_open_orders = lambda: (_ for _ in ()).throw(TimeoutError())
+    elif conflict:
+        getattr(reader, conflict).append(SimpleNamespace(market=order['market']['conditionId'], asset_id=order['tokenId']))
+    env.engine.review_legacy_rejection(key, fok_receipt.CONFIRMATION)
+    drain(env.engine)
+    after = env.store.read()['orders'][key]
+    assert after['status'] == ('UNKNOWN' if conflict else 'REJECTED')
+    money_unchanged(env, key, instance, before, frozen=bool(conflict))
+    env.store.verify_events()
+
+
+def test_identified_fok_rejection_keeps_monitoring_next_market_without_reenable(env, monkeypatch):
+    original = env.transport.submit
+    calls = mock_submit(env, monkeypatch, 400, WITH_ID)
+    plan = bundle(env.core, spec_for(gapReset=False), sizing='martin11')
+    env.engine.import_bundle(canonical(plan))
+    instance = env.engine.activate(plan['contentHash'])
+    env.engine.configure(dict(baseAmount='2'))
+    env.engine.sync_wallet()
+    env.engine.enable('开启真实交易')
+    env.engine.tick()
+    drain(env.engine)
+    assert calls == ['/order'] and env.engine.live_enabled
+    assert not env.store.read()['instances'][instance].get('executionRetry')
+    env.transport.submit = original
+    now = NOW + 300_000_000
+    env.engine.clock = env.transport.clock = lambda: now
+    env.feed.value = snapshot(now=now)
+    env.feed.value['market'].update(marketId='fixture-next', startUs=START+300_000_000, endUs=START+600_000_000)
+    env.feed.value['feed']['opens'][str(START+300_000_000)] = dict(price=100, receivedUs=START+300_000_000)
+    env.engine.sync_wallet()
+    env.engine.tick(env.feed.value, now)
+    drain(env.engine)
+    orders = sorted(env.store.read()['orders'].values(), key=lambda o: o['createdUs'])
+    assert [o['status'] for o in orders] == ['REJECTED', 'ACKNOWLEDGED']
+    assert orders[0]['budget'] == orders[1]['budget'] and orders[0]['cycleId'] == orders[1]['cycleId']
+
+
+def test_fok_rejection_observes_changed_local_depth_without_extra_request(env, monkeypatch):
+    calls = mock_submit(env, monkeypatch, 400, WITH_ID)
+    submit = env.transport.submit
+    def moved(order):
+        book = env.feed.value['books'][order['side']]
+        book.update(receivedUs=NOW+1000, sourceUs=NOW+1000, asks=[['.51', '80']])
+        env.engine.clock = lambda: NOW+2000
+        return submit(order)
+    env.transport.submit = moved
+    activate(env, live=True)
+    env.engine.tick()
+    drain(env.engine)
+    assert calls == ['/order'] and env.engine.live_enabled
+    report = audit_history.report(env.store, dict(startUs=NOW-1, endUs=NOW+3000, view='order'))
+    ack = next(e for e in report['slots'][0]['events'] if e['type']=='ORDER_ACK')
+    depth = ack['rejectionDepth']
+    assert depth['status']=='updated' and depth['sendAgeUs']==0 and depth['responseAgeUs']==1000
+    assert depth['beforeShares']=='10000' and depth['availableShares']=='0'
 
 
 @pytest.mark.parametrize('conflict', ['trades','opens','timeout','during_check',None])
