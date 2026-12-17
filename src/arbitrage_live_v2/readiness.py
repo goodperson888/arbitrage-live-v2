@@ -44,6 +44,9 @@ def checks(state, inst, snap, now, *, budget, context, order_id=None):
         "已激活独立实盘实例" if inst else "未激活策略", "导入并激活策略，或继续已有实例", "strategy")
     cfg = inst["config"] if inst else state["config"]
     online = snap["feed"].get("status") != "offline"
+    if snap.get('health', {}).get('polymarket_book', {}).get('status') == 'standby':
+        add('standby', '盘口省流', False, '本场暂停推送，等待实时盘口恢复后再发送', '下一场自动恢复，或在下载流量中关闭省流')
+        result[-1]['entryOnly'] = True
     recovering = snap["feed"].get("publicRecovery", {}).get("awaitingEvidence") is True
     add("public", "公共行情运行", online and not recovering,
         "公共连接正在恢复，等待新的校时、当前市场、盘口、费率和现货证据" if recovering else

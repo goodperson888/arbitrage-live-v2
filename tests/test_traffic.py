@@ -61,19 +61,24 @@ def test_compressed_responses_and_account_redaction(tmp_path):
         assert stats['sources'][key]['todayCount'] == 1
 
 
-def test_websocket_counts_before_decompression():
+@pytest.mark.parametrize('compression', ['deflate', None])
+def test_websocket_counts_before_decompression(compression):
     meter = Traffic()
     text = 'sample ' * 10000
     async def handler(ws):
         await ws.send(text)
     async def run():
-        async with serve(handler, '127.0.0.1', 0) as server:
+        async with serve(handler, '127.0.0.1', 0, compression=compression) as server:
             port = server.sockets[0].getsockname()[1]
             async with connect(f'ws://127.0.0.1:{port}', proxy=None,
                                create_connection=meter.connection('polymarket')) as ws:
+                meter.book_connected(ws)
                 assert await ws.recv() == text
     asyncio.run(run())
-    assert 0 < meter.snapshot()['sources']['polymarket']['todayBytes'] < len(text)//10
+    result = meter.snapshot()
+    assert result['bookCompression'] is bool(compression)
+    size = result['sources']['polymarket']['todayBytes']
+    assert 0 < size < len(text)//10 if compression else size >= len(text)
 
 
 @pytest.mark.parametrize('delay', [0, 7, 64, 550])

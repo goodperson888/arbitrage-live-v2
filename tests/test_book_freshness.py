@@ -151,7 +151,7 @@ def test_real_feed_accepts_offline_full_snapshot_and_new_sell_invalidates_proof(
     assert feed.snapshot(NOW+1000)['feed']['askReceipts']['UP']['receivedUs'] == NOW
 
 
-@pytest.mark.parametrize("race", ["new-sell", "same-ms-sell", "new-tick", "new-market", "stop"])
+@pytest.mark.parametrize("race", ["new-sell", "same-ms-sell", "new-tick", "new-market", "resubscribe", "stop"])
 def test_late_rest_response_cannot_overwrite_newer_stream_or_next_market(env, monkeypatch, race):
     monkeypatch.setattr("arbitrage_live_v2.marketdata.Feed.now_us", lambda self: NOW)
     feed = Feed(env.core, env.store)
@@ -169,6 +169,9 @@ def test_late_rest_response_cannot_overwrite_newer_stream_or_next_market(env, mo
         elif race == "new-tick":
             feed.book_event(dict(event_type="tick_size_change", timestamp=NOW//1000,
                                  asset_id="10001", new_tick_size=".001"), NOW)
+        elif race == "resubscribe":
+            feed._clear_books()
+            feed.book_event(dict(raw, event_type="book"), NOW)
         elif race == "new-market":
             feed.market, feed.books = deepcopy(market), {}
         else:

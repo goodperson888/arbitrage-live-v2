@@ -6,6 +6,7 @@ from .common import Rejected
 
 POLICY_VERSION = 1
 PHASES = {
+    'filled': '本场已成交，保留完整盘口核验', 'window_closed': '本场入场结束，保留完整盘口核验',
     "clock_request": "公开校时请求", "seed_candles": "加载已收盘K线",
     "market_lookup": "查询当前五分钟市场", "fee_metadata": "查询当前市场费用",
     "stream_connect": "建立行情流连接", "stream_receive": "接收行情流",
@@ -17,7 +18,7 @@ FAILURES = {
     "format": "公开接口响应格式无效", "protocol": "行情连接或协议中断",
     "validation": "公开数据未通过校验", "unknown": "未分类公开连接错误",
 }
-STATUSES = {"ready", "blocked", "connecting", "connected", "reconnecting", "idle", "pending"}
+STATUSES = {"ready", "blocked", "connecting", "connected", "reconnecting", "idle", "pending", "standby"}
 INTEGER_FIELDS = ("atUs", "lastMessageUs", "lastPongUs", "attempts", "consecutiveFailures",
                   "lastAttemptUs", "lastFailureUs", "lastSuccessUs", "nextRetryUs", "httpStatus")
 

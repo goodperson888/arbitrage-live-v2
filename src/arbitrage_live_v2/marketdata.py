@@ -18,6 +18,7 @@ from .feed_recovery import CHECK_SECONDS, PublicRecovery, VERSION as RECOVERY_VE
 from .pricing import fresh, parse_fee
 from .time_sync import evaluate, sample
 from .traffic import Traffic
+from .stream_health import StreamHealth, StreamRetry
 
 MINUTE = 60000000
 ROUND = 5 * MINUTE
@@ -167,11 +168,60 @@ class Feed:
         self.reconnect_requests = 0
         self.last_reconnect_us = 0
         self.recovery = PublicRecovery()
+        self.stream_health = StreamHealth()
+        self.stream_retry = StreamRetry()
+        self.book_generation = 0
+        self._awaiting_stream = set()
+        self._verify_now = asyncio.Event()
         self.tick_events = {}
         self.minutes = {side: BookMinute() for side in ('UP', 'DOWN')}
         self.minute_view = {}
+        self._standby = None
+        self._last_standby_market = None
+
+    def allow_book_standby(self, market, reason):
+        # Refreshed on each decision tick. A stopped engine, changed clock or
+        # replacement market cannot leave a subsequent market in standby.
+        with self.lock:
+            if (not reason or not market or not self.market or market != self.market):
+                self._standby = None
+            else:
+                self._standby = (self.market, reason, time.monotonic() + 3)
+
+    def _standby_reason(self, market):
+        with self.lock:
+            lease = self._standby
+            if lease and lease[0] is market and self.market is market and time.monotonic() < lease[2]:
+                return lease[1]
+        return None
+
+    async def _standby_until_needed(self, ws, market, reason):
+        # Keep independent full-book verification, fee updates, clock and settlement
+        # running. The normal market loop starts a new subscription at rollover.
+        with self.lock:
+            if self._standby_reason(market) != reason:
+                return False
+            self._last_standby_market = market['marketId']
+            self._health('polymarket_book', 'standby', phase=reason)
+        try:
+            await ws.close()
+            self.traffic.book_standby(reason)
+            while not self.stop_event.is_set() and self._standby_reason(market):
+                left = market['endUs'] - self.now_us()
+                if left <= 0:
+                    break
+                await asyncio.sleep(min(.25, left / 1_000_000))
+            return True
+        finally:
+            self.traffic.book_standby(None)
+
+    def stream_stats(self):
+        with self.lock:
+            return self.stream_health.snapshot()
 
     def _clear_books(self):
+        self.book_generation += 1
+        self._standby = None
         self.books, self.book_revisions, self.book_checks = {}, {}, {}
         self.diagnostic_bids, self.tick_events = {}, {}
         self.book_cursors.clear()
@@ -229,12 +279,13 @@ class Feed:
             return deepcopy(
                 dict(
                     market=self.market,
-                    books={side: decision_book(dict(book, clockUncertaintyUs=clock["uncertaintyUs"])) for side, book in self.books.items()},
+                    books={side: decision_book(dict(book, clockUncertaintyUs=clock["uncertaintyUs"])) for side, book in self.books.items() if not self._awaiting_stream},
                     feed=dict(
                         timeSync=clock,
                         spot=dict(self.spot, clockUncertaintyUs=clock["uncertaintyUs"]) if self.spot else None,
                         opens=self.opens,
                         status="network" if self.running else "offline",
+                        bookGeneration=self.book_generation,
                         bookVerification=self.book_checks,
                         askReceipts=self.ask_receipts,
                         bookMinute=self.minute_view,
@@ -251,6 +302,8 @@ class Feed:
 
     def _diagnostic_books(self):
         result = {}
+        if self._awaiting_stream:
+            return result
         for side, ask in self.books.items():
             bid = self.diagnostic_bids.get(side) or {}
             if bid.get('tokenId') != ask.get('tokenId'):
@@ -270,7 +323,7 @@ class Feed:
         # advance the cursor too, but must never renew ask freshness.
         previous = self.book_cursors.get(side)
         epoch, seq = change.get('epoch'), change.get('seq')
-        if not snapshot and side not in self.books:
+        if not snapshot and (side not in self.books or side in self._awaiting_stream):
             return False
         if epoch is None and seq is None:
             if snapshot:
@@ -356,6 +409,10 @@ class Feed:
                                 tokenId=token, sourceUs=source, receivedUs=received)
                     old = self.books.get(outcome)
                     if old and source < old["sourceUs"]:
+                        # A validated REST response on this subscription may win the race.
+                        if (kind == 'book' and receipt_kind == 'market_stream' and source > 0
+                                and isinstance(event.get('asks'), list) and old.get('verification')):
+                            self._awaiting_stream.discard(outcome)
                         continue
                     tick = self.tick_events.get(outcome)
                     if kind == 'book' and _tick_conflict(tick, source, event.get('tick_size')):
@@ -385,6 +442,8 @@ class Feed:
                                  or (old or {}).get('tickSize') or (str(tick[1]) if tick else None),
                         receiptKind=receipt_kind,
                     )
+                    if kind == 'book' and receipt_kind == 'market_stream' and source > 0:
+                        self._awaiting_stream.discard(outcome)
                     self.book_revisions[outcome] = self.book_revisions.get(outcome, 0) + 1
 
     def checkpoint(self):
@@ -566,15 +625,73 @@ class Feed:
         fee_raw = await self.get(CLOB + "/clob-markets/" + market["conditionId"])
         fee = parse_fee(fee_raw, received_us=self.now_us())
         with self.lock:
-            if generation != self.time_basis.generation:
+            if generation != self.time_basis.generation or self.now_us() >= market["endUs"]:
                 return
             self.market, self.books, self.fee = market, {}, fee
             self._clear_books()
             self._health("polymarket_fee", "ready", success=True, phase="fee_metadata")
+            self._awaiting_stream = {'UP', 'DOWN'}
+            self.stream_retry = StreamRetry()
+            self._verify_now = asyncio.Event()
+        # One HTTP verifier and one fee updater per market, independent of WS retries.
+        workers = [asyncio.create_task(self._verify_books(market)),
+                   asyncio.create_task(self._refresh_fees(market, self.now_us()))]
+        try:
+            while self.market is market and not self.stop_event.is_set() and self.now_us() < market['endUs']:
+                try:
+                    await self._market_stream(market, generation, connect)
+                    return
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    if self.market is not market or self.stop_event.is_set():
+                        return
+                    now = self.now_us()
+                    wait = min(self.stream_retry.failure(), (market['endUs'] - now) / 1e6)
+                    if wait <= 0:
+                        return
+                    failure = failure_info(exc)
+                    with self.lock:
+                        connected = self.health['polymarket_book'].get('phase') == 'stream_receive'
+                        self.stream_health.failed(now, exc, failure['failureCode'], connected, wait)
+                        self._health('polymarket_book', 'reconnecting', failure=failure,
+                                     error=connection_error(exc, self.proxy), nextRetryUs=now + round(wait * 1e6))
+                    runtime_errors.capture(self.store, 'market', exc)
+                    await self._wait_stream_retry(market, wait)
+                    self._health('polymarket_book', 'connecting', attempt=True)
+        finally:
+            with self.lock:
+                self._awaiting_stream = {'UP', 'DOWN'}
+                self._clear_books()
+                self.stream_health.finish()
+                channel = self.health.get('polymarket_book', {})
+                if channel.get('status') == 'standby':
+                    channel.pop('lastMessageUs', None)
+                    channel.pop('lastPongUs', None)
+                    self._health('polymarket_book', 'connecting', phase='market_lookup')
+            for worker in workers:
+                worker.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+
+    async def _wait_stream_retry(self, market, wait):
+        deadline = time.monotonic() + wait
+        while self.market is market and not self.stop_event.is_set():
+            left = min(deadline - time.monotonic(), (market['endUs'] - self.now_us()) / 1e6)
+            if left <= 0:
+                break
+            try:
+                await asyncio.wait_for(self.stop_event.wait(), timeout=min(left, .5))
+            except asyncio.TimeoutError:
+                pass
+
+    async def _market_stream(self, market, generation, connect):
         url = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
         self._phase("polymarket_book", "stream_connect")
         async with connect(url, proxy=self.proxy, open_timeout=8, ping_interval=None, close_timeout=3,
-                           create_connection=self.traffic.connection('polymarket')) as ws:
+                           compression='deflate', create_connection=self.traffic.connection('polymarket')) as ws:
+            if self.market is not market or self.now_us() >= market['endUs']:
+                return
+            self.traffic.book_connected(ws)
             await ws.send(
                 json.dumps(
                     dict(
@@ -586,10 +703,21 @@ class Feed:
                 )
             )
             self._health("polymarket_book", "connected", phase="stream_receive")
-            last_ping, last_fee, last_message = self.now_us(), self.now_us(), self.now_us()
-            workers = [asyncio.create_task(self._verify_books(market)), asyncio.create_task(self._refresh_fees(market, last_fee))]
+            with self.lock:
+                self._clear_books()
+                self._awaiting_stream = {'UP', 'DOWN'}
+            self._verify_now.set()
+            last_ping = last_message = self.now_us()
+            baseline_deadline = time.monotonic() + 8
             try:
                 while self.now_us() < market["endUs"] and not self.stop_event.is_set() and self.market is market:
+                    # At most one break per market, even after an early wake or
+                    # failed REST check. Never initiate a close near rollover.
+                    if self._standby and self._last_standby_market != market['marketId']:
+                        reason = self._standby_reason(market)
+                        if reason and market['endUs'] - self.now_us() > 8_000_000:
+                            if await self._standby_until_needed(ws, market, reason):
+                                return
                     try:
                         data = await asyncio.wait_for(ws.recv(), timeout=1)
                         self.traffic.add('polymarket', 0)
@@ -600,16 +728,18 @@ class Feed:
                             self.book_event(json.loads(data))
                     except asyncio.TimeoutError:
                         pass
+                    if self._awaiting_stream and time.monotonic() >= baseline_deadline:
+                        raise TimeoutError('等待双侧完整盘口超时')
                     if self.now_us() - last_message > 12000000:
                         raise TimeoutError("盘口流心跳超时，需要重新建立完整盘口")
                     if self.now_us() - last_ping >= 5000000:
                         await ws.send("PING")
                         last_ping = self.now_us()
             finally:
-                for worker in workers:
-                    worker.cancel()
-                await asyncio.gather(*workers, return_exceptions=True)
+                # Invalidate before socket close can yield. In-flight HTTP proofs
+                # also carry the subscription generation and cannot cross it.
                 with self.lock:
+                    self._awaiting_stream = {'UP', 'DOWN'}
                     self._clear_books()
 
     async def _refresh_book(self, market, side, *, periodic=False):
@@ -632,11 +762,11 @@ class Feed:
                 return
             revision = self.book_revisions.get(side, 0)
             tick_event = self.tick_events.get(side)
-            generation = self.time_basis.generation, self.recovery.generation
+            generation = self.time_basis.generation, self.recovery.generation, self.book_generation
 
         def active():
             return (self.market is market and not self.stop_event.is_set()
-                    and generation == (self.time_basis.generation, self.recovery.generation))
+                    and generation == (self.time_basis.generation, self.recovery.generation, self.book_generation))
 
         before, mono = self.now_us(), time.monotonic_ns()
         try:
@@ -669,6 +799,7 @@ class Feed:
                                                           and after - source > 2_000_000)):
                     reason = 'concurrent_version'
                 if reason:
+                    self.stream_health.check(False)
                     self.minutes[side].check(reason)
                     self.book_checks[side] = dict(status="superseded", atUs=after,
                         lastConfirmedUs=self.book_checks.get(side, {}).get("lastConfirmedUs", 0), rttUs=elapsed,
@@ -679,6 +810,7 @@ class Feed:
                 if self.books.get(side) is current:
                     raise Rejected('未安装完整快照')
                 self.books[side]["verification"] = proof
+                self.stream_health.check(True)
                 self.minutes[side].check()
                 self.book_checks[side] = dict(status="confirmed", atUs=after, lastConfirmedUs=after,
                                               rttUs=elapsed, snapshotSourceUs=source, streamSourceUs=stream)
@@ -693,6 +825,7 @@ class Feed:
                     code = getattr(exc, "reason_code", "shape" if isinstance(exc, (Rejected, ValueError, KeyError, TypeError)) else "request")
                     message = BOOK_REASONS.get(code, BOOK_REASONS["shape"]) if isinstance(exc, (Rejected, ValueError, KeyError, TypeError)) else connection_error(exc, self.proxy)
                     timing = exc.timing if hasattr(exc, "timing") else {}
+                    self.stream_health.check(False)
                     self.minutes[side].check(code)
                     self.book_checks[side] = dict(status="blocked", atUs=self.now_us(), lastConfirmedUs=confirmed,
                                                  reasonCode=code, error=message,
@@ -701,8 +834,13 @@ class Feed:
 
     async def _verify_books(self, market):
         while self.now_us() < market["endUs"] and not self.stop_event.is_set() and self.market is market:
+            self._verify_now.clear()
             await asyncio.gather(*(self._refresh_book(market, side, periodic=True) for side in ("UP", "DOWN")))
-            await asyncio.sleep(VERIFY_INTERVAL_SECONDS)
+            # Keep checks alive during interruptions without polling at trading speed.
+            try:
+                await asyncio.wait_for(self._verify_now.wait(), timeout=2 if self._awaiting_stream else VERIFY_INTERVAL_SECONDS)
+            except asyncio.TimeoutError:
+                pass
 
     async def _refresh_fees(self, market, last):
         while self.now_us() < market["endUs"] and not self.stop_event.is_set() and self.market is market:
@@ -747,7 +885,7 @@ class Feed:
 
     def _valid_books(self, now, clock):
         in_market = self.market and self.market['startUs'] <= now < self.market['endUs']
-        return {side: bool(in_market and clock['status'] == 'synced' and self.books.get(side)
+        return {side: bool(in_market and not self._awaiting_stream and clock['status'] == 'synced' and self.books.get(side)
                            and fresh(decision_book(dict(self.books[side], clockUncertaintyUs=clock['uncertaintyUs'])), now))
                 for side in ('UP', 'DOWN')}
 
@@ -755,6 +893,8 @@ class Feed:
         now = self.now_us()
         clock = self.time_basis.view(self.clock, at_us=now)
         valid = self._valid_books(now, clock)
+        self.stream_health.sample(all(valid.values()))
+        self.stream_retry.sample(all(valid.values()), time.monotonic())
         for side, minute in self.minutes.items():
             minute.sample(valid[side])
             self.minute_view[side] = public_minute(minute.snapshot())

@@ -60,13 +60,38 @@
 .ledger-status[open]>div{max-width:420px;white-space:normal;overflow-wrap:anywhere;margin-top:6px;line-height:1.55}
 .ledger-status p{margin:5px 0}
 .ledger-tooltip{position:fixed;z-index:90;pointer-events:none;max-width:min(420px,calc(100vw - 28px));max-height:48vh;overflow:hidden;padding:12px 15px;white-space:pre-line;overflow-wrap:anywhere;font-size:13px;line-height:1.7;background:#162434;border:1px solid #40576c;border-radius:9px;color:var(--text);box-shadow:0 6px 24px #0006}
-:is(#order-list,#positions) td{padding:8px 11px;vertical-align:middle;line-height:1.35}
-:is(#order-list,#positions) td small{margin-top:3px;white-space:nowrap}
-:is(#order-list,#positions) td:not(:nth-child(5)){white-space:nowrap}
-#order-list td .button{padding:6px 9px;font-size:12px;min-height:30px}
 .ledger-tooltip[hidden]{display:none}
 details.ledger-status{border:0;margin:0;padding:0}
 .traffic-link:not([hidden]){display:block;color:var(--accent,#51d5bb);font-size:13px;margin:12px 0;overflow-wrap:anywhere}.traffic-link:hover{text-decoration:underline}
 #traffic-panel{scroll-margin-top:85px}#traffic-panel summary{cursor:pointer;font-size:13px;overflow-wrap:anywhere}#traffic-sources{margin-top:12px}
 .traffic-summary{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin:14px 0 20px}.traffic-summary strong{display:block;font-size:clamp(16px,1.35vw,22px);font-variant-numeric:tabular-nums;margin-top:5px;overflow-wrap:anywhere}
 @media(max-width:950px){.traffic-summary{grid-template-columns:repeat(2,minmax(0,1fr))}}
+
+#manual-panel{margin:0 0 16px;padding:14px 20px;border:1px solid var(--line)}
+#manual-panel>summary{cursor:pointer;color:var(--text);font-size:14px;font-weight:600}
+#manual-panel .badge{margin-left:10px;color:var(--amber)}
+.ledger-tools,.ledger-actions{display:flex;align-items:end;gap:8px;flex-wrap:wrap}
+.ledger-tools label{flex:1 1 auto;min-width:0;font-size:12px;color:var(--muted)}
+.ledger-tools :is(input,select){display:block;font:inherit;font-size:13px;border:1px solid var(--line);border-radius:7px;min-height:40px;padding:7px 9px;background:var(--surface);color:var(--text);min-width:0}
+.ledger-tools label :is(input,select){width:100%;margin-top:4px}
+#ledger-ranges button{font-size:12px;color:var(--accent);border:0;background:transparent;padding:7px}
+#ledger-ranges button:hover{text-decoration:underline}
+#ledger-panel .panel-heading{flex-wrap:wrap;gap:8px}
+#ledger-summary>div{border:1px solid var(--line);background:#101822;border-radius:8px;padding:14px;min-width:0}
+#ledger-summary small{display:block;font-size:12px;margin-top:3px}
+#ledger-pager{justify-content:end;align-items:center;margin-top:14px;font-size:13px}
+#ledger-count{margin-right:auto}
+#ledger-size{width:auto}
+.trade-row{display:grid;grid-template-columns:1.35fr .85fr 1fr 1.35fr 1fr;gap:10px;align-items:center;padding:12px 6px;font-size:13px;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.trade-row:hover{background:#15202e}
+.trade-row>div small{display:block;font-size:11px;color:var(--muted);margin-top:4px}
+.trade-head{font-size:12px;color:var(--muted);background:var(--surface);border-radius:7px 7px 0 0}
+.trade-row .ledger-status[open],.trade-row .ledger-actions{grid-column:1/-1}
+.trade-row .ledger-status[open]>div{max-width:100%}
+.trade-row .ledger-status summary{white-space:normal}
+.ledger-actions{align-items:center;font-size:13px;gap:12px}
+.ledger-actions .button{padding:6px 9px;font-size:12px;min-height:32px}
+#ledger-attention{margin-bottom:16px}
+#ledger-attention>.ledger-actions{margin-top:8px}
+@media(max-width:980px){.trade-row{grid-template-columns:1fr 1fr}.trade-head{display:none}.trade-row .ledger-status{grid-column:1/-1}.trade-row .has-position>span:before{content:'开仓 '}.trade-row{border-top:1px solid var(--line)}#ledger-filter label{flex-basis:40%}}
+@media(max-width:570px){#ledger-filter label:has(input){flex-basis:100%}#ledger-filter .button{flex:auto}#ledger-count{width:100%}#ledger-pager .button{padding:8px}#ledger-summary{gap:8px}#ledger-summary>div{padding:10px}.trade-row{font-size:12px}.trade-row>div small{font-size:10px}#ledger-ranges{gap:2px}}

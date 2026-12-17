@@ -184,6 +184,7 @@ def report(engine):
                 runtime=runtime, connection=connection, clock=clock_view(clock),
                 clockTransitions=clock_events(engine.store),
                 clockHistory=[clock_view(v) for v in clock.get("history", [])[-12:]],
+                streamHealth=engine.stream_stats(),
                 publicFeedPolicyVersion=HEALTH_POLICY_VERSION,
                 publicConnectionTest=connection_test,
                 publicReconnect=integer_fields(snap["feed"].get("publicReconnect", {}), ("requests", "requestedUs")),

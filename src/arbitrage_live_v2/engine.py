@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from decimal import Decimal as D
 from uuid import uuid4
 
-from . import runtime_errors
+from . import runtime_errors, book_savings
 from . import __version__, accounting, capital, risk, order_rules, readiness, liquidity_guard, execution_retry, entry_status, live_control, entry_audit, clock_recovery
 from .audit import ACCOUNT_FIELDS, decision_evidence, decision_id, evidence_copy, link, snapshot_evidence
 from .common import Rejected, canonical, dec, digest, now_us, safe_error
@@ -96,6 +96,8 @@ class Engine:
         self.read_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="v2-account-reads")
         self.metadata_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="v2-public-metadata")
         from .execution_timing import ExecutionTiming
+        from .stream_health import SignalBlocks
+        self.signal_blocks = SignalBlocks()
         self.timings = ExecutionTiming()
         self.closing = False
         self.jobs, self.error = {}, None
@@ -301,11 +303,26 @@ class Engine:
                 self.store.event("PUBLIC_FEED_RECONNECT_REQUESTED")
             return result
 
+    def set_book_savings(self, enabled):
+        if type(enabled) is not bool:
+            raise Rejected('请选择是否开启盘口省流')
+        with self.lock, self.store.transaction() as state:
+            state['bookSavings'] = enabled
+            self.store.event('BOOK_SAVINGS_CHANGED', enabled=enabled)
+            if not enabled:
+                self._resume_books()
+        return dict(enabled=enabled)
+
+    def _resume_books(self):
+        if hasattr(self.feed, 'allow_book_standby'):
+            self.feed.allow_book_standby(None, None)
+
     def pause(self, reason="用户暂停"):
         # Revocation does not wait for an outstanding request to return.
         self.manual_ticket = self.manual_authorized = None
         was_enabled = self.live_enabled
         self.live_enabled = False
+        self._resume_books()
         with self.store.transaction() as state:
             self.clock_hold = None
             if was_enabled:
@@ -323,6 +340,7 @@ class Engine:
         self.manual_ticket = self.manual_authorized = None
         was_enabled = self.live_enabled
         self.live_enabled = False
+        self._resume_books()
         self.clock_hold = None
         if was_enabled:
             live_control.record(self.store, code, at_us=at_us)
@@ -697,6 +715,9 @@ class Engine:
             if grid == state["grid"]:
                 return
             state["grid"] = grid
+            if hasattr(self.feed, 'allow_book_standby'):
+                reason = book_savings.standby_reason(state, snap, now, live=self.live_enabled and not self.clock_hold)
+                self.feed.allow_book_standby(market, reason)
             healthy = snap["feed"].get("timeSync", {}).get("status") == "synced" and all(
                 fresh(snap["books"].get(s), now) for s in ("UP", "DOWN")
             )
@@ -929,6 +950,7 @@ class Engine:
             configHash=inst["configHash"],
             session=self.session,
             clockGeneration=snap["feed"].get("timeSync", {}).get("generation", 0),
+            bookGeneration=snap["feed"].get("bookGeneration", 0),
             publicGeneration=snap["feed"].get("publicRecovery", {}).get("generation", 0),
         )
         order.update(link(pending))
@@ -1062,6 +1084,8 @@ class Engine:
             issues.append("实盘授权已撤销或策略已切换")
         if order.get("clockGeneration", 0) != snap["feed"].get("timeSync", {}).get("generation", 0):
             issues.append("应用时间基准已重新校准；旧订单意图失效，等待新行情与新机会")
+        if order.get("bookGeneration", 0) != snap["feed"].get("bookGeneration", 0):
+            issues.append("盘口订阅已更换，旧订单意图失效，等待新机会")
         if order.get("publicGeneration", 0) != snap["feed"].get("publicRecovery", {}).get("generation", 0):
             issues.append("公共连接已重建；旧订单意图失效，等待新行情与新机会")
         if order.get("executionPolicy") != liquidity_guard.policy(inst["config"]):
@@ -1171,6 +1195,8 @@ class Engine:
                              executionPolicy=order["executionPolicy"], liquidity=order["sendLiquidity"],
                              comparisonEvidence=evidence_copy(order), **link(order))
         # SUBMITTING is durable before POST, including a process death during the request.
+        if not order.get('manualTest'):
+            self.signal_blocks.record(order['instanceId'], order['market'], now, sent=True)
         self.timings.mark(key, "reviewed")
         call_started_us = self.clock()
         self.timings.mark(key, "transportStarted")
@@ -1477,12 +1503,14 @@ class Engine:
                     account["cash"] = str(dec(account["cash"]) - cost)
                     account["cycleInvested"] = str(dec(account["cycleInvested"]) + cost)
                     account["cycleFees"] = str(dec(account["cycleFees"]) + fee)
+                confirmed_us = self.clock()
                 position = state["positions"].setdefault(
                     key,
                     dict(
                         id=key,
                         cycleId=order.get('cycleId', account['cycleId']),
                         orderId=key,
+                        openedUs=confirmed_us,
                         instanceId=inst["id"],
                         market=order["market"],
                         side=order["side"],
@@ -1499,7 +1527,6 @@ class Engine:
                 if not order.get('manualTest'):
                     account["position"] = key
                 self._invalidate_wallet(state)
-                confirmed_us = self.clock()
                 if order.get("comparisonEvidence"):
                     order["comparisonEvidence"].setdefault("firstConfirmedObservedUs", confirmed_us)
                     if order["comparisonEvidence"].get("confirmedUs") is None:
@@ -1657,6 +1684,8 @@ class Engine:
                                       live_enabled=mode == "live", session=self.session)
             evidence = entry_audit.evidence(inst, view, budget, mode)
             evidence['dataBlocks'] = incident.blockers(evidence, checks, suspended)
+            if evidence['dataBlocks']:
+                self.signal_blocks.record(inst['id'], snap.get('market'), now)
             available = ready['conditionsPassed'] and not ready['waits'] and not suspended
             if view.get('side'):
                 available = available and any(c['allowed'] and c['side'] == view['side'] for c in view['candidates'])
@@ -1678,6 +1707,10 @@ class Engine:
                 runtime_errors.capture(self.store, 'diagnostics', exc)
         self.store.event("ENTRY_CHECK", at_us=now, instanceId=inst["id"],
                          configHash=inst.get("configHash"), **evidence, **repeat)
+
+    def stream_stats(self):
+        stats = self.feed.stream_stats() if hasattr(type(self.feed), 'stream_stats') else {}
+        return dict(stats, **self.signal_blocks.snapshot())
 
     def state(self):
         with self.lock:
@@ -1702,6 +1735,8 @@ class Engine:
             version=__version__,
             network=self.network_settings.snapshot() if self.network_settings else None,
             traffic=self.feed.traffic.snapshot() if getattr(self.feed, 'traffic', None) else None,
+            streamHealth=self.stream_stats(),
+            bookSavings=state.get('bookSavings', True),
             session=self.session,
             liveEnabled=self.live_enabled,
             liveControl=live_control.snapshot(self.store, self.live_enabled, self.clock_hold),

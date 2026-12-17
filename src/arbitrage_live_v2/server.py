@@ -8,7 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from . import runtime_errors
+from . import order_ledger, runtime_errors
 from .common import Rejected, canonical, safe_error, strict_json
 from .diagnostics import DIAGNOSTIC_FILENAME, DiagnosticDownloads
 from .diagnostic_files import DiagnosticFile
@@ -75,6 +75,11 @@ def make_server(engine, *, host="127.0.0.1", port=8782):
                     return self.send(204, b"", "image/x-icon")
                 if path == "/api/state":
                     return self.send(200, dict(engine.state(), csrf=csrf))
+                if path == '/api/order-ledger':
+                    values = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+                    if any(len(v) != 1 for v in values.values()):
+                        raise Rejected('订单查询条件重复')
+                    return self.send(200, order_ledger.query(engine.store.path, {k: v[0] for k, v in values.items()}))
                 if path.startswith("/api/diagnostics/download/"):
                     body = diagnostic_downloads.get(path.removeprefix("/api/diagnostics/download/"))
                     if body is None:
@@ -102,6 +107,7 @@ def make_server(engine, *, host="127.0.0.1", port=8782):
                 files = {
                     "/": ("index.html", "text/html; charset=utf-8"),
                     "/history.js": ("history.js", "text/javascript; charset=utf-8"),
+                    "/ledger.js": ("ledger.js", "text/javascript; charset=utf-8"),
                     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
                     "/style.css": ("style.css", "text/css; charset=utf-8"),
                 }
@@ -183,6 +189,8 @@ def make_server(engine, *, host="127.0.0.1", port=8782):
                     result = engine.configure_credentials(data)
                 elif path == "/api/credentials/bootstrap":
                     result = engine.account_setup.start(data)
+                elif path == '/api/network/book-savings':
+                    result = engine.set_book_savings(data.get('enabled'))
                 elif path == "/api/network/reconnect":
                     if data:
                         raise Rejected("重连公共行情不接收配置或账户参数")

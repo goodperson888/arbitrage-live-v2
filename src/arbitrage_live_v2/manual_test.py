@@ -76,7 +76,7 @@ def candidate(engine, state, side, request_id, custom, snap, now, evidence):
     order = engine._register(state, inst, pending, snap['fee'], None, snap, now, manual_request=request_id)
     order.update(strategyCap=strategy, capMode=row['capMode'])
     bound = {k: order[k] for k in ('id', 'instanceId', 'market', 'session', 'configHash', 'side', 'cap', 'capMode', 'strategyCap',
-                                    'clockGeneration', 'publicGeneration', 'execution', 'budget')}
+                                    'clockGeneration', 'publicGeneration', 'bookGeneration', 'execution', 'budget')}
     bound.update(walletEpoch=state.get('walletEpoch', 0), owner=state.get('accountIdentity'))
     return order, digest(bound)
 

@@ -23,6 +23,9 @@ class Traffic:
         self.seconds = deque(maxlen=60)
         self.save_error = False
         self.partial = False
+        self.compression = None
+        self.standby_reason = self.standby_start = None
+        self.standby_total = 0
         if self.path:
             try:
                 saved = json.loads(self.path.read_bytes())
@@ -56,6 +59,20 @@ class Traffic:
                 totals[source][0] += size
                 totals[source][1] += count
 
+    def book_connected(self, ws):
+        extensions = getattr(getattr(ws, 'protocol', None), 'extensions', None)
+        with self.lock:
+            self.compression = None if extensions is None else any(
+                getattr(ext, 'name', '') == 'permessage-deflate' for ext in extensions)
+
+    def book_standby(self, reason):
+        with self.lock:
+            now = self.mono()
+            if self.standby_start is not None:
+                self.standby_total += max(0, now - self.standby_start)
+            self.standby_reason = reason
+            self.standby_start = now if reason else None
+
     def snapshot(self):
         with self.lock:
             self._rotate()
@@ -67,7 +84,10 @@ class Traffic:
                             bytesPerSecond=round(sum(row[k][0] for row in recent) / seconds, 1))
                     for k in SOURCES}
             rate = round(sum(row['bytesPerSecond'] for row in rows.values()), 1)
+            standby = self.standby_total + (now - self.standby_start if self.standby_start is not None else 0)
             return dict(day=date.fromordinal(date(1970, 1, 1).toordinal()+self.day).isoformat(),
+                        bookCompression=self.compression, standbyReason=self.standby_reason,
+                        standbySeconds=int(standby), sessionSeconds=int(now - self.started),
                         sources=rows, seconds=int(seconds), bytesPerSecond=rate,
                         projectedDayBytes=round(rate * 86400) if seconds >= 60 else None,
                         todayBytes=sum(v[0] for v in self.today.values()),

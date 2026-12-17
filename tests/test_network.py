@@ -243,6 +243,11 @@ def test_network_http_save_draft_test_validation_csrf_and_persistence(env):
             post("/api/network", profile("direct"))
         assert forbidden.value.code == 400
         env.engine.live_enabled = True
+        assert state['bookSavings'] is True
+        with pytest.raises(HTTPError):
+            post('/api/network/book-savings', dict(enabled=False))
+        assert post('/api/network/book-savings', dict(enabled=False), token)['result']['enabled'] is False
+        assert env.store.read()['bookSavings'] is False and env.engine.live_enabled
         with pytest.raises(HTTPError):
             post("/api/network", dict(mode="proxy", proxyUrl="http://user:password@localhost"), token)
         assert env.engine.live_enabled
