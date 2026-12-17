@@ -449,7 +449,31 @@ function renderOrders(){
   hideLedgerTip();lastLedger=ledger;
   table($('#order-list'),['本地订单 / 实例','市场 / 方向','预算 / 冻结','实际确认','状态','操作'],[...state.orders].reverse().map(o=>{const act=el('div');if(openStates.has(o.status)){act.append(button('核对',()=>action('/api/orders/reconcile',{orderId:o.id},'已提交只读核对，结果见该笔订单下方的核对进度。')));if(o.remoteId)act.append(button('撤单并核对',()=>action('/api/orders/cancel',{orderId:o.id},'已安排撤单；资金在成交核对后释放。'),'quiet danger'));}return[idCell(o.id,`${short(o.instanceId)} · ${o.manualTest?'手动试单':o.attempt>1?'重试'+(o.attempt-1):'首次'}`),idCell(o.market.slug,o.side),`${money(o.budget)} / ${money(o.reserve)} U`,`${money(o.confirmedQuantity)} 份 / ${money(o.confirmedCost)} U`,orderRecoveryCell(o,act),act];}),'尚无真实订单。');table($('#positions'),['持仓 / 实例','方向 / 市场','数量 / 成本','结果 / 损益','状态'],[...state.positions].reverse().map(p=>[idCell(p.id,p.manualTest?'手动试单':short(p.instanceId)),idCell(p.market.slug,p.side),`${money(p.quantity)} 份 / ${money(p.cost)} U`,p.pnl===undefined?'等待官方结果':`${p.won?'胜':'负'} / ${money(p.pnl)} U`,positionStatus(p)]),'暂无真实持仓。');const select=$('#unknown-select'),old=select.value;select.replaceChildren();state.orders.filter(o=>o.status==='UNKNOWN'&&!o.remoteId).forEach(o=>{const opt=el('option',`${short(o.id)} · ${o.side}`);opt.value=o.id;select.append(opt);});if(!select.children.length){const opt=el('option','没有待关联订单');opt.value='';select.append(opt);}if([...select.options].some(o=>o.value===old))select.value=old;}
 function renderInstances(){table($('#instances'),['实例','策略包','状态','真实档位','已实现损益','恢复'],[...state.instances].reverse().map(i=>[idCell(i.id,time(i.createdUs)),short(i.contentHash),i.status==='active'?'当前实例':'已归档',i.account.failureStopped?'11档失败已停止':`${i.account.step+1} 档`,`${money(i.account.pnl)} U`,button('继续此实例',()=>action('/api/activate',{contentHash:i.contentHash,instanceId:i.id},'已恢复观察；档位、未完成轮次和全局限制保留。'))]),'激活策略后创建实例。');}
+const trafficLabels={polymarket:'Polymarket 盘口推送',binance:'Binance 逐笔与 K 线推送',books:'完整盘口核验',candles:'历史 K 线',clock:'公开校时',market:'市场、费率与结算',account:'账户与订单',metadata:'其他 SDK 请求'};
+function downloadSize(bytes){
+  const i=Math.min(4,Math.floor(Math.log10(Math.max(bytes,1))/3));
+  return `${(bytes/1000**i).toLocaleString('zh-CN',{maximumFractionDigits:i?2:0})} ${['B','KB','MB','GB','TB'][i]}`;
+}
+function renderTraffic(t){
+  const panel=$('#traffic-panel'),link=$('#traffic-shortcut');panel.hidden=link.hidden=!t;if(!t)return;
+  const rows=Object.entries(t.sources).sort((a,b)=>b[1].todayBytes-a[1].todayBytes);
+  const rate=downloadSize(t.bytesPerSecond)+'/s';
+  link.textContent=`今日下载 ${downloadSize(t.todayBytes)} · 近 ${t.seconds} 秒 ${rate} · 查看明细 ›`;
+  $('#traffic-day').textContent=t.day+' 北京时间';
+  const stats=$('#traffic-summary');stats.replaceChildren();
+  for(const [label,value] of [['今日累计',downloadSize(t.todayBytes)],['本次启动',downloadSize(t.sessionBytes)],[`近 ${t.seconds} 秒均速`,rate],['按此速度运行 24 小时',t.projectedDayBytes===null?'采样中':downloadSize(t.projectedDayBytes)]]){
+    const item=el('div');item.append(el('span',label,'muted'),el('strong',value));stats.append(item);
+  }
+  const warn=$('#traffic-warning');warn.hidden=!(t.partial||t.saveError);
+  warn.textContent=t.saveError?'统计保存失败，重启后今日用量可能不完整。':'历史统计未能完整读取，今日仅显示可用记录。';
+  $('#traffic-details summary').textContent=t.todayBytes?`今日最多 · ${trafficLabels[rows[0][0]]} ${Math.round(rows[0][1].todayBytes*100/t.todayBytes)}% · 查看明细`:'查看各来源用量和次数';
+  table($('#traffic-sources'),['来源','今日下载','占比','近况均速','今日消息 / 响应'],rows.map(([k,r])=>[trafficLabels[k],downloadSize(r.todayBytes),t.todayBytes?(100*r.todayBytes/t.todayBytes).toFixed(1)+'%':'—',downloadSize(r.bytesPerSecond)+'/s',r.todayCount.toLocaleString('zh-CN')+(['binance','polymarket'].includes(k)?' 条':' 次')]),'暂无下载');
+}
+$('#traffic-shortcut').addEventListener('click',()=>requestAnimationFrame(()=>{
+  $('#traffic-details').open=true;$('#traffic-panel').scrollIntoView({block:'start'});
+}));
 function renderNetwork(){
+  renderTraffic(state.traffic);
   const n=state.network,form=$('#network-form');$('#network-panel').hidden=!n;if(!n)return;
   const current=$('#network-current');current.replaceChildren();kv(current,'本次实际连接',connectionText(n.active));kv(current,'下次启动配置',connectionText(n.saved));
   kv(current,'持续公共行情',n.publicEnabled?'已允许，逐通道状态见运行概览':'未启动；请用Start-Observe.cmd启动行情');

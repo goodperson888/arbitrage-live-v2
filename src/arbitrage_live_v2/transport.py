@@ -59,7 +59,8 @@ class VenueTransport:
 
     CREDENTIALS = FIELDS
 
-    def __init__(self, environ=None, client=None, *, proxy=None, clock=None, read_client=None):
+    def __init__(self, environ=None, client=None, *, proxy=None, clock=None, read_client=None, traffic=None):
+        self.traffic = traffic
         source = os.environ if environ is None else environ
         self.environ = {"ARB_V2_" + k: source.get("ARB_V2_" + k, "") for k in self.CREDENTIALS}
         self.proxy = proxy
@@ -151,6 +152,8 @@ class VenueTransport:
             )
             if transport is getattr(ctx, 'secure_clob', None):
                 replacement.event_hooks['response'].append(fok_receipt.observe)
+            if self.traffic is not None:
+                replacement.event_hooks['response'].append(self.traffic.sdk_response)
             transport._client = replacement
             previous.close()
         if self._clock_injected and hasattr(client, "_sign_order"):

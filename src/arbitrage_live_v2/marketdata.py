@@ -17,6 +17,7 @@ from .feed_health import connectivity, failure_info
 from .feed_recovery import CHECK_SECONDS, PublicRecovery, VERSION as RECOVERY_VERSION, public_view
 from .pricing import fresh, parse_fee
 from .time_sync import evaluate, sample
+from .traffic import Traffic
 
 MINUTE = 60000000
 ROUND = 5 * MINUTE
@@ -149,6 +150,7 @@ def official_resolution(raw, market, received):
 class Feed:
     def __init__(self, core, store, *, proxy=None, time_basis=None):
         self.core, self.store, self.proxy = core, store, proxy
+        self.traffic = Traffic(getattr(store, 'directory', None))
         self.lock = threading.RLock()
         self.time_basis = time_basis or ApplicationClock()
         self.market, self.books, self.spot, self.opens, self.fee = None, {}, None, {}, None
@@ -449,9 +451,25 @@ class Feed:
         generation = self.time_basis.generation
         # Sequential prefix construction avoids concurrent REST / WS seed races.
         for tf, interval in ((1, "1m"), (5, "5m"), (15, "15m"), (60, "1h")):
-            rows = await self.get(
-                BINANCE + "/api/v3/klines", dict(symbol="BTCUSDT", interval=interval, limit=500)
-            )
+            if generation != self.time_basis.generation:
+                return
+            width = tf * MINUTE
+            end = self.features.state.last_end[tf]
+            boundary = self.now_us() // width * width
+            # Reuse only closed bars. Always refresh the rolling 20 minute opens
+            # (including the current open) after public evidence has been cleared.
+            if tf != 1 and end and end == boundary:
+                continue
+            gap = (boundary - end) // width
+            limit = min(500, max(20 if tf == 1 else 2, gap + 2)) if end and gap >= 0 else 500
+            params = dict(symbol="BTCUSDT", interval=interval, limit=limit)
+            rows = await self.get(BINANCE + "/api/v3/klines", params)
+            if limit < 500:
+                # If the server's window advanced or contains a hole, use the
+                # original full seed rather than skipping any intervening bars.
+                stamps = {int(row[0]) * 1000 for row in rows}
+                if not rows or any(t not in stamps for t in range(end, boundary, width)) or min(stamps) > end:
+                    rows = await self.get(BINANCE + "/api/v3/klines", dict(params, limit=500))
             received = self.now_us()
             with self.lock:
                 if generation != self.time_basis.generation:
@@ -484,10 +502,12 @@ class Feed:
             return
         url = "wss://stream.binance.com:9443/stream?streams=btcusdt@trade/btcusdt@kline_1m"
         self._phase("binance", "stream_connect")
-        async with connect(url, proxy=self.proxy, open_timeout=8, ping_interval=20, close_timeout=3) as ws:
+        async with connect(url, proxy=self.proxy, open_timeout=8, ping_interval=20, close_timeout=3,
+                           create_connection=self.traffic.connection('binance')) as ws:
             self._health("binance", "connected", phase="stream_receive")
             while not self.stop_event.is_set() and generation == self.time_basis.generation:
                 payload = json.loads(await asyncio.wait_for(ws.recv(), timeout=10))["data"]
+                self.traffic.add('binance', 0)
                 if payload["e"] == "kline" and payload["k"]["x"] is True:
                     # A calibrated midpoint can lag real UTC within its error bound.
                     # Wait for the real application clock; never invent a receipt time
@@ -553,13 +573,15 @@ class Feed:
             self._health("polymarket_fee", "ready", success=True, phase="fee_metadata")
         url = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
         self._phase("polymarket_book", "stream_connect")
-        async with connect(url, proxy=self.proxy, open_timeout=8, ping_interval=None, close_timeout=3) as ws:
+        async with connect(url, proxy=self.proxy, open_timeout=8, ping_interval=None, close_timeout=3,
+                           create_connection=self.traffic.connection('polymarket')) as ws:
             await ws.send(
                 json.dumps(
                     dict(
                         type="market",
                         assets_ids=list(market["tokenByOutcome"].values()),
-                        custom_feature_enabled=True,
+                        # We consume book, price_change and tick_size_change only.
+                        custom_feature_enabled=False,
                     )
                 )
             )
@@ -570,6 +592,7 @@ class Feed:
                 while self.now_us() < market["endUs"] and not self.stop_event.is_set() and self.market is market:
                     try:
                         data = await asyncio.wait_for(ws.recv(), timeout=1)
+                        self.traffic.add('polymarket', 0)
                         last_message = self.now_us()
                         self._health("polymarket_book", "connected", success=True, lastMessageUs=last_message,
                                      **(dict(lastPongUs=last_message) if data == "PONG" else {}))
@@ -589,15 +612,24 @@ class Feed:
                 with self.lock:
                     self._clear_books()
 
-    async def _refresh_book(self, market, side):
+    async def _refresh_book(self, market, side, *, periodic=False):
         token = market["tokenByOutcome"][side]
         with self.lock:
             if self.market is not market:
                 return
             old = self.books.get(side)
             confirmed = self.book_checks.get(side, {}).get("lastConfirmedUs", 0)
-            if old and 0 <= self.now_us() - old["sourceUs"] < 750000 and 0 <= self.now_us() - old["receivedUs"] < 750000 and self.now_us() - confirmed < 15000000:
+            now = self.now_us()
+            if old and 0 <= now - old["sourceUs"] < 750000 and 0 <= now - old["receivedUs"] < 750000 and now - confirmed < 15000000:
                 return  # A genuinely new source event already supplies evidence.
+            # Date has one-second precision. Another fast request within that
+            # same second adds no time evidence for an unchanged snapshot.
+            proof = (old or {}).get('verification')
+            if (periodic and proof and self.book_checks.get(side, {}).get('status') == 'confirmed'
+                    and proof['receivedUs'] == confirmed and proof['rttUs'] < 300_000
+                    and 0 <= now - proof['sourceUs'] < 1_000_000 and 0 <= now - confirmed < 1_000_000
+                    and decision_book(old)['freshnessSource'] == 'clob_rest_snapshot'):
+                return
             revision = self.book_revisions.get(side, 0)
             tick_event = self.tick_events.get(side)
             generation = self.time_basis.generation, self.recovery.generation
@@ -669,7 +701,7 @@ class Feed:
 
     async def _verify_books(self, market):
         while self.now_us() < market["endUs"] and not self.stop_event.is_set() and self.market is market:
-            await asyncio.gather(*(self._refresh_book(market, side) for side in ("UP", "DOWN")))
+            await asyncio.gather(*(self._refresh_book(market, side, periodic=True) for side in ("UP", "DOWN")))
             await asyncio.sleep(VERIFY_INTERVAL_SECONDS)
 
     async def _refresh_fees(self, market, last):
@@ -791,7 +823,8 @@ class Feed:
                         for key in ("failureCode", "httpStatus", "error", "nextRetryUs"):
                             value.pop(key, None)
                 async with httpx.AsyncClient(
-                    proxy=self.proxy, timeout=8, follow_redirects=False, trust_env=False
+                    proxy=self.proxy, timeout=8, follow_redirects=False, trust_env=False,
+                    event_hooks={'response': [self.traffic.public_response]}
                 ) as self.http:
                     tasks = [
                         asyncio.create_task(self._retry(name, job))

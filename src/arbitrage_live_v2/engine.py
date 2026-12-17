@@ -1692,6 +1692,7 @@ class Engine:
         return dict(
             version=__version__,
             network=self.network_settings.snapshot() if self.network_settings else None,
+            traffic=self.feed.traffic.snapshot() if getattr(self.feed, 'traffic', None) else None,
             session=self.session,
             liveEnabled=self.live_enabled,
             liveControl=live_control.snapshot(self.store, self.live_enabled, self.clock_hold),

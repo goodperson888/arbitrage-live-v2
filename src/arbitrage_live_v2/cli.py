@@ -148,7 +148,8 @@ def main(argv=None):
     args.proxy = network_profile["proxyUrl"]
     core = PortableCore(args.core_dir)
     feed = Feed(core, store, proxy=args.proxy)
-    engine = Engine(store, core, feed, transport=VenueTransport(proxy=args.proxy, clock=feed.now_us), allow_live=args.allow_live)
+    transport = VenueTransport(proxy=args.proxy, clock=feed.now_us, traffic=feed.traffic)
+    engine = Engine(store, core, feed, transport=transport, allow_live=args.allow_live)
     engine.network_settings = NetworkSettings(store, network_profile, network_source, args.network)
     server = make_server(engine, port=args.port)
     worker = Worker(engine, feed, network=args.network)
@@ -173,14 +174,18 @@ def main(argv=None):
 
         webbrowser.open(f"http://127.0.0.1:{server.server_port}")
     try:
+        next_save = time.monotonic() + 60
         while not stop.wait(0.5):
-            pass
+            if time.monotonic() >= next_save:
+                feed.traffic.save()
+                next_save = time.monotonic() + 60
     finally:
         engine.live_enabled = False
         server.shutdown()
         server.server_close()
         worker.close()
         engine.close()
+        feed.traffic.save()
         store.close()
 
 

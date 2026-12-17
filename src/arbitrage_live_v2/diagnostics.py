@@ -192,6 +192,7 @@ def report(engine):
                 marketTiming=market_timing,
                 execution=engine.execution_status(market=snap.get("market")),
                 accountHealth=engine.account_health.snapshot(),
+                traffic=engine.feed.traffic.snapshot() if getattr(engine.feed, 'traffic', None) else None,
                 recentReviews=review_diagnostics.recent(engine.store),
                 recentErrors=runtime_errors.latest(engine.store),
                 accountTransitions=[dict(account_health.public(e['details']), atUs=e['atUs'], type=e['type'])
