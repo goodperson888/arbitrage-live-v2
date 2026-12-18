@@ -22,6 +22,9 @@ def browser_executable():
 
 async def _check(address, websocket_url, downloads, version):
     from websockets.asyncio.client import connect
+    from arbitrage_live_v2.book_freshness import POLICY_VERSION as BOOK_VERSION
+    from arbitrage_live_v2.feed_recovery import VERSION as RECOVERY_VERSION
+    from arbitrage_live_v2.live_control import VERSION as LIVE_CONTROL_VERSION
 
     events, sequence = [], 0
     async with connect(websocket_url, proxy=None, open_timeout=10, close_timeout=3) as socket:
@@ -88,9 +91,12 @@ async def _check(address, websocket_url, downloads, version):
             if (len(body) < 1000 or value != json.loads(preview) or value["application"] != "arbitrage-live-v2"
                     or value["version"] != version or value["liveEnabled"]):
                 raise RuntimeError("Browser downloaded an empty or inconsistent diagnostic report")
-            if (value.get("liveControl", {}).get("version") != 2 or "clockTransitions" not in value
+            if value.get("publicRecovery", {}).get("version") != RECOVERY_VERSION:
+                raise RuntimeError(f"Browser diagnostic recovery version does not match {RECOVERY_VERSION}")
+            if (value.get("liveControl", {}).get("version") != LIVE_CONTROL_VERSION or "clockTransitions" not in value
                     or not await evaluate("document.getElementById('mode').dataset.phase==='observe'")
-                    or value.get("publicRecovery", {}).get("version") != 2 or value.get("bookFreshnessPolicyVersion") != 2
+                    or value.get("bookFreshnessPolicyVersion") != BOOK_VERSION
+                    or not {'lastEndUs', 'blocked', 'recent'} <= value.get('candles', {}).keys()
                     or any("lastMinute" not in value["bookTiming"][side] for side in ("UP", "DOWN"))
                     or not await evaluate("document.getElementById('book-minute').textContent.includes('快照')")):
                 raise RuntimeError("Browser diagnostic report is missing public recovery evidence")
