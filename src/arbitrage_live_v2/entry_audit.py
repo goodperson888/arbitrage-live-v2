@@ -22,6 +22,7 @@ LABELS = {
     'book': '等待新鲜且价格合适的盘口',
     'account_review': '校时已通过，等待余额、授权和外部挂单复核',
     'clock': '等待可靠校时',
+    'candles': '分钟线不连续，等待自动补齐后复核指标',
     'fee': '等待新鲜真实费率',
     'market': '等待当前市场',
     'time': '等待策略入场时间',
@@ -52,7 +53,7 @@ ENTRY_KINDS = (
     'CANCEL_REQUESTED', 'JOB_ERROR', 'CONFIG_CHANGED', 'INSTANCE_CONFIG_CHANGED',
     'ORDER_RECONCILE_STATUS', 'ORDER_LEGACY_REJECTION_REVIEWED', 'CREDENTIALS_RESTORED',
 )
-FEED_KINDS = ('DATA_GAP', 'PUBLIC_FEED_RECOVERY_STARTED', 'PUBLIC_FEED_RECOVERY_RESULT',
+FEED_KINDS = ('DATA_GAP', 'CANDLE_RECOVERY', 'PUBLIC_FEED_RECOVERY_STARTED', 'PUBLIC_FEED_RECOVERY_RESULT',
               'PUBLIC_FEED_RECONNECT_REQUESTED', 'APPLICATION_CLOCK_ANCHORED', 'LIVE_CLOCK_SUSPENDED', 'LIVE_CLOCK_RESUMED')
 WALLET_KINDS = ('WALLET_RECONCILED', 'WALLET_SAMPLE_SUPERSEDED', *ACCOUNT_EVENTS)
 VIEWS = {'entry': ENTRY_KINDS, 'feed': FEED_KINDS, 'wallet': WALLET_KINDS}
@@ -61,6 +62,7 @@ VIEWS = {'entry': ENTRY_KINDS, 'feed': FEED_KINDS, 'wallet': WALLET_KINDS}
 def code(reason):
     reason = str(reason)
     for fragments, key in (
+        (('分钟线不连续',), 'candles'),
         (('平台明确拒绝：费前买入本金低于最低金额',), 'market_buy_minimum'),
         (('11档失败', '账户已停止', '账户停止'), 'stopped'),
         (('小于CLOB最小',), 'minimum'),

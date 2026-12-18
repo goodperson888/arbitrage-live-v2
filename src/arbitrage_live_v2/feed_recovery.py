@@ -10,7 +10,7 @@ from copy import deepcopy
 from math import ceil
 import time
 
-VERSION = 2
+VERSION = 3
 LAG_US = 3_000_000
 LAG_SECONDS = 10
 MAX_GAP_SECONDS = 3
@@ -89,7 +89,7 @@ class PublicRecovery:
         self.events = self.events[-16:]
         self.active = None
 
-    def begin(self, source, reason, at_us):
+    def begin(self, source, reason, at_us, *, scope='public'):
         if source not in {"manual", "automatic"} or reason not in REASONS:
             raise ValueError("unsupported public recovery reason")
         self._finish("failed" if source == "automatic" else "interrupted", at_us)
@@ -98,7 +98,7 @@ class PublicRecovery:
         if source == "automatic":
             self.automatic_attempts += 1
         record = dict(id=(self.history[-1]["id"] + 1 if self.history else 1), source=source,
-                      reasonCode=reason, requestedUs=at_us, result="rebuilding")
+                      reasonCode=reason, requestedUs=at_us, result="rebuilding", scope=scope)
         self.history = (self.history + [record])[-8:]
         self.active = record
         self.events.append(deepcopy(record))
@@ -168,6 +168,7 @@ def public_view(raw):
         record = {k: item[k] for k in ("id", "requestedUs", "finishedUs", "durationMs")
                   if type(item.get(k)) is int and 0 <= item[k] < 2**63}
         record.update(source=item["source"], reasonCode=item["reasonCode"],
+                      scope='book' if item.get('scope') == 'book' else 'public',
                       reason=REASONS[item["reasonCode"]],
                       result=item.get("result") if item.get("result") in RESULTS else "verifying")
         result["recent"].append(record)

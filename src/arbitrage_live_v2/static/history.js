@@ -85,8 +85,11 @@
     if(e.rejectionDepth){
       const d=e.rejectionDepth;
       if(d.sendAgeUs!=null)facts.push(`发送前盘口源年龄 ${ms(d.sendAgeUs)}`);
-      if(d.status==='updated')facts.push(`本地限价 ${d.cap} 内，发送前 ${d.beforeShares} 份 → 收到拒单时 ${d.availableShares} 份，本单 ${d.quantity} 份。仅供对照，撮合时盘口未知`);
-      else facts.push(d.status==='no_update'?'收到拒单时本地尚无更新盘口':'收到拒单时缺少有效的同场盘口');
+      facts.push(rejectionSummary(d));
+    }
+    if(e.candles?.firstMissingEndUs){
+      const c=e.candles;
+      facts.push(`首根缺失收盘 ${time(c.firstMissingEndUs)} · 共缺 ${c.missing} 根 · ${c.status==='reseeded'?'加载':'补齐'} ${c.filled} 根 · 第 ${c.attempts} 次 · ${c.durationMs} ms`);
     }
     if(e.accountRead)facts.push(accountFacts(e.accountRead));
     if(e.unmet)facts.push('未通过 '+e.unmet.join('、'));

@@ -10,7 +10,7 @@ import secrets
 import threading
 import time
 
-from . import __version__
+from . import __version__, candle_recovery
 from .sdk_compat import status as sdk_status
 from .book_metrics import public_minute
 from .book_freshness import POLICY_VERSION, REASONS as BOOK_REASONS
@@ -189,6 +189,7 @@ def report(engine):
                 publicConnectionTest=connection_test,
                 publicReconnect=integer_fields(snap["feed"].get("publicReconnect", {}), ("requests", "requestedUs")),
                 publicRecovery=recovery_view(snap["feed"].get("publicRecovery", {})),
+                candles=candle_recovery.public_view(snap['feed'].get('candles')),
                 connectivity=connectivity(channels, clock, online=snap["feed"].get("status") != "offline"),
                 marketTiming=market_timing,
                 execution=engine.execution_status(market=snap.get("market")),

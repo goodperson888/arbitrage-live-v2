@@ -113,28 +113,43 @@ def require(levels, budget, cap, fee, config, *, quantity=None):
     return result
 
 
+def _observation(book, now):
+    result = dict(source=book.get('freshnessSource', 'unknown'),
+                  rawAgeUs=now-book.get('rawSourceUs', book['sourceUs']),
+                  receiptAgeUs=now-book['receivedUs'])
+    if book.get('asks'):
+        result['bestAsk'] = str(min(dec(row[0]) for row in book['asks']))
+    return result
+
+
 def rejection_depth(feed, before, sent_us, order, clock):
     """Best-effort local observations only, after the POST has returned."""
     try:
         side = order['side']
         prior = before['books'][side]
-        result = dict(sendAgeUs=sent_us - prior['sourceUs'], status='unavailable')
+        result = dict(sendAgeUs=sent_us - prior['sourceUs'], status='unavailable',
+                      send=_observation(prior, sent_us), beforeShares=order['sendLiquidity']['availableShares'],
+                      quantity=order['execution']['shares'], cap=str(order['cap']))
         after = feed.snapshot()
         now = clock()
         market = after.get('market') or {}
         if (market.get('marketId') != order['market']['marketId']
                 or market.get('tokenByOutcome', {}).get(side) != order['tokenId']):
-            return result
-        book = after['books'][side]
+            return dict(result, reason='market_changed')
+        if before['feed'].get('bookGeneration') != after['feed'].get('bookGeneration'):
+            return dict(result, reason='subscription_changed')
+        book = after['books'].get(side)
+        if not book:
+            return dict(result, reason='missing')
+        result.update(response=_observation(book, now), responseAgeUs=now-book['sourceUs'])
         if not fresh(book, now):
-            return result
+            return dict(result, reason='stale')
         if book['receivedUs'] <= prior['receivedUs'] or book['sourceUs'] < prior['sourceUs']:
-            return dict(result, status='no_update')
+            reason = 'older' if book['sourceUs'] < prior['sourceUs'] else 'unchanged'
+            return dict(result, status='no_update', reason=reason)
         cap = dec(order['cap'])
         shares = sum((dec(size, minimum=0) for price, size in book['asks'] if 0 < dec(price) <= cap), D(0))
-        return dict(result, status='updated', responseAgeUs=now - book['sourceUs'],
-                    availableShares=str(shares), beforeShares=order['sendLiquidity']['availableShares'],
-                    quantity=order['execution']['shares'], cap=str(cap))
+        return dict(result, status='updated', availableShares=str(shares))
     except Exception:
         # A diagnostic failure must never turn a known refusal into UNKNOWN.
         return dict(status='unavailable')

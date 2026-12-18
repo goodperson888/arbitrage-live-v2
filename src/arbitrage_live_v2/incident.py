@@ -159,7 +159,7 @@ def public(raw, now):
 
 def recovery(raw):
     event = _take(raw, 'durationMs', source=('automatic', 'manual'), reasonCode=feed_recovery.REASONS,
-                  result=RESULTS)
+                  result=RESULTS, scope=('public', 'book'))
     if 'reasonCode' in event:
         event['reason'] = feed_recovery.REASONS[event['reasonCode']]
     return event

@@ -153,3 +153,20 @@ def test_transient_calibration_failure_without_reanchor_then_new_opportunity(env
     env.engine.tick()
     drain(env.engine)
     assert env.transport.posts == 1
+
+
+def test_audit_distinguishes_clock_from_missing_candles_and_restored_state(env):
+    from arbitrage_live_v2 import audit_history
+    time, feed, key = start(env)
+    update(env, time, feed)
+    feed._repair_started = 1
+    env.engine.tick()
+    assert env.engine.clock_hold.stage == 'candles'
+    assert env.engine.clock_hold.count == 2
+    feed._repair_started = None
+    update(env, time, feed)
+    env.engine.tick()
+    report = audit_history.report(env.store, dict(startUs=NOW, endUs=feed.now_us()+1, view='entry'))
+    stages = {e.get('recoveryStage') for slot in report['slots'] for e in slot['events']}
+    assert {'clock', 'candles', 'resumed'} <= stages
+    assert env.store.read()['instances'][key]['account']['step'] == 1 and not env.transport.posts

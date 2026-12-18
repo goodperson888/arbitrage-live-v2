@@ -133,11 +133,26 @@ function markStateStale(){
   if($('#live-dialog').open)$('#live-error').textContent='状态已过期，请恢复控制台连接后重新核对。';
 }
 function connectionText(p){return p?.mode==='direct'?'直连（不使用代理）':p?.proxyUrl||'未配置';}
+function rejectionSummary(d){
+  const reason={market_changed:'已切场',subscription_changed:'盘口已重订阅',missing:'缺同侧盘口',stale:'盘口已过期',older:'收到更早的版本',unchanged:'本地盘口尚未更新'};
+  const lines=[d.status==='updated'?`本地限价 ${d.cap} 内，发送前 ${d.beforeShares} 份 → 收到拒单时 ${d.availableShares} 份，本单 ${d.quantity} 份`:reason[d.reason]||(d.status==='no_update'?'收到拒单时本地尚无更新盘口':'收到拒单时缺少有效的同场盘口')];
+  for(const [label,o] of [['发送前',d.send],['收到拒单时',d.response]]){
+    if(!o)continue;
+    const source={market_stream:'推送',clob_rest_snapshot:'完整快照'}[o.source]||'来源未知';
+    lines.push(`${label} ${source}，卖一 ${o.bestAsk??'—'}`+(o.rawAgeUs!=null?`，原事件距当时 ${Math.round(o.rawAgeUs/1000)} ms`:'')+(o.receiptAgeUs!=null?`，接收距当时 ${Math.round(o.receiptAgeUs/1000)} ms`:''));
+  }
+  return lines.join(' · ')+'。仅供对照，撮合时盘口未知。';
+}
 function renderRecovery(){
   const box=$('#public-recovery'),history=$('#public-recovery-history-list'),r=state.feed.publicRecovery;
   if(!box||!history)return;box.replaceChildren();history.replaceChildren();if(!r)return;
   const labels={offline:'未启动',monitoring:'监控中',retrying:'连接失败，自动重试中',cooldown:'重试中，等待重建冷却',rebuilding:'正在关闭旧连接并重建',verifying:'已重建，等待新行情证据',recovered:'连接证据已恢复'};
   kv(box,'公共连接自动恢复',labels[r.status]||'检查中',['monitoring','recovered'].includes(r.status)?'positive':'warning');
+  const c=state.feed.candles,last=c?.recent;
+  if(c){
+    kv(box,'已收盘分钟线',c.blocked?'发现缺口，暂停策略判断，等待补齐':c.lastEndUs?`最新收盘 ${time(c.lastEndUs)}`:'等待连续历史',c.blocked?'warning':'');
+    if(last?.status)kv(box,'最近一次补线',`${last.message} · 从 ${time(last.firstMissingEndUs)} 起缺 ${last.missing} 根 · ${last.status==='reseeded'?'加载':'补齐'} ${last.filled} 根 · ${last.durationMs} ms`);
+  }
   kv(box,'自动重建 / 已验证恢复',`${r.automaticAttempts||0} 次 / ${r.recoveries||0} 次（本次进程）`);
   if(r.failures?.length){const longest=Math.max(...r.failures.map(x=>x.durationSeconds||0));kv(box,'持续网络失败',`${longest} 秒；至少 ${r.failureThresholdSeconds} 秒且同一通道连续 ${r.minimumFailures} 次失败后重建`,'warning');}
   if(r.status==='cooldown')kv(box,'距下次允许重建',`${r.cooldownRemainingSeconds} 秒；期间继续普通重试`,'warning');
@@ -145,7 +160,7 @@ function renderRecovery(){
   const results={rebuilding:'重建中',verifying:'等待新证据',recovered:'连接证据恢复',failed:'仍未恢复，进入下一次重建',interrupted:'被手动重连替代',stopped:'进程停止时尚未恢复'};
   if(!r.recent?.length)empty(history,'本次进程尚无公共连接重建记录。');
   for(const item of [...(r.recent||[])].reverse()){
-    const row=el('div',undefined,'network-channel');kv(row,item.source==='automatic'?'自动重建':'手动重连',results[item.result]||'检查中',item.result==='recovered'?'positive':'warning');
+    const row=el('div',undefined,'network-channel');kv(row,item.scope==='book'?'仅重订阅盘口':item.source==='automatic'?'全部公共连接重建':'手动重连',results[item.result]||'检查中',item.result==='recovered'?'positive':'warning');
     kv(row,'原因',item.reason||item.reasonCode);kv(row,'开始时间',time(item.requestedUs));
     if(item.finishedUs)kv(row,'结束 / 持续时间',`${time(item.finishedUs)} / ${(item.durationMs/1000).toFixed(1)} 秒`);history.append(row);
   }
@@ -329,7 +344,7 @@ function orderRecoveryCell(o,act,pos,prefix=''){
   if(o.rejectionCode==='fok_not_filled'){
     const r=o.rejectionDepth;
     box.append(el('p','平台明确零成交，已释放本单冻结，档位不变。'+(o.manualTest?'试单不重发。':'本次拒单不会停止监控。同场重试按原设置执行。'),'muted'));
-    if(r?.status==='updated')box.append(el('p',`收到拒单时本地限价内剩 ${r.availableShares} 份，仅供对照。`,'muted'));
+    if(r)box.append(el('p',rejectionSummary(r),'muted'));
   }
   if(o.receipt){
     const detail=receiptDetails(o.receipt);

@@ -7,6 +7,10 @@ from .pricing import fresh
 
 MAX_STEP_US = 1_000_000
 REQUIRED = 2
+STAGES = {'clock': '等待连续两次校时通过', 'book_UP': '等待新 UP 盘口', 'book_DOWN': '等待新 DOWN 盘口',
+          'spot': '等待新现货行情', 'fee': '等待重新核验费率', 'wallet': '等待余额、授权和外部挂单复核',
+          'data': '等待策略指标或开盘数据', 'atr': '等待已收盘 ATR 预热', 'candles': '等待分钟线补齐',
+          'orders': '等待未决订单或意图核对', 'checks': '等待其他交易条件复核', 'resumed': '复核通过，等待新机会'}
 
 
 def normal_correction(sync, previous):
@@ -29,6 +33,7 @@ class Hold:
     last_at: int = 0
     first_at: int = 0
     reason: str = '等待可靠校时'
+    stage: str = 'clock'
 
     started_ns: int = field(default_factory=lambda: time.monotonic_ns())
     adjustments: int = 0
@@ -56,21 +61,23 @@ class Hold:
             self.count = min(REQUIRED, self.count + 1)
             self.sample, self.last_at = seq, at
         if self.count < REQUIRED:
+            self.stage = 'clock'
             self.reason = f'等待连续两次校时通过（{self.count}/{REQUIRED}）'
             return False
         return True
 
     def market_ready(self, snap, now):
-        for item in (snap['books'].get('UP'), snap['books'].get('DOWN'), snap['feed'].get('spot')):
+        for stage, item in (('book_UP', snap['books'].get('UP')), ('book_DOWN', snap['books'].get('DOWN')),
+                            ('spot', snap['feed'].get('spot'))):
             if (not fresh(item, now) or item.get('clockGeneration') != self.generation
                     or item['receivedUs'] < self.first_at):
-                self.reason = '等待同一时间基准下的新盘口和现货行情'
+                self.stage, self.reason = stage, STAGES[stage]
                 return False
         if (snap.get('fee') or {}).get('atUs', 0) < self.first_at:
-            self.reason = '等待重新核验费率'
+            self.stage, self.reason = 'fee', STAGES['fee']
             return False
         return True
 
     def view(self):
         return dict(**self.timing(), generation=self.generation, passed=self.count, required=REQUIRED,
-                    reason=self.reason, lastSampleUs=self.last_at, manualThresholdUs=MAX_STEP_US)
+                    reason=self.reason, stage=self.stage, lastSampleUs=self.last_at, manualThresholdUs=MAX_STEP_US)

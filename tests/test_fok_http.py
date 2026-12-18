@@ -386,3 +386,20 @@ def test_unrecognized_response_retains_safe_hints_only(media, content, field, ex
     assert record[field] == expected and record['httpStatus'] == 502 and record['bytes'] == len(content)
     assert record['reason'] in ('invalid', 'unsupported') and fok_receipt.public(record) == record
     assert 'private-' not in str(seen)
+
+
+def test_unchanged_book_keeps_rest_and_raw_evidence_without_a_second_request(env, monkeypatch):
+    calls = mock_submit(env, monkeypatch, 400, WITH_ID)
+    for book in env.feed.value['books'].values():
+        book.update(freshnessSource='clob_rest_snapshot', rawSourceUs=NOW-8_230_000)
+    activate(env, live=True)
+    env.engine.tick()
+    drain(env.engine)
+    result = audit_history.report(env.store, dict(startUs=NOW-1, endUs=NOW+1000, view='order'))
+    ack = next(e for e in result['slots'][0]['events'] if e['type']=='ORDER_ACK')
+    depth = ack['rejectionDepth']
+    assert depth['reason']=='unchanged' and depth['status']=='no_update'
+    assert depth['send']==depth['response'] and depth['send']['source']=='clob_rest_snapshot'
+    assert depth['send']['rawAgeUs']==8_230_000 and depth['send']['bestAsk']
+    assert depth['beforeShares']=='10000' and 'availableShares' not in depth
+    assert calls == ['/order'] and env.engine.live_enabled

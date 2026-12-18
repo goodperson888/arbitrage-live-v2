@@ -7,7 +7,7 @@ import sqlite3
 
 from . import __version__, account_health, availability, entry_audit as audit, incident, live_control, fok_receipt, recovery
 from .common import Rejected
-from . import review_diagnostics, runtime_errors
+from . import candle_recovery, clock_recovery, review_diagnostics, runtime_errors
 from .manual_depth import REASONS as MANUAL_REASONS
 
 SLOT = 300_000_000
@@ -23,6 +23,7 @@ GROUPS = {
         'STRATEGY_ACTIVATED': '激活策略', 'INSTANCE_CREATED': '新建实例', 'INSTANCE_RESUMED': '继续已有实例', 'JOB_ERROR': '后台任务异常',
     },
     'feed': {
+        'CANDLE_RECOVERY': '已收盘分钟线复核',
         'DATA_GAP': '数据连续性中断', 'PUBLIC_FEED_RECOVERY_STARTED': '公共行情开始重连',
         'PUBLIC_FEED_RECOVERY_RESULT': '公共行情重连结果', 'PUBLIC_FEED_RECONNECT_REQUESTED': '请求重连行情',
         'APPLICATION_CLOCK_ANCHORED': '重新确定应用时间基准',
@@ -84,6 +85,9 @@ def _entry(row, data):
     row.update(code=key, message=audit.LABELS[key])
     if data.get('reason') in SIGNALS:
         row['message'] = data['reason']
+    stage = data.get('recoveryStage')
+    if isinstance(stage, str) and stage in clock_recovery.STAGES:
+        row.update(recoveryStage=stage, message='恢复复核 · ' + clock_recovery.STAGES[stage])
     level = data.get('level')
     if type(level) is int and 1 <= level <= 11:
         row['level'] = level
@@ -149,6 +153,18 @@ def _order_evidence(row, data):
         depth = audit.mapping(data.get('rejectionDepth'))
         if depth.get('status') in ('updated', 'no_update', 'unavailable'):
             details = dict(status=depth['status'])
+            if depth.get('reason') in ('market_changed', 'subscription_changed', 'missing', 'stale', 'older', 'unchanged'):
+                details['reason'] = depth['reason']
+            for name in ('send', 'response'):
+                obs = audit.mapping(depth.get(name))
+                if obs:
+                    safe = {k: obs[k] for k in ('rawAgeUs', 'receiptAgeUs')
+                            if type(obs.get(k)) is int and -500_000 <= obs[k] <= 86_400_000_000}
+                    if obs.get('source') in ('market_stream', 'clob_rest_snapshot'):
+                        safe['source'] = obs['source']
+                    if (price := _number(obs.get('bestAsk'))) is not None:
+                        safe['bestAsk'] = price
+                    details[name] = safe
             for name in ('sendAgeUs', 'responseAgeUs'):
                 if type(depth.get(name)) is int and -500_000 <= depth[name] <= 86_400_000_000:
                     details[name] = depth[name]
@@ -239,8 +255,14 @@ def _event(at, kind, data, db):
             row['durationUs'] = data['durationUs']
         elif type(data.get('sinceUs')) is int and 0 < data['sinceUs'] <= at:
             row['durationUs'] = at - data['sinceUs']
+    elif kind == 'CANDLE_RECOVERY':
+        detail = row['candles'] = candle_recovery.public(data)
+        if 'message' in detail:
+            row['message'] = detail['message']
     elif kind in ('PUBLIC_FEED_RECOVERY_STARTED', 'PUBLIC_FEED_RECOVERY_RESULT'):
         rec = row['recovery'] = incident.recovery(data)
+        if rec.get('scope') == 'book':
+            row['message'] = '仅盘口重订阅'
         row['message'] = ' · '.join(filter(None, (row['message'], rec.get('reason'),
                                     incident.RESULTS.get(rec.get('result')))))
         if 'durationMs' in rec:

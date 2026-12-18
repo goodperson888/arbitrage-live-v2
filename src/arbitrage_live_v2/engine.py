@@ -583,6 +583,7 @@ class Engine:
         if not hold.observe(sync, now, inst['config']) or not hold.market_ready(snap, now):
             return
         if state['wallet']['atUs'] < hold.first_at:
+            hold.stage = 'wallet'
             hold.reason = '等待校时后的余额、授权和外部挂单复核'
             health = self.account_health.snapshot()
             if health['consecutiveFailures']:
@@ -594,9 +595,19 @@ class Engine:
             if 'risk' in failed and not {'wallet', 'orders', 'fee'} & set(failed):
                 self._disable_live('recovery_risk', at_us=now)
                 return
-            hold.reason = '等待复核通过的项目有' + '、'.join(c['label'] for c in checks if c['id'] in failed)
+            hold.stage = next((key for key in failed if key in clock_recovery.STAGES), 'checks')
+            if hold.stage == 'data':
+                message = next(c['message'] for c in checks if c['id'] == 'data')
+                if snap['feed'].get('candles', {}).get('blocked'):
+                    hold.stage = 'candles'
+                elif 'ATR' in message:
+                    hold.stage = 'atr'
+                hold.reason = message
+            else:
+                hold.reason = '等待复核通过的项目有' + '、'.join(c['label'] for c in checks if c['id'] in failed)
             return
         if inst['account'].get('pending'):
+            hold.stage = 'orders'
             hold.reason = '等待未决意图核对完成'
             return
         if self.live_enabled and self.clock_hold is hold:
@@ -750,6 +761,10 @@ class Engine:
                 return
             bundle = state["bundles"][inst["contentHash"]]
             spec, fee = bundle["strategy"]["definition"], snap.get("fee")
+            if snap['feed'].get('candles', {}).get('blocked'):
+                inst['reason'] = '已收盘分钟线不连续，等待自动补齐后复核指标'
+                self._record_decision(state, inst, snap, now, suspended=suspended)
+                return
             if not fee or not 0 <= now - fee["atUs"] <= 30000000:
                 inst["reason"] = "等待市场真实费率"
                 self._record_decision(state, inst, snap, now, suspended=suspended)
@@ -1696,7 +1711,9 @@ class Engine:
                             label=entry_audit.LABELS["unavailable"], mode=mode,
                             reason=inst["reason"], preflight=[])
         self._sample_availability(now, snap, inst['config'], mode == 'live', available)
-        key = (evidence.get('side'), evidence.get('dataBlocks'))
+        if suspended:
+            evidence['recoveryStage'] = self.clock_hold.stage if self.clock_hold else 'resumed' if self.live_enabled else 'checks'
+        key = (evidence.get('side'), evidence.get('dataBlocks'), evidence.get('recoveryStage'))
         write, repeat = entry_audit.due(inst, snap, now, mode, self.session, key)
         if not write:
             return

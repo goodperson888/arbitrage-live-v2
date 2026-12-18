@@ -7,7 +7,8 @@ import threading
 import time
 from copy import deepcopy
 
-from . import runtime_errors
+from . import candle_recovery, runtime_errors
+from .candle_recovery import MINUTE
 from .common import Rejected, dec
 from .application_clock import ApplicationClock
 from .book_freshness import REASONS as BOOK_REASONS, VERIFY_INTERVAL_SECONDS, decision_book, snapshot_proof
@@ -20,7 +21,6 @@ from .time_sync import evaluate, sample
 from .traffic import Traffic
 from .stream_health import StreamHealth, StreamRetry
 
-MINUTE = 60000000
 ROUND = 5 * MINUTE
 CLOB = "https://clob.polymarket.com"
 GAMMA = "https://gamma-api.polymarket.com"
@@ -77,6 +77,8 @@ class Features:
         self.validate_bar(1, bar, received)
         if bar["endUs"] <= self.state.last_end[1]:
             return False
+        if self.state.last_end[1] and bar['openUs'] != self.state.last_end[1]:
+            raise Rejected('分钟线不连续，须先补齐缺口')
         self.state.accept_bar(bar, received)
         return True
 
@@ -86,6 +88,7 @@ class Features:
     def checkpoint(self):
         return deepcopy(
             dict(
+                continuousVersion=1,
                 trends={
                     f"{tf}:{period}:{factor:g}": t.s for (tf, period, factor), t in self.state.trends.items()
                 },
@@ -161,7 +164,11 @@ class Feed:
         self.book_revisions, self.book_checks = {}, {}
         self.book_cursors = {}
         self.clock = dict(status="unsynced", atUs=0, uncertaintyUs=1000000)
-        self.features = Features(core, store.read().get("features")) if not core.error else None
+        saved = {} if core.error else store.read().get('features') or {}
+        # A legacy checkpoint may already contain an ATR restarted across a hole.
+        self.features = Features(core, saved if saved.get('continuousVersion') == 1 else None) if not core.error else None
+        self.candle_repair = {}
+        self._repair_started = None
         self.running = False
         self.stop_event = None
         self.loop = self.reconnect_event = None
@@ -171,6 +178,7 @@ class Feed:
         self.stream_health = StreamHealth()
         self.stream_retry = StreamRetry()
         self.book_generation = 0
+        self._stream_generation = None
         self._awaiting_stream = set()
         self._verify_now = asyncio.Event()
         self.tick_events = {}
@@ -273,6 +281,9 @@ class Feed:
         now = self.now_us() if now is None else now
         with self.lock:
             clock = self.time_basis.view(self.clock, at_us=now)
+            end = self.features.state.last_end[1] if isinstance(self.features, Features) else 0
+            overdue = bool(end and now >= end + MINUTE + candle_recovery.GRACE_US)
+            gap = overdue or self._repair_started is not None
             health = deepcopy(self.health)
             if clock["status"] not in {"synced", "unsynced"}:
                 health["clock_sync"] = dict(health.get("clock_sync", {}), status="blocked", atUs=clock["atUs"], error=clock.get("detail", "等待可靠的应用自动校时"))
@@ -292,8 +303,9 @@ class Feed:
                         connectivity=connectivity(health, clock, online=self.running),
                         publicReconnect=dict(requests=self.reconnect_requests, requestedUs=self.last_reconnect_us),
                         publicRecovery=public_view(self.recovery.snapshot()),
+                        candles=dict(lastEndUs=end, blocked=gap, recent=candle_recovery.public(self.candle_repair)),
                     ),
-                    data=self.features.snapshot() if self.features else dict(rows={}, ema={}, five={}),
+                    data=self.features.snapshot() if self.features and not gap else dict(rows={}, ema={}, five={}),
                     fee=self.fee,
                     labels=self.labels,
                     health=health,
@@ -494,6 +506,8 @@ class Feed:
                 self.market, self.books, self.spot, self.opens, self.fee = None, {}, None, {}, None
                 self._clear_books()
                 self.features = Features(self.core) if not self.core.error else None
+                self._repair_started = None
+                self.candle_repair = {}
             clock["history"] = (self.clock.get("history", []) + [deepcopy(clock)])[-12:]
             self.clock = clock
             if clock["status"] == "synced":
@@ -504,56 +518,136 @@ class Feed:
                              error=clock["detail"], nextRetryUs=self.now_us() + 15_000_000)
         await asyncio.sleep(15)
 
+    def _repair_event(self, status, start, target, filled=0):
+        now = self.now_us()
+        with self.lock:
+            if self._repair_started is None:
+                self._repair_started = time.monotonic()
+                self.candle_repair = dict(attempts=0)
+            item = dict(status=status, firstMissingEndUs=start + MINUTE, targetUs=target,
+                        missing=(target-start)//MINUTE, filled=filled, atUs=now,
+                        attempts=self.candle_repair['attempts'] + int(status == 'repairing'),
+                        durationMs=round((time.monotonic()-self._repair_started)*1000))
+            self.candle_repair = item
+            if status in ('repaired', 'reseeded'):
+                self._repair_started = None
+        if item['attempts'] == 1 or status in ('repaired', 'reseeded'):
+            with self.store.transaction():
+                self.store.event('CANDLE_RECOVERY', at_us=now, **item)
+
+    async def _wait_rest_close(self, boundary):
+        # REST lacks the WS final flag. Even a healthy clock can lead UTC.
+        now = self.now_us()
+        if boundary > now:
+            raise Rejected('等待分钟线收盘')
+        clock = self.time_basis.view(self.clock, at_us=now)
+        if clock.get('status') == 'synced':
+            wait = boundary + clock['uncertaintyUs'] - now
+            if wait >= 0:
+                await asyncio.sleep(wait / 1e6 + .001)
+        elif self.time_basis.generation:
+            raise Rejected('等待可靠校时后核对已收盘K线')
+
     async def _bootstrap(self):
-        if not self.features:
+        original = self.features
+        if not original:
             return
         generation = self.time_basis.generation
-        # Sequential prefix construction avoids concurrent REST / WS seed races.
-        for tf, interval in ((1, "1m"), (5, "5m"), (15, "15m"), (60, "1h")):
-            if generation != self.time_basis.generation:
+        # All frames share one cutoff even when the four requests cross a minute.
+        boundary = self.now_us() // MINUTE * MINUTE
+        start = original.state.last_end[1]
+        if start > boundary:
+            raise Rejected('等待当前时间追上已保存的K线')
+        repair = bool(start and start < boundary)
+        reset = repair and boundary - start >= 499 * MINUTE
+        if repair:
+            self._repair_event('repairing', start, boundary)
+        try:
+            await self._wait_rest_close(boundary)
+            if generation != self.time_basis.generation or self.features is not original:
                 return
-            width = tf * MINUTE
-            end = self.features.state.last_end[tf]
-            boundary = self.now_us() // width * width
-            # Reuse only closed bars. Always refresh the rolling 20 minute opens
-            # (including the current open) after public evidence has been cleared.
-            if tf != 1 and end and end == boundary:
-                continue
-            gap = (boundary - end) // width
-            limit = min(500, max(20 if tf == 1 else 2, gap + 2)) if end and gap >= 0 else 500
-            params = dict(symbol="BTCUSDT", interval=interval, limit=limit)
-            rows = await self.get(BINANCE + "/api/v3/klines", params)
-            if limit < 500:
-                # If the server's window advanced or contains a hole, use the
-                # original full seed rather than skipping any intervening bars.
-                stamps = {int(row[0]) * 1000 for row in rows}
-                if not rows or any(t not in stamps for t in range(end, boundary, width)) or min(stamps) > end:
-                    rows = await self.get(BINANCE + "/api/v3/klines", dict(params, limit=500))
-            received = self.now_us()
-            with self.lock:
-                if generation != self.time_basis.generation:
+            staged = Features(self.core) if reset else deepcopy(original)
+            for tf, interval in ((1, '1m'), (5, '5m'), (15, '15m'), (60, '1h')):
+                width = tf * MINUTE
+                end = staged.state.last_end[tf]
+                cutoff = boundary // width * width
+                if tf != 1 and end == cutoff:
+                    continue
+                gap = (cutoff - end) // width
+                limit = min(500, max(20 if tf == 1 else 2, gap + 2)) if end else 500
+                params = dict(symbol='BTCUSDT', interval=interval, limit=limit)
+                rows = await self.get(BINANCE + '/api/v3/klines', params)
+                if generation != self.time_basis.generation or self.features is not original:
                     return
-                for row in rows:
-                    bar = dict(
-                        openUs=int(row[0]) * 1000,
-                        endUs=(int(row[0]) + tf * 60000) * 1000,
-                        open=float(row[1]),
-                        high=float(row[2]),
-                        low=float(row[3]),
-                        close=float(row[4]),
-                    )
-                    if bar["endUs"] <= received:
-                        self.features.push(tf, bar, received)
+                received = self.now_us()
+                bars, prices = candle_recovery.parse(rows, tf, cutoff, received, Features.validate_bar)
+                if (end and bars[0]['openUs'] > end) or (not end and len(bars) < 60):
+                    raise Rejected('历史K线不足以构建连续指标')
+                for bar in bars:
+                    staged.push(tf, bar, received)
                     if tf == 1:
-                        self.opens[str(bar["openUs"])] = dict(price=bar["open"], receivedUs=received)
-                        if bar["endUs"] <= received:
-                            self.features.minutes[str(bar["openUs"])] = bar
-        self.opens = dict(sorted(self.opens.items(), key=lambda x: int(x[0]))[-20:])
+                        staged.minutes[str(bar['openUs'])] = bar
+                if tf == 1:
+                    opens = prices
+                    loaded = len(bars)
+            with self.lock:
+                if generation != self.time_basis.generation or self.features is not original:
+                    return
+                staged.state.minutes = {k:v for k,v in staged.minutes.items() if int(k) >= boundary - 62*MINUTE}
+                self.features = staged
+                self.opens = dict(sorted(opens.items(), key=lambda x: int(x[0]))[-20:])
+        except Exception:
+            if repair and self.features is original:
+                self._repair_event('failed', start, boundary)
+            raise
+        if repair:
+            self._repair_event('reseeded' if reset else 'repaired', start, boundary,
+                               loaded if reset else (boundary-start)//MINUTE)
+        self.checkpoint()
+
+    async def _catch_up(self, generation, target):
+        original = self.features
+        if generation != self.time_basis.generation or not isinstance(original, Features):
+            return
+        start = original.state.last_end[1]
+        if not start or start >= target:
+            return
+        count = (target - start) // MINUTE
+        self._repair_event('repairing', start, target)
+        try:
+            if count > 498 or target % MINUTE:
+                raise Rejected('需重新加载已收盘K线')
+            await self._wait_rest_close(target)
+            if generation != self.time_basis.generation or self.features is not original:
+                return
+            rows = await self.get(BINANCE + '/api/v3/klines', dict(symbol='BTCUSDT', interval='1m',
+                                  startTime=start//1000, endTime=target//1000-1, limit=count))
+            if generation != self.time_basis.generation or self.features is not original:
+                return
+            received = self.now_us()
+            bars, prices = candle_recovery.parse(rows, 1, target, received, Features.validate_bar, start=start)
+            staged = deepcopy(original)
+            for bar in bars:
+                staged.minute(bar, received)
+            with self.lock:
+                self.features = staged
+                self.opens.update(prices)
+                self.opens = dict(sorted(self.opens.items(), key=lambda x: int(x[0]))[-20:])
+        except Exception:
+            if self.features is original:
+                self._repair_event('failed', start, target)
+            raise
+        self._repair_event('repaired', start, target, count)
         self.checkpoint()
 
     async def _binance(self):
         from websockets.asyncio.client import connect
 
+        # The first trusted UTC anchor invalidates all pre-calibration evidence.
+        while self.running and not self.time_basis.generation and not self.stop_event.is_set():
+            await asyncio.sleep(.2)
+        if self.stop_event.is_set():
+            return
         generation = self.time_basis.generation
         self._phase("binance", "seed_candles")
         await self._bootstrap()
@@ -564,9 +658,24 @@ class Feed:
         async with connect(url, proxy=self.proxy, open_timeout=8, ping_interval=20, close_timeout=3,
                            create_connection=self.traffic.connection('binance')) as ws:
             self._health("binance", "connected", phase="stream_receive")
+            connected_boundary = self.now_us() // MINUTE * MINUTE
+            await self._catch_up(generation, connected_boundary)
+            next_check = connected_boundary + MINUTE + candle_recovery.GRACE_US
             while not self.stop_event.is_set() and generation == self.time_basis.generation:
                 payload = json.loads(await asyncio.wait_for(ws.recv(), timeout=10))["data"]
                 self.traffic.add('binance', 0)
+                if generation != self.time_basis.generation:
+                    return
+                now = self.now_us()
+                if payload['e'] == 'kline' and payload['k']['x'] is True:
+                    opened = int(payload['k']['t']) * 1000
+                    if opened % MINUTE or opened > now:
+                        raise Rejected('分钟线起点不匹配')
+                    await self._catch_up(generation, opened)
+                elif now >= next_check:
+                    target = (now - candle_recovery.GRACE_US) // MINUTE * MINUTE
+                    await self._catch_up(generation, target)
+                    next_check = target + MINUTE + candle_recovery.GRACE_US
                 if payload["e"] == "kline" and payload["k"]["x"] is True:
                     # A calibrated midpoint can lag real UTC within its error bound.
                     # Wait for the real application clock; never invent a receipt time
@@ -639,7 +748,8 @@ class Feed:
         try:
             while self.market is market and not self.stop_event.is_set() and self.now_us() < market['endUs']:
                 try:
-                    await self._market_stream(market, generation, connect)
+                    if await self._market_stream(market, generation, connect) == 'resubscribe':
+                        continue
                     return
                 except asyncio.CancelledError:
                     raise
@@ -705,12 +815,15 @@ class Feed:
             self._health("polymarket_book", "connected", phase="stream_receive")
             with self.lock:
                 self._clear_books()
+                subscription = self._stream_generation = self.book_generation
                 self._awaiting_stream = {'UP', 'DOWN'}
             self._verify_now.set()
             last_ping = last_message = self.now_us()
             baseline_deadline = time.monotonic() + 8
             try:
                 while self.now_us() < market["endUs"] and not self.stop_event.is_set() and self.market is market:
+                    if subscription != self.book_generation:
+                        return 'resubscribe'
                     # At most one break per market, even after an early wake or
                     # failed REST check. Never initiate a close near rollover.
                     if self._standby and self._last_standby_market != market['marketId']:
@@ -720,6 +833,8 @@ class Feed:
                                 return
                     try:
                         data = await asyncio.wait_for(ws.recv(), timeout=1)
+                        if subscription != self.book_generation:
+                            return 'resubscribe'
                         self.traffic.add('polymarket', 0)
                         last_message = self.now_us()
                         self._health("polymarket_book", "connected", success=True, lastMessageUs=last_message,
@@ -727,7 +842,8 @@ class Feed:
                         if data not in ("PONG", "PING") and generation == self.time_basis.generation:
                             self.book_event(json.loads(data))
                     except asyncio.TimeoutError:
-                        pass
+                        if subscription != self.book_generation:
+                            return 'resubscribe'
                     if self._awaiting_stream and time.monotonic() >= baseline_deadline:
                         raise TimeoutError('等待双侧完整盘口超时')
                     if self.now_us() - last_message > 12000000:
@@ -739,6 +855,7 @@ class Feed:
                 # Invalidate before socket close can yield. In-flight HTTP proofs
                 # also carry the subscription generation and cannot cross it.
                 with self.lock:
+                    self._stream_generation = None
                     self._awaiting_stream = {'UP', 'DOWN'}
                     self._clear_books()
 
@@ -924,6 +1041,21 @@ class Feed:
                     self.store.event(kind, at_us=event.get("finishedUs", event["requestedUs"]),
                                      recoveryVersion=RECOVERY_VERSION, **event)
 
+    def _begin_recovery(self, reason):
+        # A backlog on the live book needs a new subscription, not a clock reset.
+        # If the previous attempt never verified, retain full-client escalation.
+        local = (reason == 'stream_lag' and self._stream_generation == self.book_generation
+                 and not self.recovery.active and self.market is not None)
+        self.recovery.begin('automatic', reason, self.now_us(), scope='book' if local else 'public')
+        if local:
+            self._awaiting_stream = {'UP', 'DOWN'}
+            self._clear_books()
+            self.recovery.active['result'] = 'verifying'
+            self._health('polymarket_book', 'reconnecting', phase='stream_connect')
+        else:
+            self._reset_public_evidence()
+            self.reconnect_event.set()
+
     async def _monitor_recovery(self):
         while not self.stop_event.is_set():
             with self.lock:
@@ -932,9 +1064,7 @@ class Feed:
                     self.recovery.recovered(self.now_us())
                 reason = self.recovery.due(self._sample_books())
                 if reason:
-                    self.recovery.begin("automatic", reason, self.now_us())
-                    self._reset_public_evidence()
-                    self.reconnect_event.set()
+                    self._begin_recovery(reason)
             self._flush_recovery_events()
             if self.reconnect_event.is_set():
                 return

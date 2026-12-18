@@ -79,6 +79,8 @@ class PortableCore:
         self.require()
         if not market:
             return dict(ready=False, message="等待当前市场后核对策略数据")
+        if feed.get('candles', {}).get('blocked'):
+            return dict(ready=False, message='已收盘分钟线不连续，等待自动补齐后复核指标')
         signals = importlib.import_module("arb_research.portable_strategy.signals")
         if spec["mode"] in {"window", "engulfing"}:
             count = 2 if spec["mode"] == "engulfing" else spec["threshold"] + 1

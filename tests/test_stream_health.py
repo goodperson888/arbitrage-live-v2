@@ -153,3 +153,65 @@ def test_direction_blocks_deduplicated_until_same_instance_sends(env):
     assert env.transport.posts == 1 and blocks.snapshot()['unsentRounds'] == 0
     now = 1801
     assert not blocks.snapshot()['blockedSeconds']
+
+
+def test_lag_rotates_only_book_and_discards_late_packet(env, monkeypatch):
+    feed = Feed(env.core, env.store)
+    sample = snapshot()
+    feed.now_us = lambda: NOW
+    feed.stop_event, feed.reconnect_event = asyncio.Event(), asyncio.Event()
+    feed.clock, feed.spot = sample['feed']['timeSync'], sample['feed']['spot']
+    feed.opens = sample['feed']['opens']
+    market = sample['market']
+    monkeypatch.setattr('arbitrage_live_v2.marketdata.normalize_market', lambda *_: market)
+    workers, subscriptions, lookups = set(), [], []
+    feed.recovery.session_started()
+    original = feed.features
+
+    async def get(url):
+        lookups.append(url)
+        return dict(fd=dict(r='.05', e='1'), mts='.01')
+
+    async def worker(*args):
+        workers.add(asyncio.current_task())
+        await asyncio.Event().wait()
+
+    class Socket:
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *exc):
+            pass
+        async def send(self, raw):
+            subscriptions.append(raw)
+            self.index = 0
+        async def recv(self):
+            await asyncio.sleep(0)
+            self.index += 1
+            if len(subscriptions) == 1:
+                feed.books = snapshot()['books']
+                before = feed.book_generation
+                feed._begin_recovery('stream_lag')
+                assert not feed.snapshot()['books'] and feed.book_generation > before
+                assert feed.recovery.active['scope'] == 'book'
+                return 'invalid delayed packet; decoding this would fail'
+            if self.index <= 2:
+                assert not feed._recovery_evidence_ready() and not feed.snapshot()['books']
+                return json.dumps(dict(event_type='book', asset_id=str(10000+self.index),
+                                       timestamp=NOW//1000, asks=[dict(price='.4', size='30')]))
+            assert feed._recovery_evidence_ready()
+            feed.recovery.recovered(NOW)
+            feed._flush_recovery_events()
+            feed.stop_event.set()
+            return 'PONG'
+
+    async def unexpected_retry(*args):
+        raise AssertionError('local resubscribe must not trigger failure backoff')
+    monkeypatch.setattr('websockets.asyncio.client.connect', lambda *a, **k: Socket())
+    feed.get, feed._wait_stream_retry = get, unexpected_retry
+    feed._verify_books = feed._refresh_fees = worker
+    asyncio.run(asyncio.wait_for(feed._polymarket(), 2))
+    assert len(lookups) == len(workers) == len(subscriptions) == 2
+    assert feed.features is original and feed.opens and feed.spot and feed.clock['status'] == 'synced'
+    assert feed.recovery.generation == 1 and not feed.reconnect_event.is_set()
+    assert feed.recovery.recoveries == 1 and not feed.stream_stats()['disconnects']
+    assert env.transport.posts == 0
