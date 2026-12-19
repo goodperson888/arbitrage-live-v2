@@ -7,7 +7,7 @@ import sqlite3
 
 from . import __version__, account_health, availability, entry_audit as audit, incident, live_control, fok_receipt, recovery
 from .common import Rejected
-from . import candle_recovery, clock_recovery, review_diagnostics, runtime_errors
+from . import decision_trace, candle_recovery, clock_recovery, review_diagnostics, runtime_errors
 from .manual_depth import REASONS as MANUAL_REASONS
 
 SLOT = 300_000_000
@@ -80,6 +80,8 @@ def _number(raw):
 
 
 def _entry(row, data):
+    if trace := decision_trace.public(data.get('decisionTrace')):
+        row['decisionTrace'] = trace
     key = data.get('code')
     key = key if isinstance(key, str) and key in audit.LABELS else 'unavailable'
     row.update(code=key, message=audit.LABELS[key])
@@ -146,7 +148,8 @@ def _order_evidence(row, data):
             row['sendDepth'] = fields
     if row['type'] in ('ORDER_ACK', 'ORDER_UNKNOWN', 'ORDER_LEGACY_REJECTION_REVIEWED'):
         durations = audit.mapping(audit.mapping(data.get('executionTiming')).get('durations'))
-        for k in ('recognitionToSendUs','httpResponseUs'):
+        for k in ('recognitionToQueueUs', 'queueUs', 'signReviewUs', 'prepareUs', 'finalReviewUs',
+                  'recognitionToSendUs', 'httpResponseUs'):
             if type(durations.get(k)) is int and 0 <= durations[k] < 86_400_000_000:
                 row[k] = durations[k]
     if row['type'] in ('ORDER_ACK', 'ORDER_UNKNOWN'):

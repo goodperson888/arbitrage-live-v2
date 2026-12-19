@@ -169,13 +169,28 @@ function renderStreamHealth(){
   const h=state.streamHealth||{},summary=$('#stream-summary'),box=$('#stream-metrics'),errors=$('#stream-errors');
   const rate=(v,n)=>n?`${(100*v/n).toFixed(1)}%`:'等待采样';
   const seconds=ms=>`${(ms/1000).toFixed(2)} 秒`;
-  summary.textContent=`近 30 分钟行情稳定性 · ${h.samples?`双侧有效 ${rate(h.valid,h.samples)} · 断线 ${h.disconnects} 次`:'等待采样'}`;
+  summary.textContent=`行情稳定性（10 分钟 / 30 分钟 / 1 小时） · 近 30 分钟${h.samples?`双侧有效 ${rate(h.valid,h.samples)} · 断线 ${h.disconnects} 次`:'等待采样'}`;
   box.replaceChildren();errors.replaceChildren();
   kv(box,'双侧盘口同时有效',h.samples?`${h.valid} / ${h.samples} 次`:'等待采样');
   kv(box,'推送中断 / 建连失败',`${h.disconnects||0} 次 / ${h.connectFailures||0} 次`);
   kv(box,'平均 / 最长恢复耗时',h.recoveries?`${seconds(h.averageMs)} / ${seconds(h.longestMs)}（${h.recoveries} 段）`:'暂无已恢复记录');
   kv(box,'完整快照采纳率',h.checks?`${rate(h.accepted,h.checks)}（${h.accepted}/${h.checks} 次，含被更新推送取代的请求）`:'暂无核验');
   kv(box,'实盘方向达标后数据受阻',`${h.blockedSeconds||0} 秒 · 其中 ${h.unsentRounds||0} 场尚未发单`,h.unsentRounds?'warning':'muted');
+  const distribution=x=>x?.samples?`${[x.p50Us,x.p95Us,x.maxUs].map(us=>(us/1000).toFixed(2)).join(' / ')} ms（${x.samples} 个区间）`:'暂无可测样本';
+  for(const w of h.windows||[]){
+    const row=el('div',undefined,'network-channel');
+    row.append(el('strong',w.windowSeconds===600?'近 10 分钟':'近 1 小时'));
+    kv(row,'双侧有效率',`${rate(w.valid,w.samples)} · ${w.samples} 次采样，另有计划休眠 ${w.standby} 次`);
+    kv(row,'双侧纯推送 / 含 REST 核验',`${rate(w.wsOnly,w.samples)} / ${rate(w.restAssisted,w.samples)}`);
+    kv(row,'卖盘增量来源延迟',distribution(w.sellDelay));
+    kv(row,'本机单条处理耗时',distribution(w.processing));
+    kv(row,'采样超时量',distribution(w.samplerLate));
+    kv(row,'推送中断 / 建连失败 / 普通重试',`${w.disconnects} / ${w.connectFailures} / ${w.retries} 次`);
+    kv(row,'积压重建 / 估计漏采',`${w.lagRebuilds} 次 / ${w.missingEstimate} 秒`);
+    kv(row,'实盘方向达标后数据受阻',`${w.blockedSeconds} 秒 · 窗口内未见发送 ${w.unsentRounds} 场`);
+    box.append(row);
+  }
+  if(h.windows?.length)box.append(el('p','近 10 分钟和 1 小时按本次运行统计，双侧纯推送与含 REST 核验的占比均以非休眠采样为分母。延迟和耗时按约每秒内最高值展示中位数 / P95 / 最大值。无卖盘增量不计延迟；采样超时量是实际间隔超过 1 秒的部分，不能单独证明网络或本机积压。','muted'));
   if(!h.recent?.length)empty(errors,'暂无连接异常记录。');
   for(const item of [...(h.recent||[])].reverse()){
     const row=el('div',undefined,'network-channel');
@@ -215,7 +230,7 @@ function renderFeed(){
     const sourceAge=(state.atUs-b.sourceUs)/1000,received=(state.atUs-b.receivedUs)/1000,maxAge=Math.min(2000,(state.config.maxBookAgeUs||2000000)/1000),tolerance=Math.min(500,(b.clockUncertaintyUs||0)/1000),valid=sync.status==='synced'&&sourceAge>=-tolerance&&sourceAge<=maxAge&&received>=0&&received<=maxAge,verified=b.freshnessSource==='clob_rest_snapshot';
     const unavailable=sync.status!=='synced'?'等待可靠校时，当前盘口不可用于交易':sourceAge < -tolerance?'来源时间领先超限，等待核验':received<0?'本机时间跳变，等待新盘口':'有效证据已过期，等待核验';
     kv(p,`${side} 当前盘口有效性`,valid?(verified?'完整快照已核验':'近期推送可用'):unavailable,valid?'positive':'warning');
-    kv(p,`${side} 最近采纳 / 完整核验`,received<0?`本机时间跳变 ${Math.ceil(-received)} ms`:`${Math.round(received)} ms前${verified?` · 核验往返 ${Math.round(b.verification.rttUs/1000)} ms`:''}`,valid?'positive':'warning');
+    kv(p,`${side} 最近采纳 / 完整核验`,received<0?`本机时间跳变 ${Math.ceil(-received)} ms`:`${Math.round(received)} ms前${verified&&Number.isFinite(b.verification?.rttUs)?` · 核验往返 ${Math.round(b.verification.rttUs/1000)} ms`:''}`,valid?'positive':'warning');
   });
   const samples=$('#clock-samples');samples.replaceChildren();if(!sync.samples?.length)empty(samples,'尚无校时样本，请开启公共行情后等待。');
   for(const sample of sync.samples||[]){const box=el('div',undefined,'network-channel'),label=sample.source==='binance'?'Binance':'Polymarket';kv(box,label,({ok:'通过',skewed:'测得原始偏差，等待合并校准',cached:'疑似缓存',slow:'请求过慢',clock_changed:'本机时间跳变',unavailable:'请求失败',invalid:'响应无效'})[sample.status]||'等待采样',sample.status==='ok'?'positive':'warning');if(sample.offsetUs!==undefined){const offset=sample.offsetUs/1000;kv(box,'服务端 − 本机',`${offset>=0?'+':''}${Math.round(offset)} ms（误差范围 ±${Math.ceil(sample.uncertaintyUs/1000)} ms）`);kv(box,'往返耗时 / 服务端精度',`${Math.round(sample.rttUs/1000)} ms / ${sample.precisionUs===1000000?'1秒':'1毫秒'}`);}if(sample.failureCode)kv(box,'请求失败类别',({timeout:'超时',proxy:'代理连接失败',connect:'无法连接',http:`HTTP ${sample.httpStatus||'错误'}`,format:'响应格式错误',unknown:'未分类网络错误'})[sample.failureCode]);if(sample.afterUs)kv(box,'本机采样时间',time(sample.afterUs));if(sample.cache?.ageSeconds!==undefined||sample.cache?.cacheStatus)kv(box,'响应缓存证据',`Age=${sample.cache.ageSeconds??'未提供'} / ${sample.cache.cacheStatus||'未提供'}`);samples.append(box);}
@@ -245,7 +260,7 @@ function renderExecution(){
   if(Number.isInteger(m.ageUs))kv(p,'预热参数年龄',`${(m.ageUs/1e6).toFixed(1)} 秒`);
   kv(p,'调度方式','独立发送通道 / 账户核对通道 / 公开参数通道');
   if(!x.sampleCount){empty(t,'尚无发送意图耗时样本；观察模式不会产生真实发送数据。');return;}
-  const names={recognitionToQueueUs:'识别至入队',queueUs:'发送排队',prepareUs:'SDK准备与签名',finalReviewUs:'最终核验及持久化',recognitionToSendUs:'识别至调用发送',httpResponseUs:'发送调用至收到响应',recognitionToResponseUs:'识别至收到响应'};
+  const names={recognitionToQueueUs:'识别至入队',queueUs:'发送排队',signReviewUs:'签名前核验及持久化',prepareUs:'SDK准备与签名',finalReviewUs:'最终核验及持久化',recognitionToSendUs:'识别至调用发送',httpResponseUs:'发送调用至收到响应',recognitionToResponseUs:'识别至收到响应'};
   const ms=v=>Number.isInteger(v)?`${(v/1000).toFixed(1)} ms`:'—';
   table(t,['阶段','最近样本','P50','P95 / 样本数'],Object.entries(names).map(([k,label])=>{const a=x.statistics[k];return[label,ms(x.latest?.durations?.[k]),ms(a?.p50Us),a?`${ms(a.p95Us)} / ${a.samples}`:'—'];}),'等待测量');
   t.append(el('p',`最近结果：${({pending:'尚未完成',acknowledged:'已收到下单响应，成交另行核对',rejected:'发送前拦截或平台拒绝',unknown:'发送结果未知，冻结并对账',abandoned:'已取消未发送'})[x.latest?.outcome]||'等待'}。统计取本地最近最多100份样本，缺失阶段显示 —；旧版本订单不会补造耗时。`,'muted'));

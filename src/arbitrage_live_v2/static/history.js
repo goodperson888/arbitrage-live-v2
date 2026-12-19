@@ -61,6 +61,24 @@
       e.message,e.records&&`合并 ${e.records} 条`];
     box.append(el('div',title.filter(Boolean).join(' · ')));
     const facts=Object.entries(e.metrics||{}).map(([k,v])=>`${k} ${v}`);
+    if(e.decisionTrace){
+      const x=e.decisionTrace,b=x.book;
+      const stage={signal:'策略信号',probe:'理论机会检查',resize:'档位扩额',intent:'已生成意图',preflight:'订单预检',observe:'观察意图',risk:'风控',retry:'有限重试',hold:'暂缓'};
+      const status={missing:'缺失',stale:'已过期',empty:'无卖单',below_min:'低于策略下限',above_cap:'超过策略限价',in_range:'卖一在策略范围'};
+      if(stage[x.stage])facts.push(`判断阶段：${stage[x.stage]}`);
+      if(x.spot)facts.push(`Spot ${x.spot} / 开盘 ${x.anchor??'—'}`);
+      if(x.barEndUs)facts.push(`指标收盘 ${time(x.barEndUs)}`);
+      if(x.probeQuotePassed===false)facts.push('本次 1U 理论报价深度不足，未进入档位扩额');
+      if(x.probeAtUs)facts.push(`首次 1U 探测 ${time(x.probeAtUs)}${x.probeAllowed===false?'（EMA 拒绝）':''}`);
+      if(b){
+        const source={market_stream:'WS 推送',clob_rest_snapshot:'REST 核验'}[b.freshnessSource];
+        facts.push(`${x.side} ${source||'盘口'} · ${status[b.state]||'证据不足'}`);
+        if(b.bestAsk)facts.push(`卖一 ${b.bestAsk} × ${b.bestAskShares} 份`);
+        if(b.cap)facts.push(`限价 ${b.cap} 内 ${b.levels} 档共 ${b.availableShares} 份（可见量，不保证成交）`);
+        if(b.rawSourceUs)facts.push(`原始版本年龄 ${ms(x.atUs-b.rawSourceUs)}`);
+        if(b.verifiedUs)facts.push(`完整核验距判断 ${ms(x.atUs-b.verifiedUs)}`);
+      }
+    }
     if(e.previewDepth){
       const d=e.previewDepth;
       facts.push(`${d.capMode==='custom'?'自定义':'策略'}限价 ${d.cap??'—'}`,`卖一 ${d.bestAsk??'—'}`);
@@ -81,6 +99,9 @@
     if(e.excess)facts.push(`超过原预算 ${e.excess} U`);
     if(e.newBudget)facts.push(`复核含费预算 ${e.newBudget} U`);
     if(e.recognitionToSendUs!=null)facts.push(`识别至发送 ${ms(e.recognitionToSendUs)}`);
+    for(const [key,label] of Object.entries({recognitionToQueueUs:'识别至入队',queueUs:'排队',signReviewUs:'签前核验',prepareUs:'签名准备',finalReviewUs:'发送前核验'})){
+      if(e[key]!=null)facts.push(`${label} ${ms(e[key])}`);
+    }
     if(e.httpResponseUs!=null)facts.push(`请求往返 ${ms(e.httpResponseUs)}`);
     if(e.rejectionDepth){
       const d=e.rejectionDepth;

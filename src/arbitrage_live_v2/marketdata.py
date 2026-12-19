@@ -6,8 +6,9 @@ import json
 import threading
 import time
 from copy import deepcopy
+from decimal import Decimal
 
-from . import candle_recovery, runtime_errors
+from . import candle_recovery, runtime_errors, stream_quality
 from .candle_recovery import MINUTE
 from .common import Rejected, dec
 from .application_clock import ApplicationClock
@@ -25,6 +26,28 @@ ROUND = 5 * MINUTE
 CLOB = "https://clob.polymarket.com"
 GAMMA = "https://gamma-api.polymarket.com"
 BINANCE = "https://api.binance.com"
+
+
+def _levels(rows, *, bids=False):
+    levels = {dec(row['price']): str(dec(row['size'], minimum=0)) for row in rows}
+    return [(str(price), levels[price]) for price in sorted(levels, reverse=bids)]
+
+
+def _update_level(previous, change, *, bids=False):
+    """Apply one delta to an ordered immutable-by-convention baseline, without re-sorting."""
+    price, size = dec(change['price']), dec(change['size'], minimum=0)
+    lo, hi = 0, len(previous)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        other = Decimal(previous[mid][0])
+        if (other > price if bids else other < price):
+            lo = mid + 1
+        else:
+            hi = mid
+    end = lo + int(lo < len(previous) and Decimal(previous[lo][0]) == price)
+    levels = previous.copy()
+    levels[lo:end] = [(str(price), str(size))] if size else []
+    return levels
 
 
 def _tick_conflict(tick, source, tick_size):
@@ -176,6 +199,7 @@ class Feed:
         self.last_reconnect_us = 0
         self.recovery = PublicRecovery()
         self.stream_health = StreamHealth()
+        self.quality = stream_quality.StreamQuality()
         self.stream_retry = StreamRetry()
         self.book_generation = 0
         self._stream_generation = None
@@ -225,7 +249,9 @@ class Feed:
 
     def stream_stats(self):
         with self.lock:
-            return self.stream_health.snapshot()
+            stats = self.stream_health.snapshot()
+            frozen = self.quality.freeze()
+        return dict(stats, windows=stream_quality.summarize(*frozen))
 
     def _clear_books(self):
         self.book_generation += 1
@@ -395,6 +421,7 @@ class Feed:
                         measured.add(outcome)
                         if self.clock.get('status') == 'synced' and received >= source:
                             self.minutes[outcome].delta(received - source)
+                            self.quality.delta(received - source)
                             self.recovery.observe_delta(outcome, source, received - source)
                         else:
                             self.recovery.lag.pop(outcome, None)
@@ -406,18 +433,13 @@ class Feed:
                     old_bid = self.diagnostic_bids.get(outcome)
                     if (kind == 'book' or change.get('side') == 'BUY') and (not old_bid or source >= old_bid['sourceUs']):
                         if kind == 'book':
-                            bids = {str(dec(v['price'])): str(dec(v['size'], minimum=0)) for v in event.get('bids', [])}
+                            bids = _levels(event.get('bids', []), bids=True)
                         elif old_bid:
-                            bids = dict(old_bid['bids'])
-                            price, size = str(dec(change['price'])), dec(change['size'], minimum=0)
-                            if size:
-                                bids[price] = str(size)
-                            else:
-                                bids.pop(price, None)
+                            bids = _update_level(old_bid['bids'], change, bids=True)
                         else:
                             bids = None  # A delta cannot reconstruct an unknown base.
                         if bids is not None:
-                            self.diagnostic_bids[outcome] = dict(bids=sorted(bids.items(), key=lambda x: dec(x[0]), reverse=True),
+                            self.diagnostic_bids[outcome] = dict(bids=bids,
                                 tokenId=token, sourceUs=source, receivedUs=received)
                     old = self.books.get(outcome)
                     if old and source < old["sourceUs"]:
@@ -430,19 +452,14 @@ class Feed:
                     if kind == 'book' and _tick_conflict(tick, source, event.get('tick_size')):
                         continue
                     if kind == "book":
-                        asks = {str(dec(v["price"])): str(dec(v["size"], minimum=0)) for v in event["asks"]}
+                        asks = _levels(event["asks"])
                     elif old and change.get("side") == "SELL":
-                        asks = dict(old["asks"])
-                        price, size = str(dec(change["price"])), dec(change["size"], minimum=0)
-                        if size:
-                            asks[price] = str(size)
-                        else:
-                            asks.pop(price, None)
+                        asks = _update_level(old["asks"], change)
                     else:
                         # A bid-only update cannot refresh the age of stale asks.
                         continue
                     self.books[outcome] = dict(
-                        asks=sorted(asks.items(), key=lambda x: dec(x[0])),
+                        asks=asks,
                         sourceUs=source,
                         receivedUs=received,
                         localReceivedUs=self.time_basis.wall(),
@@ -462,8 +479,7 @@ class Feed:
         if self.features:
             with self.lock:
                 saved = self.features.checkpoint()
-            with self.store.transaction() as state:
-                state["features"] = saved
+            self.store.save_features(saved)
 
     async def get(self, url, params=None):
         response = await self.http.get(url, params=params)
@@ -532,7 +548,7 @@ class Feed:
             if status in ('repaired', 'reseeded'):
                 self._repair_started = None
         if item['attempts'] == 1 or status in ('repaired', 'reseeded'):
-            with self.store.transaction():
+            with self.store.write_batch():
                 self.store.event('CANDLE_RECOVERY', at_us=now, **item)
 
     async def _wait_rest_close(self, boundary):
@@ -764,10 +780,16 @@ class Feed:
                     with self.lock:
                         connected = self.health['polymarket_book'].get('phase') == 'stream_receive'
                         self.stream_health.failed(now, exc, failure['failureCode'], connected, wait)
+                        if connected:
+                            self.quality.disconnects += 1
+                        else:
+                            self.quality.failures += 1
                         self._health('polymarket_book', 'reconnecting', failure=failure,
                                      error=connection_error(exc, self.proxy), nextRetryUs=now + round(wait * 1e6))
                     runtime_errors.capture(self.store, 'market', exc)
                     await self._wait_stream_retry(market, wait)
+                    with self.lock:
+                        self.quality.retries += 1
                     self._health('polymarket_book', 'connecting', attempt=True)
         finally:
             with self.lock:
@@ -820,6 +842,7 @@ class Feed:
             self._verify_now.set()
             last_ping = last_message = self.now_us()
             baseline_deadline = time.monotonic() + 8
+            yield_at = time.monotonic() + .005
             try:
                 while self.now_us() < market["endUs"] and not self.stop_event.is_set() and self.market is market:
                     if subscription != self.book_generation:
@@ -832,7 +855,14 @@ class Feed:
                             if await self._standby_until_needed(ws, market, reason):
                                 return
                     try:
-                        data = await asyncio.wait_for(ws.recv(), timeout=1)
+                        # recv may finish synchronously while buffered. Bound each burst
+                        # without dropping deltas or starving REST, clocks and other feeds.
+                        if time.monotonic() >= yield_at:
+                            await asyncio.sleep(0)
+                            yield_at = time.monotonic() + .005
+                        async with asyncio.timeout(1):
+                            data = await ws.recv()
+                        started = time.monotonic_ns()
                         if subscription != self.book_generation:
                             return 'resubscribe'
                         self.traffic.add('polymarket', 0)
@@ -840,7 +870,9 @@ class Feed:
                         self._health("polymarket_book", "connected", success=True, lastMessageUs=last_message,
                                      **(dict(lastPongUs=last_message) if data == "PONG" else {}))
                         if data not in ("PONG", "PING") and generation == self.time_basis.generation:
-                            self.book_event(json.loads(data))
+                            self.book_event(json.loads(data), last_message)
+                            with self.lock:
+                                self.quality.processed((time.monotonic_ns() - started) // 1000)
                     except asyncio.TimeoutError:
                         if subscription != self.book_generation:
                             return 'resubscribe'
@@ -982,10 +1014,7 @@ class Feed:
 
     async def _settlements(self):
         self._phase("polymarket_settlement", "settlement_query")
-        state = self.store.read()
-        held = {
-            p["market"]["marketId"]: p["market"] for p in state["positions"].values() if p["status"] == "OPEN"
-        }
+        held = await asyncio.to_thread(self.store.open_markets)
         checked = False
         for market in held.values():
             if self.now_us() < market["endUs"]:
@@ -1000,16 +1029,31 @@ class Feed:
         self._health("polymarket_settlement", "ready" if checked else "idle", success=checked, phase="waiting")
         await asyncio.sleep(5)
 
+    def _book_sources(self, now, clock):
+        active = (self.market and self.market['startUs'] <= now < self.market['endUs']
+                  and not self._awaiting_stream and clock['status'] == 'synced')
+        sources = {}
+        for side in ('UP', 'DOWN'):
+            book = self.books.get(side)
+            if active and book:
+                chosen = decision_book(dict(book, clockUncertaintyUs=clock['uncertaintyUs']))
+                if fresh(chosen, now):
+                    sources[side] = chosen['freshnessSource']
+        return sources
+
     def _valid_books(self, now, clock):
-        in_market = self.market and self.market['startUs'] <= now < self.market['endUs']
-        return {side: bool(in_market and not self._awaiting_stream and clock['status'] == 'synced' and self.books.get(side)
-                           and fresh(decision_book(dict(self.books[side], clockUncertaintyUs=clock['uncertaintyUs'])), now))
-                for side in ('UP', 'DOWN')}
+        sources = self._book_sources(now, clock)
+        return {side: side in sources for side in ('UP', 'DOWN')}
 
     def _sample_books(self):
         now = self.now_us()
         clock = self.time_basis.view(self.clock, at_us=now)
-        valid = self._valid_books(now, clock)
+        sources = self._book_sources(now, clock)
+        valid = {side: side in sources for side in ('UP', 'DOWN')}
+        self.recovery.sample_validity(valid)
+        rest = 'clob_rest_snapshot' in sources.values()
+        standby = self.health.get('polymarket_book', {}).get('status') == 'standby'
+        self.quality.sample(all(valid.values()), rest, standby)
         self.stream_health.sample(all(valid.values()))
         self.stream_retry.sample(all(valid.values()), time.monotonic())
         for side, minute in self.minutes.items():
@@ -1035,7 +1079,7 @@ class Feed:
         # Never acquire Store's lock while holding Feed's lock: the engine takes
         # those locks in the opposite order. These events contain no ledger data.
         if events:
-            with self.store.transaction():
+            with self.store.write_batch():
                 for event in events:
                     kind = "PUBLIC_FEED_RECOVERY_STARTED" if event["result"] == "rebuilding" else "PUBLIC_FEED_RECOVERY_RESULT"
                     self.store.event(kind, at_us=event.get("finishedUs", event["requestedUs"]),
@@ -1046,6 +1090,8 @@ class Feed:
         # If the previous attempt never verified, retain full-client escalation.
         local = (reason == 'stream_lag' and self._stream_generation == self.book_generation
                  and not self.recovery.active and self.market is not None)
+        if reason == 'stream_lag':
+            self.quality.rotations += 1
         self.recovery.begin('automatic', reason, self.now_us(), scope='book' if local else 'public')
         if local:
             self._awaiting_stream = {'UP', 'DOWN'}
@@ -1062,7 +1108,11 @@ class Feed:
                 if (self.recovery.active and self.recovery.active["result"] == "verifying"
                         and self._recovery_evidence_ready()):
                     self.recovery.recovered(self.now_us())
-                reason = self.recovery.due(self._sample_books())
+                unavailable = self._sample_books()
+                local_ready = (self._stream_generation == self.book_generation and not self._awaiting_stream
+                               and self.health.get('polymarket_book', {}).get('status') == 'connected'
+                               and self.market and self.market['endUs'] - self.now_us() > 8_000_000)
+                reason = self.recovery.due(unavailable, local_only_ready=local_ready)
                 if reason:
                     self._begin_recovery(reason)
             self._flush_recovery_events()

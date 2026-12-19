@@ -10,9 +10,12 @@ from copy import deepcopy
 from math import ceil
 import time
 
-VERSION = 3
+VERSION = 4
 LAG_US = 3_000_000
 LAG_SECONDS = 10
+SEVERE_US = 6_000_000
+SEVERE_SECONDS = 5
+SEVERE_DELTAS = 12
 MAX_GAP_SECONDS = 3
 MIN_DELTAS = 6
 FAILURE_SECONDS = 60
@@ -62,11 +65,28 @@ class PublicRecovery:
         now = self.monotonic()
         streak = self.lag.get(side)
         if not streak or now - streak['last'] > MAX_GAP_SECONDS:
-            self.lag[side] = dict(since=now, last=now, source=source, count=1)
+            self.lag[side] = streak = dict(since=now, last=now, source=source, count=1)
         elif source > streak['source']:
             streak.update(last=now, source=source, count=streak['count'] + 1)
+        else:
+            return
+        if delay_us > SEVERE_US:
+            streak.setdefault('severeSince', now)
+            streak['severeCount'] = streak.get('severeCount', 0) + 1
+        else:
+            streak.pop('severeSince', None)
+            streak.pop('severeCount', None)
 
-    def due(self, unavailable=()):
+    def sample_validity(self, valid):
+        now = self.monotonic()
+        for side, streak in self.lag.items():
+            if valid.get(side) or now - streak.get('lastSample', now) > 2:
+                streak.pop('unavailableSince', None)
+            streak['lastSample'] = now
+            if not valid.get(side):
+                streak.setdefault('unavailableSince', now)
+
+    def due(self, unavailable=(), *, local_only_ready=False):
         now = self.monotonic()
         if self.last_rebuild is not None and now - self.last_rebuild < COOLDOWN_SECONDS:
             return None
@@ -75,8 +95,15 @@ class PublicRecovery:
                 return name + "_transport"
         for side in unavailable:
             value = self.lag.get(side)
-            if (value and now - value['last'] <= MAX_GAP_SECONDS and value['count'] >= MIN_DELTAS
-                    and value['last'] - value['since'] >= LAG_SECONDS):
+            if not value or now - value['last'] > MAX_GAP_SECONDS:
+                continue
+            # The fast path may only rotate an established subscription, never
+            # escalate to a full reset or interrupt an effective REST fallback.
+            if (local_only_ready and not self.active and value.get('severeCount', 0) >= SEVERE_DELTAS
+                    and value['last'] - value['severeSince'] >= SEVERE_SECONDS
+                    and now - value.get('unavailableSince', now) >= SEVERE_SECONDS):
+                return 'stream_lag'
+            if value['count'] >= MIN_DELTAS and value['last'] - value['since'] >= LAG_SECONDS:
                 return 'stream_lag'
         return None
 

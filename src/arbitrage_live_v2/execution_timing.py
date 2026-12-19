@@ -10,6 +10,7 @@ VERSION = 1
 PAIRS = {
     "recognitionToQueueUs": ("identified", "queued"),
     "queueUs": ("queued", "workerStarted"),
+    "signReviewUs": ("workerStarted", "prepareStarted"),
     "prepareUs": ("prepareStarted", "prepared"),
     "finalReviewUs": ("reviewStarted", "reviewed"),
     "recognitionToSendUs": ("identified", "transportStarted"),

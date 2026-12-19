@@ -281,3 +281,21 @@ def test_real_pinned_sdk_uses_prewarmed_parameters_without_request_during_sign(m
         assert 'signature' not in signed
     finally:
         t.close()
+
+
+def test_feed_change_while_loading_final_transaction_blocks_post(env, monkeypatch):
+    activate(env, live=True)
+    read = env.store.read
+
+    def load(**kwargs):
+        state = read(**kwargs)
+        if env.transport.prepares and not env.transport.posts:
+            env.feed.value['books']['UP']['asks'] = [['.51', '10000']]
+        return state
+
+    monkeypatch.setattr(env.store, 'read', load)
+    env.engine.tick(now=NOW)
+    drain(env.engine)
+    assert env.transport.prepares == 1 and not env.transport.posts
+    assert any(e['type'] == 'SEND_GATE_REJECTED' for e in env.store.events())
+    env.store.verify_events()

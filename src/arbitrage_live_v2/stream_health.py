@@ -82,7 +82,7 @@ class SignalBlocks:
     """Count live decision seconds, deduplicate rounds, exclude manual orders."""
     def __init__(self, monotonic=time.monotonic):
         self.now = monotonic
-        self.rows = deque(maxlen=WINDOW * 2)
+        self.rows = deque(maxlen=3600 * 2 + 2)
         self.lock = Lock()
 
     def record(self, instance, market, at_us, *, sent=False):
@@ -94,11 +94,13 @@ class SignalBlocks:
             if not self.rows or self.rows[-1][1:] != row:
                 self.rows.append((self.now(), *row))
 
-    def snapshot(self):
+    def snapshot(self, seconds=WINDOW):
         with self.lock:
-            cutoff = self.now() - WINDOW
+            now = self.now()
+            cutoff = now - 3600
             while self.rows and self.rows[0][0] <= cutoff:
                 self.rows.popleft()
-            blocked = {(key, sec) for _, key, sec, sent in self.rows if not sent}
-            submitted = {key for _, key, _, sent in self.rows if sent}
-            return dict(blockedSeconds=len(blocked), unsentRounds=len({k for k, _ in blocked} - submitted))
+            rows = [r for r in self.rows if r[0] > now - seconds]
+        blocked = {(key, sec) for _, key, sec, sent in rows if not sent}
+        submitted = {key for _, key, _, sent in rows if sent}
+        return dict(blockedSeconds=len(blocked), unsentRounds=len({k for k, _ in blocked} - submitted))

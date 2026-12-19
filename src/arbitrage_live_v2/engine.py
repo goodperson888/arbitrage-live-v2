@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from decimal import Decimal as D
 from uuid import uuid4
 
-from . import runtime_errors, book_savings
+from . import runtime_errors, book_savings, decision_trace
 from . import __version__, accounting, capital, risk, order_rules, readiness, liquidity_guard, execution_retry, entry_status, live_control, entry_audit, clock_recovery
 from .audit import ACCOUNT_FIELDS, decision_evidence, decision_id, evidence_copy, link, snapshot_evidence
 from .common import Rejected, canonical, dec, digest, now_us, safe_error
@@ -773,6 +773,14 @@ class Engine:
             def quote(levels, budget, cap):
                 return quote_budget(levels, budget, cap, rate=fee["rate"], exponent=fee["exponent"])
 
+            probe_result = None
+
+            def probe_quote(levels, budget, cap):
+                nonlocal probe_result
+                result = quote(levels, budget, cap)
+                probe_result = bool(result)
+                return result
+
             if (
                 market
                 and healthy
@@ -787,14 +795,14 @@ class Engine:
                     now,
                     state["trail"],
                     state["probes"],
-                    quote_budget=quote,
+                    quote_budget=probe_quote,
                 )
                 if result:
                     self.store.event("PROBE_SEEN", at_us=now, instanceId=inst["id"], **result)
             if suspended:
                 inst['reason'] = (self.clock_hold.reason if self.clock_hold else
                                   '校时复核通过，等待新机会' if self.live_enabled else '已停止实盘，请查看启停记录')
-                self._record_decision(state, inst, snap, now, suspended=True)
+                self._record_decision(state, inst, snap, now, suspended=True, probe_result=probe_result)
                 return
             live = self.live_enabled
             account = inst["account"] if live else inst["observer"]
@@ -887,12 +895,14 @@ class Engine:
                     self.store.event("OBSERVED_INTENT", at_us=now, instanceId=inst["id"], intent=pending,
                                      **link(pending))
                     inst["reason"] = "观察到入场机会；真实下单未开启"
-            self._record_decision(state, inst, snap, now, live=live)
+            trace = self._record_decision(state, inst, snap, now, live=live, events=events,
+                                          retry=retry_handled, probe_result=probe_result)
             self.store.observe(
                 now,
                 dict(
                     instanceId=inst["id"],
                     market=market,
+                    decisionTrace=trace,
                     books=snap["books"],
                     feed=snap["feed"],
                     data=snap["data"],
@@ -1152,8 +1162,8 @@ class Engine:
                          executionTiming=deepcopy(order["executionTiming"]), **link(order))
 
     def _submit(self, key):
-        snap, now = self.feed.snapshot(), self.clock()
         with self.lock, self.store.transaction() as state:
+            snap, now = self.feed.snapshot(), self.clock()
             order = state["orders"][key]
             if order["status"] != "INTENT":
                 return
@@ -1176,8 +1186,8 @@ class Engine:
             return
         self.timings.mark(key, "prepared")
         self.timings.mark(key, "reviewStarted")
-        snap, now = self.feed.snapshot(), self.clock()
         with self.lock, self.store.transaction() as state:
+            snap, now = self.feed.snapshot(), self.clock()
             order = state["orders"][key]
             if order["status"] != "INTENT":
                 if hasattr(type(self.transport), "discard"):
@@ -1683,7 +1693,8 @@ class Engine:
             # Missing diagnostic seconds are unknown. Never change an execution decision.
             return
 
-    def _record_decision(self, state, inst, snap, now, *, live=None, suspended=False):
+    def _record_decision(self, state, inst, snap, now, *, live=None, suspended=False, events=(),
+                         retry=False, probe_result=None):
         inst["lastDecision"] = dict(atUs=now, reason=inst["reason"], session=self.session,
                                     mode="live" if (self.live_enabled if live is None else live) else "observe",
                                     marketId=(snap.get("market") or {}).get("marketId"))
@@ -1713,10 +1724,25 @@ class Engine:
         self._sample_availability(now, snap, inst['config'], mode == 'live', available)
         if suspended:
             evidence['recoveryStage'] = self.clock_hold.stage if self.clock_hold else 'resumed' if self.live_enabled else 'checks'
-        key = (evidence.get('side'), evidence.get('dataBlocks'), evidence.get('recoveryStage'))
+        trace = None
+        if evidence['code'] != 'unavailable':
+            try:
+                trace = decision_trace.capture(self.core.runtime, state, inst, bundle, snap, now,
+                                               evidence, view, events, suspended, retry)
+                if probe_result is not None:
+                    trace['probeQuotePassed'] = probe_result
+                evidence['decisionTrace'] = trace
+            except Exception as exc:
+                runtime_errors.capture(self.store, 'diagnostics', exc)
+        book = (trace or {}).get('book', {})
+        # Do not log every price change or WS/REST switch. Keep material changes
+        # during an active opportunity and retain exact per-tick detail in observations.
+        phase = ((trace or {}).get('stage'), book.get('state'), probe_result) if evidence['code'] in (
+            'probe', 'book', 'depth') or probe_result is not None else None
+        key = (evidence.get('side'), evidence.get('dataBlocks'), evidence.get('recoveryStage'), phase)
         write, repeat = entry_audit.due(inst, snap, now, mode, self.session, key)
         if not write:
-            return
+            return trace
         if evidence.get('side') or evidence['code'] in ('book', 'clock', 'fee') or suspended:
             try:
                 evidence['networkEvidence'] = incident.capture(snap, now, inst['config'])
@@ -1724,9 +1750,12 @@ class Engine:
                 runtime_errors.capture(self.store, 'diagnostics', exc)
         self.store.event("ENTRY_CHECK", at_us=now, instanceId=inst["id"],
                          configHash=inst.get("configHash"), **evidence, **repeat)
+        return trace
 
     def stream_stats(self):
         stats = self.feed.stream_stats() if hasattr(type(self.feed), 'stream_stats') else {}
+        for window in stats.get('windows', ()):
+            window.update(self.signal_blocks.snapshot(window['windowSeconds']))
         return dict(stats, **self.signal_blocks.snapshot())
 
     def state(self):

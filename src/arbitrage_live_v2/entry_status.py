@@ -138,6 +138,7 @@ def _facts(result, spec, features):
             result["facts"].append(dict(label=label, value=value))
 
     row = features.get("indicator") or {}
+    result["indicatorEndUs"] = row.get("barEndUs")
     add("模式", spec["mode"])
     add("已收盘指标周期（分钟）", row.get("timeframe"))
     add("ATR", row.get("atr"))

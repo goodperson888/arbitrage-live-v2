@@ -122,7 +122,7 @@ def test_bounded_history_and_diagnostic_allowlist(env):
     raw["failures"] = [dict(channel="SYNTHETIC_SECRET", consecutiveFailures=8)]
     env.feed.value["feed"]["publicRecovery"] = raw
     value = report(env.engine)["publicRecovery"]
-    assert value == public_view(raw) and value["version"] == 3
+    assert value == public_view(raw) and value["version"] == 4
     assert all(item['scope'] == 'public' for item in value['recent'])
     assert value["recent"][-1]["reason"] == "UP完整盘口请求持续连接失败"
     assert "SYNTHETIC_SECRET" not in json.dumps(value)

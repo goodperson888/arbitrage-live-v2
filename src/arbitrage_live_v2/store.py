@@ -161,13 +161,26 @@ class Store:
             (kind, key, self._encode(value), value.get("status", ""), at, owner),
         )
 
-    def read(self):
+    def read(self, *, _original=None):
         """Working set: all unresolved exposure plus recent history. Full history stays indexed."""
+        def entity(kind, key, body):
+            # Current compressed rows were encoded with canonical(). Keep the already
+            # decompressed bytes for change detection. Legacy JSON may have whitespace.
+            if isinstance(body, bytes) and body[:1] == b'Z':
+                raw = zlib.decompress(body[1:])
+                value = json.loads(raw)
+            else:
+                value = json.loads(body)
+                raw = canonical(value) if _original is not None else None
+            if _original is not None:
+                _original[kind][key] = raw
+            return value
+
         with self.lock:
             state = self._decode(self.db.execute("SELECT body FROM state WHERE id=1").fetchone()[0])
             for kind in ("bundles", "instances"):
                 state[kind] = {
-                    key: self._decode(body)
+                    key: entity(kind, key, body)
                     for key, body in self.db.execute("SELECT id,body FROM entities WHERE kind=?", (kind,))
                 }
             for kind, statuses in (("orders", OPEN_ORDERS), ("positions", ("OPEN",))):
@@ -177,8 +190,8 @@ class Store:
                     "(SELECT id FROM entities WHERE kind=? ORDER BY rowid DESC LIMIT 100)) ORDER BY rowid",
                     (kind, *statuses, kind),
                 )
-                state[kind] = {key: self._decode(body) for key, body in rows}
-            state["cycles"] = {key: self._decode(body) for key, body in self.db.execute(
+                state[kind] = {key: entity(kind, key, body) for key, body in rows}
+            state["cycles"] = {key: entity('cycles', key, body) for key, body in self.db.execute(
                 "SELECT id,body FROM entities WHERE kind='cycles' ORDER BY rowid DESC LIMIT 100")}
             # OPEN positions may belong to older terminal orders. Keep their order evidence.
             for position in state["positions"].values():
@@ -186,37 +199,56 @@ class Store:
                     row = self.db.execute("SELECT body FROM entities WHERE kind='orders' AND id=?",
                                           (position["orderId"],)).fetchone()
                     if row:
-                        state["orders"][position["orderId"]] = self._decode(row[0])
+                        state["orders"][position["orderId"]] = entity('orders', position['orderId'], row[0])
             keys = list(state["orders"])
             state["fills"] = {}
             if keys:
                 placeholders = ",".join("?" for _ in keys)
                 state["fills"] = {
-                    key: self._decode(body)
+                    key: entity('fills', key, body)
                     for key, body in self.db.execute(
                         f"SELECT id,body FROM entities WHERE kind='fills' AND owner IN ({placeholders})", keys
                     )
                 }
             return state
 
+    def open_markets(self):
+        """The public settlement worker needs no order or fill history."""
+        with self.lock:
+            markets = [self._decode(body)['market'] for body, in self.db.execute(
+                "SELECT body FROM entities WHERE kind='positions' AND status='OPEN'")]
+        return {market['marketId']: market for market in markets}
+
+    @contextmanager
+    def write_batch(self):
+        """Serialized durable writes, including feed-only events without a ledger read."""
+        with self.lock:
+            self.db.execute('BEGIN IMMEDIATE')
+            try:
+                yield
+                self.db.execute('COMMIT')
+            except BaseException:
+                self.db.execute('ROLLBACK')
+                raise
+
+    def save_features(self, saved):
+        with self.write_batch():
+            meta = self._decode(self.db.execute('SELECT body FROM state WHERE id=1').fetchone()[0])
+            meta['features'] = saved
+            self.db.execute('UPDATE state SET body=? WHERE id=1', (self._encode(meta),))
+
     @contextmanager
     def transaction(self):
-        with self.lock:
-            self.db.execute("BEGIN IMMEDIATE")
-            try:
-                state = self.read()
-                previous = {kind: {k: canonical(v) for k, v in state[kind].items()} for kind in ENTITY_KINDS}
-                yield state
-                for kind in ENTITY_KINDS:
-                    for key, value in state[kind].items():
-                        if previous[kind].get(key) != canonical(value):
-                            self._write_entity(kind, key, value)
-                metadata = {k: v for k, v in state.items() if k not in ENTITY_KINDS}
-                self.db.execute("UPDATE state SET body=? WHERE id=1", (self._encode(metadata),))
-                self.db.execute("COMMIT")
-            except BaseException:
-                self.db.execute("ROLLBACK")
-                raise
+        with self.write_batch():
+            previous = {kind: {} for kind in ENTITY_KINDS}
+            state = self.read(_original=previous)
+            yield state
+            for kind in ENTITY_KINDS:
+                for key, value in state[kind].items():
+                    if previous[kind].get(key) != canonical(value):
+                        self._write_entity(kind, key, value)
+            metadata = {k: v for k, v in state.items() if k not in ENTITY_KINDS}
+            self.db.execute('UPDATE state SET body=? WHERE id=1', (self._encode(metadata),))
 
     def history(self, kind, cursor=None, limit=100):
         if kind not in {"orders", "positions", "fills", "instances", "cycles"}:
@@ -289,8 +321,10 @@ class Store:
 
     def observe(self, at, snapshot):
         # Bounded audit samples; full opportunity evidence belongs to transition events.
-        for book in snapshot.get("books", {}).values():
-            book["asks"] = book["asks"][:20]
+        snapshot = dict(snapshot, books={
+            side: dict(book, asks=book["asks"][:20], totalAskLevels=len(book["asks"]))
+            for side, book in snapshot.get("books", {}).items()
+        })
         body = zlib.compress(canonical(snapshot), level=3)
         self.db.execute("INSERT OR IGNORE INTO observations VALUES(?,?)", (at, body))
         # Compressed one-second snapshots for 24h; money and transition events are never pruned.
