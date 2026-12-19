@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import re
 import threading
@@ -303,7 +304,7 @@ class VenueTransport:
         from polymarket.errors import RequestRejectedError
 
         def uncertain(info):
-            if info['reason'] in ('http_400', 'structured', 'fok_with_id'):
+            if info['reason'] in ('http_400', 'structured', 'fok_with_id', fok_receipt.POST_CODE):
                 info = fok_receipt.public(dict(info, reason='mismatch'))
             prefix = 'FOK 未整单成交提示，' if info.get('fokMessage') else ''
             detail = '，SDK 提示 ' + info['sdkMessage'] if info.get('sdkMessage') else ''
@@ -322,6 +323,22 @@ class VenueTransport:
                                             sdk_message=str(exc) if rejected_http else None,
                                             sdk_status=exc.status if rejected_http else None)
                 if isinstance(exc, RequestRejectedError):
+                    # The SDK also recognizes the code alone; require the full single
+                    # HTTP rejection with no identifiers, fills or extra fields.
+                    if (info['reason'] == fok_receipt.POST_CODE and exc.status == 503
+                            and exc.code == fok_receipt.POST_CODE and exc.restriction == 'post_only'
+                            and str(exc) == fok_receipt.POST_ONLY and fok_receipt.eligible(signed, order)
+                            and not order.get('pendingSettlementIds')
+                            and not dec(order['confirmedCost']) and not dec(order['confirmedQuantity'])):
+                        delay = exc.retry_after  # SDK prefers Retry-After over the JSON field.
+                        if delay is not None and not 0 <= delay <= 86400:
+                            uncertain(info)
+                        seconds = max(1, info['body'].get('retry_after_seconds', 0),
+                                      math.ceil(delay) if delay is not None else 120)
+                        return dict(rejected=True, code=fok_receipt.POST_CODE, receipt=info,
+                                    message=fok_receipt.POST_ONLY,
+                                    rejectionEvidence=dict(source='venue_http_503_post_only', httpStatus=503,
+                                                           waitSeconds=seconds))
                     if (exc.status == 400 and exc.code in (None, *fok_receipt.CODES) and exc.restriction is None
                             and str(exc) == fok_receipt.MESSAGE and info['reason'] in ('http_400', 'fok_with_id')
                             and fok_receipt.eligible(signed, order)):
@@ -336,7 +353,7 @@ class VenueTransport:
                 uncertain(info)
         if not result.ok:
             info = fok_receipt.evidence(seen, sdk_message=getattr(result, 'message', ''))
-            if result.code == 'unknown' or getattr(result, 'order_id', None) or getattr(result, 'trade_ids', ()):
+            if result.code in ('unknown', fok_receipt.POST_CODE) or getattr(result, 'order_id', None) or getattr(result, 'trade_ids', ()):
                 uncertain(info)
             if result.code == 'fok_not_filled':
                 if info['reason'] != 'structured' or not fok_receipt.eligible(signed, order):

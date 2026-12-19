@@ -7,6 +7,7 @@ exchange fill guarantee. This module performs no network, signing or mutation.
 from __future__ import annotations
 
 from . import fee_review, risk
+from .core import entry_time
 from .pricing import fresh
 
 VERSION = 2
@@ -135,7 +136,12 @@ def checks(state, inst, snap, now, *, budget, context, order_id=None):
     result[-1]["directions"] = preview
     if order_id and market:
         spec = bundle["strategy"]["definition"]
-        within = spec["minRemaining"] <= (market["endUs"] - now) / 1_000_000 <= spec["maxRemaining"]
+        within = entry_time(spec, market, now)
+        if spec['mode'] == 't121' and not order.get('manualTest'):
+            window = account.get('window')
+            within = bool(within and window and window['side'] == order['side'] and
+                          window['targetStartUs'] <= now < window['expiresUs'] and
+                          account.get('lastAttempt') == market['marketId'])
         add("entry", "发送时入场窗口", within,
             "发送时仍在原策略入场窗口" if within else "发送前已超出原策略入场时间范围",
             "等待下一次策略机会，不追补已过期意图")
@@ -160,8 +166,9 @@ def summary(items, state, inst, snap, now, *, live_enabled):
             waits.append("等待原策略规定的资金释放时间")
         market = snap.get("market")
         spec = state["bundles"][inst["contentHash"]]["strategy"]["definition"]
-        if market and not spec["minRemaining"] <= (market["endUs"] - now) / 1_000_000 <= spec["maxRemaining"]:
-            waits.append(f"等待本场剩余{spec['maxRemaining']}–{spec['minRemaining']}秒入场窗口")
+        if market and not entry_time(spec, market, now):
+            waits.append('T121 末60秒不入场，等待下一场' if spec['mode'] == 't121' else
+                         f"等待本场剩余{spec['maxRemaining']}–{spec['minRemaining']}秒入场窗口")
     code = "blocked" if blocked else "live_waiting" if live_enabled else "observe_ready"
     return dict(version=VERSION, status=code, checks=items, blockingCount=len(blocked),
                 blockers=blocked, entryBlockers=entry_blocked, entryBlockingCount=len(entry_blocked),
@@ -173,7 +180,8 @@ def summary(items, state, inst, snap, now, *, live_enabled):
                 detail=(f"当前{len(blocked)}项未通过，先处理：{blocked[0]['label']}。{blocked[0]['action']}。"
                         "具体原因见实盘准备检查。") if blocked else
                 (("实盘已开启；" if live_enabled else "基础条件通过，可明确开启实盘；") +
-                 "当前份额、精度或深度尚不满足，实际下单仍会拦截。"
+                 (entry_blocked[0]['message'] if entry_blocked[0]['id'] == 'post_only' else
+                  "当前份额、精度或深度尚不满足，实际下单仍会拦截。")
                  if entry_blocked else "仅核对当前档新增订单，完整资金安排另见资金计划；通过检查不代表出现入场信号或保证成交。"),
                 waits=waits, signalReason=inst.get("reason", "等待策略判断") if inst else "请先激活策略",
                 meaning="检查使用当前快照，签名前和发送前重新核验；绿色状态不是收益、资金到账或成交保证。")

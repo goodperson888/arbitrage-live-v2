@@ -58,7 +58,7 @@ def archive_release(folder, output):
     return checksum
 
 
-def smoke_test(executable, descriptor):
+def smoke_test(executable, descriptor, runtimes):
     # No account material is passed to the build check, even on a developer machine.
     environ = {k: v for k, v in os.environ.items() if not k.startswith("ARB_V2_")}
     environ["PYTHONUTF8"] = "1"
@@ -73,7 +73,7 @@ def smoke_test(executable, descriptor):
         check=True,
     )
     health = json.loads(check.stdout)
-    if health["runtime"] != descriptor or not health["offline"]:
+    if health["runtime"] != descriptor or health.get('runtimes') != runtimes or not health["offline"]:
         raise RuntimeError("Frozen distribution core mismatch")
     if health.get("bookFreshnessPolicyVersion") != POLICY_VERSION:
         raise RuntimeError("Frozen distribution is missing the current book evidence policy")
@@ -340,6 +340,7 @@ def build():
             platform="windows-x64",
             commit=os.environ.get("GITHUB_SHA"),
             runtime=core.descriptor,
+            runtimes=core.descriptors,
             verification={},
             contents={
                 str(p.relative_to(app)).replace("\\", "/"): hashlib.sha256(p.read_bytes()).hexdigest()
@@ -348,7 +349,7 @@ def build():
             },
         )
         (app / "manifest.json").write_bytes(canonical(manifest))
-        verification = smoke_test(app / "ArbitrageLiveV2.exe", core.descriptor)
+        verification = smoke_test(app / "ArbitrageLiveV2.exe", core.descriptor, core.descriptors)
         verification.update(smoke_sdk_overlay(app))
         core.require()
         manifest["verification"] = verification

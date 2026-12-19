@@ -10,6 +10,7 @@ from .pricing import fresh
 VERSION = 1
 INTERVAL_US = 60_000_000
 LABELS = {
+    'post_only': '平台暂时只允许挂单和撤单，等待限制结束后重新判断',
     'minimum': '本地最低份额校验未通过',
     'market_buy_minimum': '平台明确拒绝：费前买入本金低于最低金额',
     'stopped': '策略账户已停止，查看轮次与风控记录',
@@ -62,22 +63,23 @@ VIEWS = {'entry': ENTRY_KINDS, 'feed': FEED_KINDS, 'wallet': WALLET_KINDS}
 def code(reason):
     reason = str(reason)
     for fragments, key in (
-        (('分钟线不连续',), 'candles'),
+        (('平台暂时只允许挂单和撤单',), 'post_only'),
+        (('分钟线不连续', '等待连续105根'), 'candles'),
         (('平台明确拒绝：费前买入本金低于最低金额',), 'market_buy_minimum'),
         (('11档失败', '账户已停止', '账户停止'), 'stopped'),
         (('小于CLOB最小',), 'minimum'),
-        (('深度不足', '盘口占用', '盘口余量'), 'depth'),
+        (('深度不足', '盘口占用', '盘口余量', '足够当前档完整预算'), 'depth'),
         (('tick', '精度', '取整', '签名金额'), 'precision'),
         (('首个可成交机会已过去',), 'probe_expired'),
         (('EMA拒绝',), 'ema'),
         (('首个1U',), 'probe'),
-        (('本场该方向已提交',), 'used'),
-        (('盘口陈旧', '等待新鲜盘口'), 'book'),
+        (('本场该方向已提交', '本场已提交'), 'used'),
+        (('盘口陈旧', '等待新鲜盘口', '盘口缺失或超过', '卖盘为空或卖一不低于'), 'book'),
         (('等待校时后的余额',), 'account_review'),
         (('校时', '时间基准'), 'clock'),
         (('费率',), 'fee'),
         (('等待市场',), 'market'),
-        (('等待剩余',), 'time'),
+        (('等待剩余', '已到末60秒'), 'time'),
         (('已有持仓',), 'position'),
         (('资金释放',), 'release'),
         (('观察到入场机会',), 'observed'),
@@ -153,7 +155,8 @@ def evidence(inst, view, budget, mode):
                 strategyChecks={item['id']: item['status'] for group in view.get('groups', [])
                                 if group.get('id') == 'strategy' for item in group['checks']},
                 metrics={fact['label']: fact['value'] for fact in view.get('facts', [])
-                         if fact['label'] in ('ATR', '共享核心距离分数', '距离阈值（取绝对值）')},
+                         if fact['label'] in ('ATR', '共享核心距离分数', '距离阈值（取绝对值）',
+                                              '连续量价分钟线 / 所需 105 根', '上根五分钟成交量（BTC）')},
                 preflight=[candidate(v) for v in view.get('candidates', [])],
                 preflightScope='candidate_snapshot_not_proof_of_signal_or_submission')
 
@@ -244,8 +247,12 @@ def public_report(store):
             status = raw.get('status')
             item['status'] = status if status in ('REJECTED', 'UNKNOWN', 'ACKNOWLEDGED') else 'UNKNOWN'
             rejection = raw.get('rejectionCode')
-            item['rejectionCode'] = rejection if rejection in ('market_buy_minimum', 'fok_not_filled') else 'other'
+            item['rejectionCode'] = rejection if rejection in ('market_buy_minimum', 'fok_not_filled', fok_receipt.POST_CODE) else 'other'
             proof = mapping(raw.get('rejectionEvidence'))
+            if rejection == fok_receipt.POST_CODE and item['status'] == 'REJECTED':
+                item.update(code=rejection, message=fok_receipt.POST_LABEL, httpStatus=503)
+                if type(proof.get('waitSeconds')) is int:
+                    item['waitSeconds'] = proof['waitSeconds']
             if rejection == 'fok_not_filled' and item['status'] == 'REJECTED':
                 item.update(code=rejection, message='FOK 限价内无法整单成交，平台拒绝，零成交')
                 if proof.get('source') == 'venue_http_400_fok':

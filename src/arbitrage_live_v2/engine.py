@@ -11,7 +11,7 @@ from . import runtime_errors, book_savings, decision_trace
 from . import __version__, accounting, capital, risk, order_rules, readiness, liquidity_guard, execution_retry, entry_status, live_control, entry_audit, clock_recovery
 from .audit import ACCOUNT_FIELDS, decision_evidence, decision_id, evidence_copy, link, snapshot_evidence
 from .common import Rejected, canonical, dec, digest, now_us, safe_error
-from .core import run_config_hash
+from .core import entry_time, run_config_hash
 from .pricing import fresh, quote_budget
 from . import amounts, availability, incident
 from .account_health import AccountHealth, review_step
@@ -40,6 +40,7 @@ def new_account(instance_id, sizing, allocation):
         availableUs=0,
         window=None,
         seenTrigger=None,
+        lastAttempt=None,
         attempted=[],
         noFills=0,
         pnl="0",
@@ -220,7 +221,7 @@ class Engine:
             snap, now, result["plan"]["nextAmount"],
             self.core.runtime.price_cap(bundle["strategy"]["definition"]), inst["config"]["maxBookAgeUs"],
             inst["config"])
-        result["executionPolicy"] = liquidity_guard.policy(inst["config"])
+        result["executionPolicy"] = liquidity_guard.policy(inst["config"], bundle)
         return result
 
     def _amount_context(self, bundle, snap, now):
@@ -549,11 +550,20 @@ class Engine:
             data=data_status, preview=preview,
         )
         checks = readiness.checks(state, inst, snap, now, budget=risk_budget, context=context, order_id=order_id)
+        if wait := self._post_only_wait(state, now):
+            checks.insert(0, dict(id='post_only', label='平台暂限挂单', passed=False, entryOnly=True,
+                                  message=wait, action='等待限制结束，不补发旧单', target='orders'))
         hold = self.clock_hold
         if hold and not resuming:
             checks.insert(0, dict(id='clock_hold', label='校时恢复复核', passed=False, message=hold.reason,
                                   action='保持挂起，复核通过后自动继续。可随时手动暂停', target='settings'))
         return checks
+
+    @staticmethod
+    def _post_only_wait(state, now):
+        remaining = state.get('postOnlyUntilUs', 0) - now
+        if remaining > 0:
+            return f'平台暂时只允许挂单和撤单，约 {(remaining + 999999) // 1000000} 秒后重新检查新机会，不补发旧单'
 
     def _suspend_clock(self, state, sync, now, *, correction=False):
         generation = sync.get('generation', 0)
@@ -622,7 +632,19 @@ class Engine:
         self._cancel_retries(state, "数据连续性中断，原机会不重试")
         for inst in state["instances"].values():
             spec = state["bundles"][inst["contentHash"]]["strategy"]["definition"]
+            if spec['mode'] == 't121' and cause == 'feed_recovered':
+                # A stale book is a send veto, not a missing strategy tick or skipped market.
+                continue
             for a in (inst["account"], inst["observer"]):
+                if spec['mode'] == 't121':
+                    if a['pending']:
+                        # The venue may already have the order. The send gate
+                        # invalidates unsent intents; defer the reset until reconciliation.
+                        a.update(window=None, segmentResetPending=True, gapPending=True)
+                    else:
+                        self.core.t121.reset_gap(a, cancel_pending=lambda: None,
+                            finish_chain=lambda r, i=inst, acc=a: self._finish(state, i, acc, r, now))
+                    continue
                 if a["position"] or a["pending"]:
                     a["segmentResetPending"] = True
                     if spec["gapReset"]:
@@ -765,7 +787,8 @@ class Engine:
                 inst['reason'] = '已收盘分钟线不连续，等待自动补齐后复核指标'
                 self._record_decision(state, inst, snap, now, suspended=suspended)
                 return
-            if not fee or not 0 <= now - fee["atUs"] <= 30000000:
+            fee_ready = bool(fee and 0 <= now - fee["atUs"] <= 30000000)
+            if not fee_ready and spec['mode'] != 't121':
                 inst["reason"] = "等待市场真实费率"
                 self._record_decision(state, inst, snap, now, suspended=suspended)
                 return
@@ -784,7 +807,8 @@ class Engine:
             if (
                 market
                 and healthy
-                and spec["minRemaining"] <= (market["endUs"] - now) / 1000000 <= spec["maxRemaining"]
+                and spec['mode'] != 't121'
+                and entry_time(spec, market, now)
             ):
                 result = self.core.probe(
                     spec,
@@ -805,14 +829,25 @@ class Engine:
                 self._record_decision(state, inst, snap, now, suspended=True, probe_result=probe_result)
                 return
             live = self.live_enabled
+            if live and (wait := self._post_only_wait(state, now)):
+                # Keep feeds, settlement and the shared first-liquidity probe running.
+                # Do not consume a new entry or enqueue an intent during the hold.
+                inst['reason'] = wait
+                self._record_decision(state, inst, snap, now, probe_result=probe_result)
+                return
             account = inst["account"] if live else inst["observer"]
             attempted_before = len(account["attempted"])
 
             def runtime_quote(levels, budget, cap):
+                # T121 consumes the closed-bar signal even when the venue fee
+                # is unavailable. Never consume a submission or quote without it.
+                if not fee_ready:
+                    return None
                 # Contract: decide appends attempted ONLY after the immutable 1U
                 # probe, before its single actual-rung resize. Never distinguish
                 # these by value: the first actual rung can also equal 1U.
-                if amounts.mode(inst["config"]) == "total" or len(account["attempted"]) == attempted_before:
+                if amounts.mode(inst["config"]) == "total" or (
+                        spec['mode'] != 't121' and len(account["attempted"]) == attempted_before):
                     return quote(levels, budget, cap)
                 book = next((b for b in snap["books"].values() if b and b["asks"] is levels), {})
                 metadata = dict(fee, tickSize=book.get("tickSize") or fee["tickSize"])
@@ -864,6 +899,8 @@ class Engine:
                 base_amount=inst["config"]["baseAmount"] or bundle["sizing"]["baseAmount"],
                 order_delay_us=0 if live else 300000,
             )
+            if not fee_ready and account['window'] and not account['pending'] and not account['position']:
+                reason = '等待市场真实费率'
             inst["reason"] = reason
             if live and account["stopped"]:
                 self._disable_live("strategy_stopped", at_us=now)
@@ -905,7 +942,9 @@ class Engine:
                     decisionTrace=trace,
                     books=snap["books"],
                     feed=snap["feed"],
-                    data=snap["data"],
+                    # The lock-bearing shared candle buffer is kept in the feed;
+                    # persist its source bars once per checkpoint, not once per tick.
+                    data={k: v for k, v in snap['data'].items() if k != 't121'},
                     fee=fee,
                     reason=inst["reason"],
                     configHash=inst["configHash"],
@@ -946,7 +985,7 @@ class Engine:
             firstCreatedUs=pending.get("firstCreatedUs", now),
             decisionUs=pending["decisionUs"],
             features=deepcopy(pending.get("features", {})),
-            executionPolicy=liquidity_guard.policy(inst["config"]),
+            executionPolicy=liquidity_guard.policy(inst["config"], state['bundles'][inst['contentHash']]),
             liquidity=liquidity,
             cycleId=inst["account"]["cycleId"],
             riskVersion=capital.VERSION,
@@ -1113,7 +1152,7 @@ class Engine:
             issues.append("盘口订阅已更换，旧订单意图失效，等待新机会")
         if order.get("publicGeneration", 0) != snap["feed"].get("publicRecovery", {}).get("generation", 0):
             issues.append("公共连接已重建；旧订单意图失效，等待新行情与新机会")
-        if order.get("executionPolicy") != liquidity_guard.policy(inst["config"]):
+        if order.get("executionPolicy") != liquidity_guard.policy(inst["config"], state['bundles'][inst['contentHash']]):
             issues.append("执行规则或盘口占比配置已改变；旧意图不再发送")
         if order.get("amountMode", "total") != amounts.mode(inst["config"]):
             issues.append("本金/含费口径已改变；旧意图不再发送")
@@ -1264,8 +1303,15 @@ class Engine:
                           if code == "fok_not_filled" else code)
                 if code == "market_buy_minimum":
                     reason = "平台明确拒绝：费前买入本金低于最低金额；未成交、不推进档位，请审阅订单金额口径和总支出上限"
+                if code == fok_receipt.POST_CODE:
+                    seconds = result['rejectionEvidence']['waitSeconds']
+                    # Venue-wide, durable across strategy switches and restarts. Only
+                    # the deadline persists; live authorization remains session-only.
+                    state['postOnlyUntilUs'] = max(state.get('postOnlyUntilUs', 0), self.clock() + seconds * 1000000)
+                    self._cancel_retries(state, '平台暂限挂单，原机会不重试')
+                    reason = f'{fok_receipt.POST_LABEL}，不推进档位；等待 {seconds} 秒后只检查新机会'
                 message = rejection_message(result.get("message"))
-                if message:
+                if message and code != fok_receipt.POST_CODE:
                     reason += "；" + message
                 order.update(status="REJECTED", reserve="0", reason=reason, rejectionCode=code,
                              venueMessage=message, rejectionEvidence=result.get("rejectionEvidence"))
@@ -1277,9 +1323,14 @@ class Engine:
                 inst = state["instances"][order["instanceId"]]
                 if not order.get('manualTest'):
                     inst["reason"] = reason
-                if (not order.get('manualTest') and self.live_enabled and not self.clock_hold and state['active'] == inst['id']
+                if (code != fok_receipt.POST_CODE and not order.get('manualTest') and self.live_enabled
+                        and not self.clock_hold and state['active'] == inst['id']
                         and order['session'] == self.session and order.get('clockGeneration', 0) == (self._clock_generation or 0)):
-                    retry, stopped = execution_retry.schedule(order, inst, self.clock(), self.session)
+                    spec = state['bundles'][inst['contentHash']]['strategy']['definition']
+                    if spec['mode'] == 't121':
+                        retry, stopped = None, 'T121 每场仅尝试一次，零成交不升档' if code == 'fok_not_filled' else None
+                    else:
+                        retry, stopped = execution_retry.schedule(order, inst, self.clock(), self.session)
                     if retry:
                         inst["executionRetry"] = retry
                         retry_armed = True
@@ -1311,13 +1362,18 @@ class Engine:
                              reason=order.get("reason"),
                              comparisonEvidence=evidence_copy(order),
                              executionTiming=deepcopy(order["executionTiming"]), **link(order))
-        if retry_armed:
+        if retry_armed or order.get('rejectionCode') == fok_receipt.POST_CODE:
             self.enqueue("wallet")  # Fresh read required after every POST, including proven zero.
 
     def _clear_pending(self, state, order):
         account = state["instances"][order["instanceId"]]["account"]
         if account["pending"] and account["pending"].get("orderId") == order["id"]:
             account["pending"] = None
+            inst = state['instances'][order['instanceId']]
+            if (account.get('gapPending') and not account['position'] and
+                    state['bundles'][inst['contentHash']]['runtime']['family'] == 't121'):
+                self._finish(state, inst, account, 'gap', self.clock())
+                account.update(gapPending=False, segmentResetPending=False, segmentLossStreak=0)
 
     def reconcile(self, order_id, remote_id=None):
         current = self.store.read()["orders"].get(order_id)
@@ -1447,7 +1503,8 @@ class Engine:
                         or recovery.legacy_candidate(state, current) != candidate):
                     raise Rejected("复核期间账户或订单证据变化，保持原订单状态")
                 label = recovery.review_label(candidate)
-                reviewed_code = {'manual_v1': 'manual_v1_reviewed', 'fok_not_filled': 'legacy_fok_reviewed'}.get(
+                reviewed_code = {'manual_v1': 'manual_v1_reviewed', 'masked_503': 'legacy_503_reviewed',
+                                 'fok_not_filled': 'legacy_fok_reviewed'}.get(
                     candidate.get('kind'), 'legacy_market_buy_minimum_reviewed')
                 old_reason = current["reason"]
                 current.update(status="REJECTED", reserve="0", updatedUs=self.clock(),
@@ -1640,18 +1697,23 @@ class Engine:
                     a[maximum] = max(a[maximum], a[current])
                 if a["segmentResetPending"]:
                     a["segmentLossStreak"], a["segmentResetPending"] = 0, False
-                cap = not won and a["sizing"] == "martin11" and a["step"] == 10
-                if won:
-                    self._finish(state, inst, a, "win", now)
-                elif cap:
-                    self._finish(state, inst, a, "failure", now)
+                if state['bundles'][inst['contentHash']]['runtime']['family'] == 't121':
+                    result = self.core.t121.round_result(a['step'], won, a['gapPending'])
+                    if result['kind']:
+                        self._finish(state, inst, a, result['kind'], now)
+                    a['step'] = result['step']
+                    cap, clear_window = result['stop'], result['clearWindow']
+                else:
+                    cap = not won and a["sizing"] == "martin11" and a["step"] == 10
+                    clear_window = won or cap or a['gapPending']
+                    if clear_window:
+                        self._finish(state, inst, a, 'win' if won else 'failure' if cap else 'gap', now)
+                    elif a["sizing"] == "martin11":
+                        a["step"] += 1
+                if cap:
                     a.update(stopped=True, failureStopped=True, stopReason="11档失败，实例停止")
                     self._disable_live("martin_cap", at_us=now)
-                elif a["sizing"] == "martin11":
-                    a["step"] += 1
-                if a["gapPending"] and not won and not cap:
-                    self._finish(state, inst, a, "gap", now)
-                if won or cap or a["gapPending"]:
+                if clear_window:
                     a["window"] = None
                 a["gapPending"], a["position"] = False, None
                 a["availableUs"] = max(label["receivedUs"], position["market"]["endUs"] + 60000000)
@@ -1820,7 +1882,8 @@ class Engine:
             accountHealth=self.account_health.snapshot(),
             accountRecovery=recovery.account_view(state, credentials),
             execution=self.execution_status(state, snap.get("market")),
-            executionPolicy=liquidity_guard.policy(inst["config"] if inst else state["config"]),
+            executionPolicy=liquidity_guard.policy(inst['config'], state['bundles'][inst['contentHash']])
+                if inst else liquidity_guard.policy(state['config']),
             error=self.error,
             executionDiagnostics=(self.execution_diagnostics.observer.status() if self.execution_diagnostics
                                   else dict(status='error', error=self.diagnostic_error, complete=False)),

@@ -20,11 +20,11 @@ from arbitrage_live_v2.core import PortableCore  # noqa: E402
 def sync(source):
     core = PortableCore(source)
     core.require()
-    descriptor = core.descriptor
+    descriptors = core.descriptors
     target = ROOT / "src/arb_research/portable_strategy"
     target.mkdir(parents=True, exist_ok=True)
     (target.parent / "__init__.py").write_bytes(b'"""Minimal namespace for the portable strategy core."""\n')
-    for name in (*core.bundle.HASHED_RUNTIME_FILES, "README.md"):
+    for name in (*core.files, "README.md"):
         shutil.copyfile(core.directory / name, target / name)
     shutil.copyfile(
         core.directory.parents[2] / "docs/integration/strategy_bundle_v1.md",
@@ -39,7 +39,7 @@ def sync(source):
             "-c",
             "import json,sys;sys.path.insert(0,sys.argv[1]);"
             "from arbitrage_live_v2.core import PortableCore;"
-            "c=PortableCore();c.require();print(json.dumps(c.descriptor))",
+            "c=PortableCore();c.require();print(json.dumps(c.descriptors))",
             str(ROOT / "src"),
         ],
         check=True,
@@ -47,15 +47,16 @@ def sync(source):
         text=True,
         timeout=15,
     )
-    if json.loads(check.stdout) != descriptor or descriptor != core.bundle.runtime_descriptor():
+    core.require()
+    if json.loads(check.stdout) != descriptors:
         raise RuntimeError("Core changed during snapshot; do not commit this copy")
     provenance = dict(
         authority="arbitrage-research/src/arb_research/portable_strategy",
         usage="Build snapshot only; update with scripts/sync_core.py from the authoritative source",
-        runtime=descriptor,
+        runtime=core.descriptor, runtimes=descriptors,
         files={
             name: hashlib.sha256((target / name).read_bytes()).hexdigest()
-            for name in core.bundle.HASHED_RUNTIME_FILES
+            for name in core.files
         },
     )
     (ROOT / "core-snapshot.json").write_bytes(canonical(provenance))

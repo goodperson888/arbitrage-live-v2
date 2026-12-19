@@ -1,10 +1,24 @@
 """Closed-candle transport validation. Indicators belong to the shared core."""
+import math
+
 from .common import Rejected, dec
 
 MINUTE = 60_000_000
 GRACE_US = 2_000_000
 LABELS = {'repairing': '已收盘分钟线缺失，正在补齐', 'failed': '分钟线未补齐，等待自动重试',
           'repaired': '已按时间顺序补齐分钟线', 'reseeded': '长时间离线，已重新加载连续历史'}
+
+
+def with_volume(bar, value):
+    """Base asset BTC volume only. Missing volume must not invalidate price-only strategies."""
+    if type(value) in (str, int, float):
+        try:
+            volume = float(value)
+        except (ValueError, OverflowError):
+            return bar
+        if math.isfinite(volume) and 0 < volume <= 21_000_000:
+            bar['volume'] = volume
+    return bar
 
 
 def parse(rows, tf, boundary, received, validate, *, start=None):
@@ -24,6 +38,8 @@ def parse(rows, tf, boundary, received, validate, *, start=None):
             continue
         bar = dict(openUs=stamp, endUs=end, open=float(row[1]), high=float(row[2]),
                    low=float(row[3]), close=float(row[4]))
+        if tf == 1 and len(row) > 5:
+            with_volume(bar, row[5])
         validate(tf, bar, received)
         if closed and stamp != closed[-1]['endUs']:
             raise Rejected('历史K线重复、乱序或缺失')

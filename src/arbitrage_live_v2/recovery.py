@@ -122,6 +122,19 @@ def _redacted_fok_v2(order):
             and not order.get('pendingSettlementIds') and not order.get('rejectionReference'))
 
 
+def _redacted_503_v3(order):
+    # This lossy signature can only nominate the incident for operator review.
+    # It cannot establish the original error code, nor prove zero execution.
+    label = fok_receipt.LABELS['unsupported']
+    return (order.get('receiptPolicyVersion') == 3
+            and order.get('reason') == f'{label}，保持UNKNOWN，禁止自动重试'
+            and order.get('receipt') == dict(version=3, reason='unsupported', message=label, responses=1,
+                format='json', httpStatus=503, bytes=122, otherFields=1,
+                body={'code': '[已隐藏]', 'error': '[已隐藏] orders and [已隐藏]'},
+                extra=[{'field': '[其他字段]', 'type': 'number'}])
+            and not order.get('pendingSettlementIds') and not order.get('rejectionReference'))
+
+
 def legacy_candidate(state, order):
     reason = order.get("reason", "")
     if order.get('status') != 'UNKNOWN' or not isinstance(reason, str):
@@ -129,14 +142,16 @@ def legacy_candidate(state, order):
     old_manual = (reason == fok_receipt.OLD_AMBIGUOUS and order.get('manualTest') is True
                   and order.get('receiptPolicyVersion') == 1 and 'receipt' not in order)
     old_fok = _redacted_fok_v2(order)
-    if not (old_manual or old_fok) and not reason.startswith(PREFIX):
+    old_503 = _redacted_503_v3(order)
+    masked = old_manual or old_fok or old_503
+    if not masked and not reason.startswith(PREFIX):
         return None
-    if old_manual or old_fok or reason == PREFIX + fok_receipt.MESSAGE:
+    if masked or reason == PREFIX + fok_receipt.MESSAGE:
         execution = order.get('execution') or {}
         prepared = order.get('prepared') or {}
         market = order.get('market') or {}
         side = order.get('side')
-        if (('receiptPolicyVersion' in order and not (old_manual or old_fok)) or side not in ('UP', 'DOWN') or not market.get('conditionId') or not order.get('tokenId')
+        if (('receiptPolicyVersion' in order and not masked) or side not in ('UP', 'DOWN') or not market.get('conditionId') or not order.get('tokenId')
                 or market.get('tokenByOutcome', {}).get(side) != order['tokenId']
                 or not identity(prepared.get('maker'), prepared.get('signer'))
                 or order.get('legacyRejectionReview') or order.get('rejectionEvidence')
@@ -149,9 +164,8 @@ def legacy_candidate(state, order):
         result = dict(kind='fok_not_filled', principal=str(D(prepared['makerAmount'])/1000000),
                       shares=str(D(prepared['takerAmount'])/1000000), market=market['conditionId'],
                       token=order['tokenId'], side=side)
-        if old_manual or old_fok:
-            # v0.2.27/28 discarded the body. Only nominate an intact manual BUY for
-            # an operator decision. A failed query or silence is never a release.
+        if masked:
+            # Missing or masked response: never release on a failed or empty query alone.
             end = market.get('endUs')
             signed = identity(prepared.get('maker'), prepared.get('signer'))
             if (not signed or order.get('accountIdentity') != signed or type(end) is not int
@@ -161,7 +175,8 @@ def legacy_candidate(state, order):
                         or order.get('cycleId') != 'manual-' + str(order.get('id'))))
                     or (order.get('reconciliation') or {}).get('code') == 'conflicting_activity'):
                 return None
-            result.update(kind='manual_v1' if old_manual else 'fok_not_filled', afterUs=end, orderFingerprint=digest(dict(
+            kind = 'manual_v1' if old_manual else 'masked_503' if old_503 else 'fok_not_filled'
+            result.update(kind=kind, afterUs=end, orderFingerprint=digest(dict(
                 key=order['id'], prepared=prepared, market=market, execution=execution,
                 created=order['createdUs'], reserve=order.get('reserve'), budget=order.get('budget'))))
     else:
@@ -183,12 +198,16 @@ def legacy_candidate(state, order):
 
 
 def review_label(candidate):
+    if candidate.get('kind') == 'masked_503':
+        return '旧版503'
     if candidate.get('kind') == 'manual_v1':
         return '旧版试单'
     return '历史FOK拒单' if candidate.get('kind') == 'fok_not_filled' else '历史金额拒单'
 
 
 def review_confirmation(candidate):
+    if candidate.get('kind') == 'masked_503':
+        return fok_receipt.POST_REVIEW
     if candidate.get('kind') == 'manual_v1':
         return fok_receipt.REVIEW
     return fok_receipt.CONFIRMATION if candidate.get('kind') == 'fok_not_filled' else CONFIRMATION

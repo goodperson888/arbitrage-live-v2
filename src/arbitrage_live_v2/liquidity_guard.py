@@ -46,7 +46,7 @@ def normalize_options(config, changes):
     return result
 
 
-def policy(config):
+def policy(config, bundle=None):
     from . import amounts
     if config.get("executionPolicyVersion", VERSION) != VERSION:
         raise Rejected("未知实盘执行规则版本，禁止新增订单")
@@ -57,6 +57,8 @@ def policy(config):
                 **{key: options[key] for key in DEFAULTS})
     if amounts.mode(config) == "principal":
         result.update(amountMode="principal", amountPolicyVersion=amounts.VERSION, feeIncluded=False)
+    if (bundle or {}).get('runtime', {}).get('family') == 't121':
+        result.update(fokRetryEnabled=False, firstSubmissionOnly=True)
     return result
 
 

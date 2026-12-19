@@ -9,7 +9,19 @@ MESSAGE = "order couldn't be fully filled. FOK orders are fully filled or killed
 CONFIRMATION = '确认平台无此单成交或扣款，复核历史FOK拒单'
 OLD_AMBIGUOUS = 'FOK拒单回执不完整或存在冲突，保持UNKNOWN，禁止自动重试'
 REVIEW = '确认原账户无此试单成交和扣款，复核旧版试单'
-VERSION = 3
+VERSION = 4
+POST_ONLY = 'post-only mode: only post-only orders and cancels are allowed'
+POST_CODE = 'post_only_mode'
+POST_LABEL = '平台暂时只允许挂单和撤单，FOK 主动买入被拒绝，零成交'
+POST_REVIEW = '确认原账户无此单成交和扣款，复核旧版503'
+# Display only known public venue phrases verbatim. This list does not authorize a release.
+PUBLIC_ERRORS = {
+    POST_CODE: POST_ONLY,
+    'market_not_ready': 'the market is not yet ready to process new orders',
+    'invalid_nonce': 'invalid nonce', 'invalid_expiration': 'invalid expiration',
+    'post_only_would_cross': 'invalid post-only order: order crosses book',
+    'fak_not_filled': 'no orders found to match with FAK order. FAK orders are partially filled or killed if no match is found.',
+}
 _capture = ContextVar('fok_receipt', default=None)
 CODES = ('fok_not_filled', 'FOK_ORDER_NOT_FILLED_ERROR', 'FOK_ORDER_NOT_FILLED')
 IDS = ('orderID', 'orderId', 'order_id')
@@ -20,6 +32,7 @@ EXTRA_NAMES = ('message', 'reason', 'errorCode', 'details', 'data', 'statusCode'
                'filled', 'filledAmount', 'matched', 'sizeMatched', 'remaining', 'timestamp', 'errors')
 SHAPES = ('null', 'true', 'false', 'number', 'empty string', 'string', 'empty array', 'array', 'object')
 LABELS = {
+    POST_CODE: POST_LABEL,
     'fok_with_id': 'HTTP 400 明确 FOK 未整单成交，附拒单编号',
     'http_400': 'HTTP 400 明确 FOK 未整单成交', 'structured': '平台明确返回 FOK 未整单成交',
     'conflict': '存在订单标识、成交信息或非空状态，不能直接确认零成交',
@@ -78,8 +91,8 @@ _WORDS = frozenset((
 
 
 def _message(value):
-    if value == MESSAGE:
-        return MESSAGE
+    if value == MESSAGE or value in PUBLIC_ERRORS.values():
+        return value
     if not isinstance(value, str):
         return '[已隐藏]'
     if value == 'Order canceled at placement' or re.fullmatch(
@@ -111,8 +124,10 @@ def _safe_value(key, value):
         if re.fullmatch(r'invalid amount for a marketable BUY order \(\$[0-9]{1,6}(?:\.[0-9]{1,6})?\), min size: [0-9]{1,6}(?:\.[0-9]{1,6})?', value):
             return value
         return _message(value)
+    if key == 'retry_after_seconds' and type(value) is int and 0 <= value <= 86400:
+        return value
     if key in ('code', 'errorCode') and isinstance(value, str):
-        if value in CODES:
+        if value in CODES or value in PUBLIC_ERRORS:
             return value
         return _message(value.replace('_', ' ').replace('-', ' '))
     if key == 'status' and value in ('matched','delayed','live','rejected','unmatched','canceled'):
@@ -122,7 +137,7 @@ def _safe_value(key, value):
 
 def public(raw):
     """Apply the same allowlist on ingestion and when exporting stored diagnostics."""
-    if not isinstance(raw, dict) or raw.get('version') not in (2, VERSION):
+    if not isinstance(raw, dict) or raw.get('version') not in (2, 3, VERSION):
         return None
     key = raw.get('reason')
     if not isinstance(key, str) or key not in LABELS:
@@ -135,7 +150,7 @@ def public(raw):
         result['format'] = raw['format']
     obj = raw.get('body')
     if isinstance(obj, dict):
-        result['body'] = {k: _safe_value(k, obj[k]) for k in (*FIELDS, 'reason', 'message', 'errorCode') if k in obj}
+        result['body'] = {k: _safe_value(k, obj[k]) for k in (*FIELDS, 'reason', 'message', 'errorCode', 'retry_after_seconds') if k in obj}
     elif isinstance(obj, str):
         result['body'] = _message(obj)
     extra = raw.get('extra')
@@ -167,6 +182,11 @@ def _hint(obj):
 
 
 def _classify(status, obj):
+    if (status == 503 and obj.get('code') == POST_CODE and obj.get('error') == POST_ONLY
+            and not set(obj) - {'code', 'error', 'retry_after_seconds'}):
+        delay = obj.get('retry_after_seconds', 0)
+        if type(delay) is int and 0 <= delay <= 86400:
+            return POST_CODE
     if status not in (200, 400):
         return 'unsupported'
     # Only the exact two-field rejection observed on POST /order. Any extra
@@ -218,7 +238,9 @@ def _inspect(response, capture_state=None):
         return dict(info, reason='invalid', hint=_message(body.decode('utf-8', errors='replace')))
     if not isinstance(obj, dict):
         return dict(info, reason='invalid', hint=_message(obj))
-    extra = [dict(field=k, type=_shape(v)) for k,v in obj.items() if k not in FIELDS]
+    # Keep retry_after_seconds outside FIELDS: it must not loosen HTTP 400 FOK validation.
+    extra = [dict(field=k, type=_shape(v)) for k,v in obj.items()
+             if k not in FIELDS and not (status == 503 and k == 'retry_after_seconds')]
     info.update(reason=_classify(status, obj), body=obj, otherFields=len(extra), extra=extra, hint=_hint(obj),
                 fokMessage=MESSAGE in (obj.get('error'),obj.get('errorMsg')))
     if capture_state is not None and info['reason'] == 'fok_with_id':

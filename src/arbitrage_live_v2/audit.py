@@ -9,7 +9,7 @@ from .common import SECRET_KEYS, digest
 MAX_BOOK_LEVELS = 20
 ACCOUNT_FIELDS = (
     "id", "sizing", "cash", "step", "stopped", "failureStopped", "availableUs",
-    "position", "window", "seenTrigger", "attempted", "gapPending", "segmentResetPending",
+    "position", "window", "seenTrigger", "lastAttempt", "attempted", "gapPending", "segmentResetPending",
 )
 MARKET_FIELDS = ("marketId", "slug", "conditionId", "startUs", "endUs", "tokenByOutcome")
 

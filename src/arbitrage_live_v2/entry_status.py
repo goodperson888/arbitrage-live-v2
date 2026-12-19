@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import math
 
+from .core import entry_time
+
 VERSION = 1
 
 
@@ -37,7 +39,8 @@ def build(core, state, inst, snap, now, ready, *, live_enabled, session):
                                      and 0 <= now - last["atUs"] <= 5_000_000)
     try:
         core.require()
-        _strategy(result, core.runtime, state, inst, snap, now, ready)
+        spec = state['bundles'][inst['contentHash']]['strategy']['definition']
+        _strategy(result, core.runtime_for(spec), state, inst, snap, now, ready)
     except Exception as exc:
         # Explanation failure must never alter gates or account state.
         result["groups"].append(group("strategy", "策略入场信号", [
@@ -62,14 +65,28 @@ def _strategy(result, runtime, state, inst, snap, now, ready):
                        "本次运行、当前模式及场次的最近判断仍新鲜" if last.get("fresh") else
                        "等待本次运行在当前模式、当前场次的实际判断；旧判断不当作当前通过"))
     remaining = (market["endUs"] - now) / 1_000_000 if market else None
-    within = remaining is not None and spec["minRemaining"] <= remaining <= spec["maxRemaining"] and now < market["endUs"]
+    t121 = spec['mode'] == 't121'
+    within = bool(market and entry_time(spec, market, now))
+    requirement = '需大于60秒，末60秒不入场' if t121 else f"需剩余{spec['minRemaining']}–{spec['maxRemaining']}秒"
     checks.append(item("time", "策略入场时间", "passed" if within else "waiting",
-                       f"当前剩余{remaining:.1f}秒；需剩余{spec['minRemaining']}–{spec['maxRemaining']}秒"
+                       f"当前剩余{remaining:.1f}秒；{requirement}"
                        if market else "等待当前市场"))
-    window_mode = spec["mode"] in {"window", "engulfing"}
+    window_mode = t121 or spec["mode"] in {"window", "engulfing"}
     if market and window_mode:
         window = account.get("window")
-        if window and now < window["expiresUs"]:
+        if t121:
+            candidate, reason, features = runtime.direction(spec, market, feed, data, now, state['trail'])
+            if window and window['targetStartUs'] <= now < window['expiresUs']:
+                side = window['side']
+                message, status = f'沿用已锁定的 {side} 窗口，新信号不改变方向', 'passed'
+                if spec['horizon']:
+                    result['windowExpiresUs'] = window['expiresUs']
+            elif account.get('seenTrigger') == market['marketId']:
+                message, status = '本场已检查且没有可用窗口，等待下一场', 'unmet'
+            else:
+                message = f'候选方向 {candidate}，等待执行循环确认窗口' if candidate else reason
+                status = 'unmet' if features.get('ready') and not candidate else 'waiting'
+        elif window and now < window["expiresUs"]:
             side = window["side"]
             message, status = f"共享核心已记录{side}窗口；到期时间见下方数据", "passed"
             result["windowExpiresUs"] = window["expiresUs"]
@@ -79,7 +96,8 @@ def _strategy(result, runtime, state, inst, snap, now, ready):
                        else "等待新的吞没信号" if spec["mode"] == "engulfing"
                        else f"等待共享核心确认精确连续{spec['threshold']}局触发")
             status = "waiting"
-        checks.append(item("signal", "吞没信号 / 跟随窗口" if spec["mode"] == "engulfing" else "连续局数 / 跟随窗口",
+        checks.append(item("signal", "T121 量价信号 / 跟随窗口" if t121 else
+                           "吞没信号 / 跟随窗口" if spec["mode"] == "engulfing" else "连续局数 / 跟随窗口",
                            status, message))
     elif market:
         side, reason, features = runtime.direction(spec, market, feed, data, now, state["trail"])
@@ -97,8 +115,11 @@ def _strategy(result, runtime, state, inst, snap, now, ready):
                        "策略等待期已结束；平台余额另行核对" if now >= account["availableUs"] else
                        f"等待期剩余{(account['availableUs'] - now) / 1_000_000:.1f}秒，不提前释放资金"))
     used = bool(side and market and f"{market['marketId']}|{side}" in account["attempted"])
+    if t121:
+        used = bool(market and account.get('lastAttempt') == market['marketId'])
     retry = inst.get("executionRetry") if result["mode"] == "live" else None
-    checks.append(item("dedupe", "本场同方向机会", "waiting" if retry else "unmet" if used else "passed" if side else "waiting",
+    checks.append(item("dedupe", "本场仅一次机会" if t121 else "本场同方向机会", "waiting" if retry else "unmet" if used else "passed" if side else "waiting",
+                       "已产生本场意图，零成交也不补单、不升档" if used and t121 else
                        "已安排有限重试，仍受原机会截止、次数和发送校验约束" if retry else
                        f"当前{result['mode']}记录已使用本场{side}机会；不重新寻找首次信号" if used else
                        f"当前模式尚未使用本场{side}机会" if side else "方向尚未产生，去重条件待判断"))
@@ -140,6 +161,15 @@ def _facts(result, spec, features):
     row = features.get("indicator") or {}
     result["indicatorEndUs"] = row.get("barEndUs")
     add("模式", spec["mode"])
+    if spec['mode'] == 't121':
+        result['indicatorEndUs'] = features.get('barEndUs') if features.get('ready') else None
+        add('触发条件', spec['name'])
+        add('跟随方向', spec['action'] + '向')
+        add('跟随窗口', f"{spec['horizon']} 场" if spec['horizon'] else '不限场数')
+        add('连续量价分钟线 / 所需 105 根', features.get('count'))
+        add('上根五分钟成交量（BTC）', features.get('volume'))
+        add('报价方式', '直接核对当前档完整预算，价格严格低于 0.50')
+        return
     add("已收盘指标周期（分钟）", row.get("timeframe"))
     add("ATR", row.get("atr"))
     add("确认趋势", row.get("direction"))

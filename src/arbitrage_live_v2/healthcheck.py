@@ -23,6 +23,8 @@ def check():
     sdk = require_sdk()  # Select verified frozen metadata before the first SDK import.
     core = PortableCore()
     core.require()
+    from .common import canonical
+    core.validate(canonical(core.t121_bundle.build_bundle('T121_S147_H4')))
     static = Path(__file__).with_name("static")
     for name in ("index.html", "app.js", "style.css"):
         if not (static / name).is_file() or not (static / name).read_bytes():
@@ -61,7 +63,8 @@ def check():
     if amount["principal"] != "1.00" or amount["budget"] != "1.08":
         raise RuntimeError("Principal plus fee reserve self-check failed")
     return dict(
-        application="arbitrage-live-v2", version=__version__, runtime=core.descriptor, sdk=sdk, offline=True,
+        application="arbitrage-live-v2", version=__version__, runtime=core.descriptor,
+        runtimes=core.descriptors, sdk=sdk, offline=True,
         bookFreshnessPolicyVersion=POLICY_VERSION,
         clockPolicyVersion=CLOCK_POLICY_VERSION, automaticClockSelfCheck=True,
         credentialBootstrapPolicyVersion=1,

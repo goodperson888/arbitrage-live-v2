@@ -43,7 +43,7 @@ def _depth(book, ws, fee, now, cap, minimum):
 
 
 def _stage(code, events, suspended, retry):
-    if suspended:
+    if suspended or code == 'post_only':
         return 'hold'
     if retry:
         return 'retry'
@@ -75,6 +75,11 @@ def capture(runtime, state, inst, bundle, snap, now, evidence, view, events, sus
                  anchor=opening.get('price'), barEndUs=view.get('indicatorEndUs'), atr=metrics.get('ATR'),
                  score=metrics.get('共享核心距离分数'), askMin=spec.get('askMin'), strategyCap=str(cap),
                  feeRate=fee.get('rate'), feeExponent=fee.get('exponent'))
+    if spec['mode'] == 't121':
+        if not suspended and 'ATTEMPT' not in events and evidence['code'] in ('book', 'depth'):
+            trace['stage'] = 'preflight'
+        trace.update(volumeBTC=metrics.get('上根五分钟成交量（BTC）'),
+                     volumeMinutes=metrics.get('连续量价分钟线 / 所需 105 根'))
     if side:
         trace['book'] = _depth(snap['books'].get(side), feed.get('askReceipts', {}).get(side, {}),
                                fee, now, cap, dec(spec['askMin']))
@@ -105,6 +110,9 @@ def public(raw):
                   ('atUs', 'marketStartUs', 'marketEndUs', 'probeAtUs', 'spotSourceUs', 'barEndUs'),
                   ('budget', 'spot', 'anchor', 'atr', 'score', 'askMin', 'strategyCap', 'feeRate', 'feeExponent'))
     out['schemaVersion'] = 1
+    if type(raw.get('volumeMinutes')) is int and 0 <= raw['volumeMinutes'] <= 105:
+        out['volumeMinutes'] = raw['volumeMinutes']
+        out.update(_fields(raw, {}, (), ('volumeBTC',)))
     if type(raw.get('level')) is int and 1 <= raw['level'] <= 11:
         out['level'] = raw['level']
     for key in ('probeAllowed', 'probeQuotePassed'):

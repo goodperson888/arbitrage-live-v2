@@ -42,6 +42,8 @@ def schedule(order, inst, now, session):
 def validate(retry, order, inst, snap, now, session, core, spec, trail, *, order_id=None):
     """Return a Chinese terminal reason; no bookkeeping/first-opportunity reset."""
     account = inst["account"]
+    if spec['mode'] == 't121':
+        return 'T121 每场仅尝试一次，禁止重试'
     if retry["session"] != session or retry["configHash"] != inst["configHash"]:
         return "会话或配置已改变，原机会不重试"
     if now >= retry["expiresUs"]:

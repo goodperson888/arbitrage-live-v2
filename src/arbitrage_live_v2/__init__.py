@@ -1,3 +1,3 @@
 """Independent, fail-closed host for portable strategy bundles."""
 
-__version__ = "0.2.38"
+__version__ = "0.2.39"

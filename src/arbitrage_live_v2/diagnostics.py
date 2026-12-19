@@ -181,7 +181,7 @@ def report(engine):
                 utc=datetime.fromtimestamp(now / 1e6, timezone.utc).isoformat(),
                 localUtcOffsetMinutes=int(datetime.now().astimezone().utcoffset().total_seconds() // 60),
                 system=dict(os=platform.system(), release=platform.release(), machine=platform.machine()),
-                runtime=runtime, connection=connection, clock=clock_view(clock),
+                runtime=runtime, runtimes=engine.core.descriptors, connection=connection, clock=clock_view(clock),
                 clockTransitions=clock_events(engine.store),
                 clockHistory=[clock_view(v) for v in clock.get("history", [])[-12:]],
                 streamHealth=engine.stream_stats(),

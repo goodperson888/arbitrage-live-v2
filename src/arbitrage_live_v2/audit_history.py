@@ -57,6 +57,9 @@ STATUS = {'REJECTED': '已拒绝', 'UNKNOWN': '结果未知', 'ACKNOWLEDGED': '�
           'CANCELED': '未成交结束', 'CANCEL_REQUESTED': '取消待核对'}
 # Old snapshots share a generic `signal` code. Preserve only exact known public phrases.
 SIGNALS = (
+    '本场K线未命中', '本场信号已检查，等待新窗口', '等待连续105根已收盘分钟线及发布延迟',
+    '卖盘为空或卖一不低于0.50', '等待低于0.50且足够当前档完整预算的盘口', '本场已提交，不补单',
+    '等待本场开始或已到末60秒', '盘口缺失或超过2秒', '账户已停止、没有窗口或已有持仓/待执行单',
     '等待新鲜已收盘指标', '等待真实趋势翻转', '等待已确认趋势', '等待大周期方向与1分钟翻转一致',
     'Spot陈旧或缺少本场精确开盘价', 'ATR或价格预热中', '等待本场60秒Spot历史', '等待ATR距离阈值',
     '市场已结束', '距离时间分数不足1', '趋势与距离方向不一致', '等待同向真实翻转交集',
@@ -188,6 +191,8 @@ def _order_evidence(row, data):
         row.update(code='legacy_fok', message='旧版 HTTP 回执提示 FOK 无法整单成交，结果未知，需复核')
     if row['type'] == 'ORDER_LEGACY_REJECTION_REVIEWED' and data.get('rejectionCode') == 'legacy_fok_reviewed':
         row.update(code='legacy_fok_reviewed', message='历史 FOK 拒单已复核，释放冻结，不推进档位')
+    if row['type'] == 'ORDER_LEGACY_REJECTION_REVIEWED' and data.get('rejectionCode') == 'legacy_503_reviewed':
+        row.update(code='legacy_503_reviewed', message='旧版 503 经人工确认和原账户复核，释放冻结，原错误码不可恢复')
     if row['type'] == 'ORDER_RECONCILE_STATUS':
         code = data.get('code')
         if result := review_diagnostics.public(data):
@@ -288,6 +293,11 @@ def _event(at, kind, data, db):
         if status == 'REJECTED':
             if data.get('rejectionCode') == 'market_buy_minimum':
                 row['message'] = audit.LABELS['market_buy_minimum']
+            elif data.get('rejectionCode') == fok_receipt.POST_CODE:
+                row.update(code=fok_receipt.POST_CODE, message=fok_receipt.POST_LABEL, httpStatus=503)
+                delay = audit.mapping(data.get('rejectionEvidence')).get('waitSeconds')
+                if type(delay) is int:
+                    row.update(waitSeconds=delay, message=f'{row["message"]}；等待 {delay} 秒，不补发旧单')
             elif data.get('rejectionCode') == 'fok_not_filled':
                 row.update(code='fok_not_filled', message='FOK 限价内无法整单成交，平台拒绝，零成交')
                 if audit.mapping(data.get('rejectionEvidence')).get('source') == 'venue_http_400_fok':

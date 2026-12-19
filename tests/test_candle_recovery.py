@@ -122,13 +122,15 @@ def test_ws_gap_and_seed_subscription_race(env, monkeypatch, mode):
             now[0] = t+50_000
             b = bar(t)
             return json.dumps(dict(data=dict(e='kline', k=dict(t=b['openUs']//1000, T=t//1000-1,
-                x=True, o=b['open'], h=b['high'], l=b['low'], c=b['close']))))
+                x=True, o=b['open'], h=b['high'], l=b['low'], c=b['close'], v='1.23', q='456'))))
     monkeypatch.setattr('websockets.asyncio.client.connect', lambda *a, **k: Socket())
     feed._bootstrap, feed.get = bootstrap, get
     asyncio.run(feed._binance())
     assert len(calls) == int(mode!='on_time')
     assert feed.features.state.last_end[1] == (end+MINUTE if mode=='late_close' else end)
     assert feed.features.state.rows['1:14:2'][-1]['atr']
+    if mode == 'on_time':
+        assert feed.features.volume_minutes[str(START)]['volume'] == 1.23
     assert not env.transport.posts
 
 

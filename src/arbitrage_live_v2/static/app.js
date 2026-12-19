@@ -21,12 +21,18 @@ function table(parent,headers,rows,emptyText){if(!rows.length){empty(parent,empt
 function idCell(value,detail){const p=el('div'),c=el('code',short(value));c.title=value||'';p.append(c);if(detail)p.append(el('small',detail));return p;}
 function route(){const page=location.hash.slice(1)||'overview';document.querySelectorAll('[data-page]').forEach(x=>x.hidden=x.dataset.page!==(names[page]?page:'overview'));document.querySelectorAll('[data-nav]').forEach(x=>{x.classList.toggle('active',x.dataset.nav===page);if(x.dataset.nav===page)x.setAttribute('aria-current','page');else x.removeAttribute('aria-current');});$('#page-name').textContent=names[page]||names.overview;}
 addEventListener('hashchange',route);route();
-const labels={id:'策略ID',name:'策略名称',mode:'模式',minRemaining:'入场最少剩余秒',maxRemaining:'入场最多剩余秒',askMin:'卖一下限',askMax:'卖一上限',strictCap:'严格净价上限',lagMs:'已收盘发布延迟 / ms',timeframe:'指标周期 / 分钟',period:'ATR周期',factor:'Supertrend系数',emaMinutes:'EMA过滤周期',gapReset:'断档重置',threshold:'连续局数',horizon:'跟随窗口 / 场',reverse:'反向信号'};
-function renderBundles(){const list=$('#bundle-list');list.replaceChildren();if(!state.bundles.length){empty(list,'尚无策略包。导入后将在这里展示完整规则与兼容性。');return;}state.bundles.forEach(bundle=>{const card=el('article',undefined,'panel'),head=el('div',undefined,'bundle-heading'),info=el('div');info.append(el('p',`${bundle.strategy.id} · ${bundle.sizing.mode==='martin11'?'11档倍投':'固定金额'}`,'eyebrow'),el('h2',bundle.strategy.name),el('p',`定义版本 ${bundle.strategy.definitionVersion} · 来源 ${bundle.provenance.source}`,'muted'));const controls=el('div',undefined,'config-actions');controls.append(button('继续原实例 / 首次激活',()=>action('/api/activate',{contentHash:bundle.contentHash},'已进入观察模式；已有实例的档位与轮次保留。')),button('明确另建首档实例',()=>{if(confirm('另建实例将从首档开始。旧亏损、失败、未决与持仓仍纳入全局风控。仅创建观察实例，确认继续？'))action('/api/activate',{contentHash:bundle.contentHash,newInstance:true},'已另建观察实例；全局损失与冻结保留。');}));head.append(info,controls);card.append(head);const rules=el('div',undefined,'rules');Object.entries(bundle.strategy.definition).forEach(([k,v])=>kv(rules,labels[k]||k,v===null?'无':typeof v==='boolean'?(v?'是':'否'):String(v)));card.append(rules);const details=el('details'),summary=el('summary','版本、哈希与完整原始包');details.append(summary);kv(details,'运行核心',`${bundle.runtime.family} / ${bundle.runtime.version}`);kv(details,'运行核心源码哈希',bundle.runtime.sourceHash);kv(details,'定义哈希',bundle.definitionHash);kv(details,'内容哈希',bundle.contentHash);kv(details,'原注册表指纹',bundle.provenance.registryFingerprint);kv(details,'行情依赖',bundle.requiredData.feeds.join(' / '));kv(details,'纸上执行参考',JSON.stringify(bundle.executionReference));const raw=el('pre',JSON.stringify(bundle,null,2));details.append(raw);card.append(details);list.append(card);});}
+const labels={id:'策略ID',name:'策略名称',mode:'模式',minRemaining:'入场最少剩余秒',maxRemaining:'入场最多剩余秒',askMin:'卖一下限',askMax:'卖一上限',strictCap:'严格净价上限',lagMs:'已收盘发布延迟 / ms',timeframe:'指标周期 / 分钟',period:'ATR周期',factor:'Supertrend系数',emaMinutes:'EMA过滤周期',gapReset:'断档重置',threshold:'连续局数',horizon:'跟随窗口 / 场',reverse:'反向信号',signal:'信号编号',group:'规则组',params:'量价条件',action:'跟随方向'};
+function renderBundles(){const list=$('#bundle-list');list.replaceChildren();if(!state.bundles.length){empty(list,'尚无策略包。导入后将在这里展示完整规则与兼容性。');return;}state.bundles.forEach(bundle=>{const card=el('article',undefined,'panel'),head=el('div',undefined,'bundle-heading'),info=el('div');info.append(el('p',`${bundle.strategy.id} · ${bundle.sizing.mode==='martin11'?'11档倍投':'固定金额'}`,'eyebrow'),el('h2',bundle.strategy.name),el('p',`定义版本 ${bundle.strategy.definitionVersion} · 来源 ${bundle.provenance.source}`,'muted'));const controls=el('div',undefined,'config-actions');controls.append(button('继续原实例 / 首次激活',()=>action('/api/activate',{contentHash:bundle.contentHash},'已进入观察模式；已有实例的档位与轮次保留。')),button('明确另建首档实例',()=>{if(confirm('另建实例将从首档开始。旧亏损、失败、未决与持仓仍纳入全局风控。仅创建观察实例，确认继续？'))action('/api/activate',{contentHash:bundle.contentHash,newInstance:true},'已另建观察实例；全局损失与冻结保留。');}));head.append(info,controls);card.append(head);
+  if(bundle.runtime.family==='t121'){
+    const d=bundle.strategy.definition;
+    card.append(el('p',`T121 · ${d.action}向 · ${d.horizon?d.horizon+' 场':'不限场数'}。按上根已收盘五分钟线判断；方向锁定后，每场最多一次。窗口到期保留档位，赢后回首档。`,'muted'));
+  }
+  const rules=el('div',undefined,'rules');Object.entries(bundle.strategy.definition).forEach(([k,v])=>kv(rules,labels[k]||k,k==='params'?v.join(' / '):k==='horizon'&&v===0?'不限场数':v===null?'无':typeof v==='boolean'?(v?'是':'否'):String(v)));card.append(rules);const details=el('details'),summary=el('summary','版本、哈希与完整原始包');details.append(summary);kv(details,'运行核心',`${bundle.runtime.family} / ${bundle.runtime.version}`);kv(details,'运行核心源码哈希',bundle.runtime.sourceHash);kv(details,'定义哈希',bundle.definitionHash);kv(details,'内容哈希',bundle.contentHash);kv(details,'原注册表指纹',bundle.provenance.registryFingerprint);kv(details,'行情依赖',bundle.requiredData.feeds.join(' / '));kv(details,'纸上执行参考',JSON.stringify(bundle.executionReference));const raw=el('pre',JSON.stringify(bundle,null,2));details.append(raw);card.append(details);list.append(card);});}
 function renderStrategy(active){
   const p=$('#active-summary');p.replaceChildren();if(!active){empty(p,'尚未激活策略');return;}
   const b=state.bundles.find(v=>v.contentHash===active.contentHash),a=active.account,c=state.capital;
   p.append(el('h2',b.strategy.name),el('p',`${b.strategy.id} · ${b.sizing.mode==='martin11'?'11档倍投':'固定金额'}`,'muted'));
+  if(b.runtime.family==='t121')kv(p,'T121 跟随规则',`${b.strategy.definition.action}向 · ${b.strategy.definition.horizon?b.strategy.definition.horizon+' 场':'不限场数'} · 每场至多一次`);
   kv(p,'当前资金档位',c.plan.failureStopped?'第11档失败，实例停止':`第 ${c.plan.currentLevel} 档 / ${c.plan.maxLevels} 档`);
   kv(p,'订单金额口径',c.plan.amountMode==='principal'?'本金固定，所有档位手续费另计':'含费总预算');
   if(c.plan.amountMode==='principal')kv(p,'下一笔本金 / 手续费预留',`${money(c.plan.nextPrincipal??c.plan.nextAmount)} / ${c.plan.amountsReady?money(c.plan.nextFeeReserve):'待核验'} U`);
@@ -114,7 +120,7 @@ function renderLiveReview(){
   kv(p,'下一笔本金＋手续费总上限',active?`${money(state.capital.plan.nextBudget)} U`:'—');
   kv(p,'最低份额校验',policy.minOrderPolicy==='venue'?'仅提示，允许尝试；平台/SDK仍可拒绝':'本地严格拦截');
   kv(p,'额外盘口余量',policy.depthHeadroomEnabled?`开启，占用上限${policy.maxDepthUsagePct}%`:'关闭');
-  kv(p,'明确零成交后重试',policy.fokRetryEnabled?`最多${policy.fokMaxRetries}次（不含首次），间隔${policy.fokRetryIntervalMs}ms，有效期${policy.fokRetryWindowMs}ms；与原纸上执行不同`:'关闭，本场同方向只试一次');
+  kv(p,'明确零成交后重试',policy.firstSubmissionOnly?'T121 每场仅尝试一次，零成交不重试':policy.fokRetryEnabled?`最多${policy.fokMaxRetries}次（不含首次），间隔${policy.fokRetryIntervalMs}ms，有效期${policy.fokRetryWindowMs}ms；与原纸上执行不同`:'关闭，本场同方向只试一次');
   kv(p,'最新检查',time(state.readiness.atUs));
   if(state.gates.length){const list=el('ul');state.gates.forEach(v=>list.append(el('li',v)));p.append(list);}
   p.append(el('p',state.readiness.canEnable?'基础条件通过，可明确开启。仍需等待原策略信号及实际方向的入场条件；签名前和发送前会再次核对。':'基础条件尚未通过，暂不能开启。','muted'));
@@ -277,6 +283,10 @@ function renderMarket(){
 function receiptDetails(info){
   const box=el('details');
   box.append(el('summary',`脱敏回执 · ${info.httpStatus?'HTTP '+info.httpStatus:'未取得 HTTP 状态'} · ${info.message}`));
+  if(info.reason==='post_only_mode')box.append(el('p','平台暂不接受主动吃单。本单已拒绝，不计输赢，不重试。原先已开启的实盘会继续监控新机会。','muted'));
+  if(info.httpStatus===503&&info.version===3&&info.body?.code==='[已隐藏]')box.append(el('p','旧版没有保存完整错误码。仅凭 503 不能确定是否成交，请核对原账户。','warning'));
+  if(info.body?.code&&info.body.code!=='[已隐藏]')box.append(el('p',`平台错误码：${info.body.code}`));
+  if(Number.isInteger(info.body?.retry_after_seconds))box.append(el('p',`平台建议等待：${info.body.retry_after_seconds} 秒`));
   box.append(el('pre',JSON.stringify(info,null,2)));
   return box;
 }
@@ -369,9 +379,11 @@ function orderRecoveryCell(o,act,pos,prefix=''){
   if(o.legacyReview){
     const manual=o.legacyReview.kind==='manual_v1';
     const fok=o.legacyReview.kind==='fok_not_filled';
-    const label=manual?'复核旧版试单':fok?'复核历史FOK拒单':'复核历史金额拒单';
-    const confirmation=manual?'确认原账户无此试单成交和扣款，复核旧版试单':fok?'确认平台无此单成交或扣款，复核历史FOK拒单':'确认平台无此单成交，复核历史金额拒单';
-    box.append(el('p',manual?'旧版未保存完整回执。请等本场结束，核实原账户的订单、成交和资金记录。只有确认本单未成交且未扣款，才可复核。':fok?'旧回执提示限价内无法整单成交。请等本场结束，在原账户核实无本单成交和扣款，再点下方专门复核。通过后需手动开启实盘。':'旧金额拒单可专门复核，需要原账户及你确认平台无成交，空查询不会自动解冻。','muted'));
+    const masked503=o.legacyReview.kind==='masked_503';
+    const label=masked503?'复核旧版503':manual?'复核旧版试单':fok?'复核历史FOK拒单':'复核历史金额拒单';
+    const confirmation=masked503?'确认原账户无此单成交和扣款，复核旧版503':manual?'确认原账户无此试单成交和扣款，复核旧版试单':fok?'确认平台无此单成交或扣款，复核历史FOK拒单':'确认平台无此单成交，复核历史金额拒单';
+    if(masked503)box.append(el('p','旧版 503 原因无法还原。请在本场结束后保持观察模式，恢复原账户，核对成交、持仓及资金流水。只有确认本单未成交且未扣款，才可点「复核旧版503」。','warning'));
+    else box.append(el('p',manual?'旧版未保存完整回执。请等本场结束，核实原账户的订单、成交和资金记录。只有确认本单未成交且未扣款，才可复核。':fok?'旧回执提示限价内无法整单成交。请等本场结束，在原账户核实无本单成交和扣款，再点下方专门复核。通过后需手动开启实盘。':'旧金额拒单可专门复核，需要原账户及你确认平台无成交，空查询不会自动解冻。','muted'));
     act.append(button(label,async()=>{
       if(!confirm(`${label} · ${time(o.createdUs)} · ${o.side} · ${o.market.slug} · 冻结 ${money(o.reserve)} U\n请在原账户核对平台成交和资金记录。只读查询有冲突或失败时保持冻结。通过后只释放本单冻结，不推进档位、不重发，不开启实盘。确认已核实本单无成交、无扣款？`))return;
       await action('/api/orders/review-legacy-rejection',{orderId:o.id,confirmation},'已提交历史拒单复核，结果见本订单核对进度。完成前保持冻结。');
@@ -620,7 +632,7 @@ function renderCapital(parent,c,title){
   parent.append(el('h3',title));const summary=el('div',undefined,'rules');
   kv(summary,'当前方案',c.config?.capitalMode==='full'||(!c.config&&state.config.capitalMode==='full')?'完整资金计划':'自定义硬限额，允许提前停止');
   kv(summary,'金额口径',c.plan.amountMode==='principal'?'各档本金固定，手续费另外预留':'本档金额为含费总上限');
-  if(c.executionPolicy){const p=c.executionPolicy;kv(summary,'订单成交要求','FOK整单成交或零成交，允许限价内跨档');kv(summary,'额外盘口余量',p.depthHeadroomEnabled?`开启，占用上限${p.maxDepthUsagePct}%（含费）`:'关闭，仅检查限价内完整深度');kv(summary,'最低份额',p.minOrderPolicy==='venue'?'仅提示，允许尝试，由平台最终判断':'本地严格校验');kv(summary,'明确零成交后重试',p.fokRetryEnabled?`最多${p.fokMaxRetries}次（不含首次），间隔${p.fokRetryIntervalMs}ms，原机会${p.fokRetryWindowMs}ms内`:'关闭，本场同方向只试一次');}
+  if(c.executionPolicy){const p=c.executionPolicy;kv(summary,'订单成交要求','FOK整单成交或零成交，允许限价内跨档');kv(summary,'额外盘口余量',p.depthHeadroomEnabled?`开启，占用上限${p.maxDepthUsagePct}%（含费）`:'关闭，仅检查限价内完整深度');kv(summary,'最低份额',p.minOrderPolicy==='venue'?'仅提示，允许尝试，由平台最终判断':'本地严格校验');kv(summary,'明确零成交后重试',p.firstSubmissionOnly?'T121 每场仅尝试一次，零成交不重试':p.fokRetryEnabled?`最多${p.fokMaxRetries}次（不含首次），间隔${p.fokRetryIntervalMs}ms，原机会${p.fokRetryWindowMs}ms内`:'关闭，本场同方向只试一次');}
   kv(summary,'首档设定 / 最大单笔总风险',`${money(c.plan.baseAmount)} / ${money(c.plan.maxOrder)} U`);
   if(c.plan.amountMode==='principal'){kv(summary,'整轮本金 / 手续费预留',`${money(c.plan.principalRound)} / ${c.plan.amountsReady?money(c.plan.feeReserveRound):'待核验'} U`);kv(summary,'下一笔本金 / 手续费预留',`${money(c.plan.nextPrincipal??c.plan.nextAmount)} / ${c.plan.amountsReady?money(c.plan.nextFeeReserve):'待核验'} U`);}
   kv(summary,c.plan.maxLevels===11?'完整11笔最坏累计':'单笔含费预算',`${money(c.plan.fullRound)} U`);
@@ -633,7 +645,8 @@ function renderCapital(parent,c,title){
   if(reasons.length){const list=el('ul',undefined,'warning');[...new Set(reasons)].forEach(v=>list.append(el('li',v)));parent.append(list);}
   parent.append(el('p',c.plan.meaning,'muted'));if(c.executionPreview){parent.append(el('h3','下一笔真实订单检查（不代表入场信号）'));c.executionPreview.forEach(v=>parent.append(el('p',`${v.side}：${v.allowed?'本地执行检查通过，平台仍可拒绝':'不可执行'} · ${v.message}`,v.allowed?'muted':'warning')));}const wrap=el('div',undefined,'table-wrap');
   table(wrap,['档位',c.plan.amountMode==='principal'?'本金 / 费用预留 / 总风险 U':'含费预算 / U','全损累计 / U','按已填硬限额'],c.plan.levels.map(v=>[`${v.level} 档`,c.plan.amountMode==='principal'?`${money(v.principal??v.nominalAmount)} / ${c.plan.amountsReady?money(v.feeReserve):'待核验'} / ${money(v.budget)}`:money(v.budget),money(v.cumulative),!c.plan.amountsReady?'费用待核验':v.blockingLabels.length?v.blockingLabels.join('、')+'不足':'兼容']),'');parent.append(wrap);
-  parent.append(el('p','暂停或网络中断后保留未完成轮次；先核对UNKNOWN与持仓，再恢复原实例并明确开启。gapReset仍按导入策略定义执行。','muted'));
+  if(c.executionPolicy?.firstSubmissionOnly)parent.append(el('p','T121：窗口到期保留档位。判断中断超过 10 秒或跳场会清窗口并结束当前轮；已有未决或持仓先对账。','muted'));
+  else parent.append(el('p','暂停或网络中断后保留未完成轮次；先核对UNKNOWN与持仓，再恢复原实例并明确开启。gapReset仍按导入策略定义执行。','muted'));
 }
 function renderAccounting(){
   const box=$('#money-breakdown'),cycle=$('#cycle-summary');box.replaceChildren();cycle.replaceChildren();const c=state.capital;if(!c){empty(box,'激活策略后展示账户与资金口径');empty(cycle,'暂无轮次');return;}

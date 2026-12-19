@@ -39,7 +39,7 @@ def build(output: Path, core_dir=None):
         (target.parent / "__init__.py").write_text(
             '"""Minimal namespace for the portable strategy core."""\n'
         )
-        for name in core.bundle.HASHED_RUNTIME_FILES:
+        for name in core.files:
             shutil.copyfile(core.directory / name, target / name)
         shutil.copytree(ROOT/'src/arb_research/execution_telemetry', target.parent/'execution_telemetry',
                         ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
@@ -58,7 +58,7 @@ def build(output: Path, core_dir=None):
             "from arb_research.portable_strategy.bundle import runtime_descriptor;"
             "from arbitrage_live_v2.core import PortableCore;"
             "c=PortableCore();c.require();assert c.descriptor==runtime_descriptor();"
-            "print(json.dumps(c.descriptor,sort_keys=True))"
+            "print(json.dumps(c.descriptors,sort_keys=True))"
         )
         check = subprocess.run(
             [sys.executable, "-I", "-S", "-B", "-c", code, str(stage / "src")],
@@ -67,12 +67,13 @@ def build(output: Path, core_dir=None):
             timeout=15,
             check=True,
         )
-        if json.loads(check.stdout) != descriptor or descriptor != core.bundle.runtime_descriptor():
+        core.require()
+        if json.loads(check.stdout) != core.descriptors:
             raise RuntimeError("Core changed during build; no release was produced")
         manifest = dict(
             application="arbitrage-live-v2",
             version=__version__,
-            runtime=descriptor,
+            runtime=descriptor, runtimes=core.descriptors,
             contents={
                 p.relative_to(stage).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
                 for p in sorted(stage.rglob("*"))

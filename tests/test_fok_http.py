@@ -17,9 +17,11 @@ MSG = fok_receipt.MESSAGE
 REFERENCE = '0x' + 'ba' * 32
 WITH_ID = dict(error=MSG, orderID=REFERENCE)
 STRUCTURED = dict(success=False, errorMsg=MSG, orderID='', status='', makingAmount='', takingAmount='')
+POST_ONLY = dict(error='post-only mode: only post-only orders and cancels are allowed',
+                 code='post_only_mode', retry_after_seconds=79)
 
 
-def mock_submit(env, monkeypatch, status, body):
+def mock_submit(env, monkeypatch, status, body, *, headers=None):
     calls = []
     def respond(req):
         calls.append(req.url.path)
@@ -27,7 +29,7 @@ def mock_submit(env, monkeypatch, status, body):
             raise httpx.ReadTimeout('mock timeout')
         if isinstance(body, str):
             return httpx.Response(status, text=body)
-        return httpx.Response(status, json=body)
+        return httpx.Response(status, json=body, headers=headers)
 
     channel = SyncTransport(base_url='https://mock.invalid')
     def post(signed):
@@ -56,6 +58,12 @@ def mock_submit(env, monkeypatch, status, body):
     (400, {'error':MSG,'orderID':'x'}, False), (400, {'error':MSG,'tradeIDs':['x']}, False),
     (400, {'error':MSG,'code':'unexpected'}, False), (403, {'error':MSG}, False),
     (400, {'error':MSG+' extra'}, False), (503, {'error':MSG}, False),
+    (503, dict(POST_ONLY, orderID=REFERENCE), False), (503, dict(POST_ONLY, tradeIDs=['t']), False),
+    (503, dict(POST_ONLY, status='matched'), False), (503, dict(POST_ONLY, takingAmount='1'), False),
+    (503, dict(POST_ONLY, retry_after_seconds=True), False), (503, dict(POST_ONLY, retry_after_seconds=-1), False),
+    (503, dict(POST_ONLY, error='service unavailable'), False), (503, dict(POST_ONLY, code='not_known'), False),
+    (400, POST_ONLY, False), (503, {'code':'post_only_mode'}, False),
+    (200, dict(STRUCTURED, errorMsg=POST_ONLY['error']), False),
     (200, dict(STRUCTURED, takingAmount='1'), False), (200, dict(STRUCTURED,tradeIDs=['x']), False),
     (None, None, False)])
 def test_fok_reply_applied_once_without_advancing(env, monkeypatch, status, body, definite):
@@ -93,6 +101,93 @@ def test_fok_reply_applied_once_without_advancing(env, monkeypatch, status, body
             assert ack['httpStatus']==400
 
 
+@pytest.mark.parametrize('headers,delay', [(None,79), ({'Retry-After':'91'},91), ({'Retry-After':'5'},79)])
+def test_post_only_503_keeps_live_and_blocks_all_buys_without_replaying(env, monkeypatch, headers, delay):
+    calls = mock_submit(env, monkeypatch, 503, POST_ONLY, headers=headers)
+    key = activate(env, sizing='martin11')
+    env.engine.configure(dict(fokRetryEnabled=True))
+    with env.store.transaction() as s:
+        s['instances'][key]['account']['step'] = 2
+    env.engine.sync_wallet()
+    env.engine.enable('开启真实交易')
+    env.engine.tick()
+    drain(env.engine)
+    state = env.store.read()
+    order, = state['orders'].values()
+    assert calls == ['/order'] and env.engine.live_enabled
+    assert order['status'] == 'REJECTED' and order['reserve'] == '0'
+    assert order['receipt']['body'] == POST_ONLY and order['receipt']['bytes'] == 122
+    assert order['rejectionCode'] == 'post_only_mode'
+    inst = state['instances'][key]
+    assert not inst.get('executionRetry') and not inst['account']['pending'] and inst['account']['step'] == 2
+    assert not state['fills'] and not state['positions'] and not state['cycles']
+    end = NOW + delay * 1000000
+    assert state['postOnlyUntilUs'] == end
+    report = audit_history.report(env.store, dict(startUs=NOW-1,endUs=NOW+1,view='order'))
+    event = next(e for e in report['slots'][0]['events'] if e['type']=='ORDER_ACK')
+    result = diagnostics.report(env.engine)['entryDecision']['executionResults'][0]
+    for data in (event, result):
+        assert data['receipt'] == order['receipt'] and data['code'] == 'post_only_mode'
+        assert data['waitSeconds'] == delay and data['httpStatus'] == 503
+    for at in (end-1000000, end):
+        env.transport.clock = env.engine.clock = lambda: at
+        env.feed.value = snapshot(now=at)
+        env.engine.sync_wallet()
+        env.engine.tick()
+        drain(env.engine)
+        checks = env.engine.state()['readiness']['checks']
+        assert any(c['id']=='post_only' for c in checks) == (at < end)
+        assert calls == ['/order'] and len(env.store.read()['orders']) == 1
+        if at < end:
+            event = next(e for e in env.store.events() if e['type']=='ENTRY_CHECK' and e['atUs']==at)
+            assert event['details']['code']=='post_only' and 'recoveryStage' not in event['details']
+    env.engine.pause()
+    assert not env.engine.live_enabled
+
+
+@pytest.mark.parametrize('restart', [True, False])
+@pytest.mark.parametrize('first_during_hold', [True, False])
+def test_post_only_next_market_has_fresh_checks_and_no_replay(env, monkeypatch, restart, first_during_hold):
+    from arbitrage_live_v2.engine import Engine
+    from arbitrage_live_v2 import manual_test
+    original_submit = env.transport.submit
+    calls = mock_submit(env, monkeypatch, 503, dict(POST_ONLY, retry_after_seconds=230))
+    key = activate(env, sizing='martin11', live=True)
+    env.engine.tick()
+    drain(env.engine)
+    old, = env.store.read()['orders'].values()
+    env.transport.submit = original_submit
+    if restart:
+        env.engine.close()
+        env.engine = Engine(env.store, env.core, env.feed, transport=env.transport,
+                            allow_live=True, clock=lambda: NOW)
+        assert not env.engine.live_enabled
+    for secs in [229, 230]:
+        now = NOW + secs*1000000
+        env.engine.clock = env.transport.clock = lambda: now
+        snap = snapshot(now=now)
+        if not first_during_hold and secs == 229:
+            for book in snap['books'].values():
+                book['asks'] = [['.60','10000']]
+        snap['market'].update(marketId='second', startUs=START+300000000, endUs=START+600000000)
+        snap['feed']['opens'][str(START+300000000)] = dict(price=100, receivedUs=START+300000000)
+        env.feed.value = snap
+        env.engine.sync_wallet()
+        if restart and secs == 229:
+            with pytest.raises(Rejected, match='暂时只允许挂单'):
+                manual_test.preview(env.engine,dict(side='UP'))
+            env.engine.enable('开启真实交易')
+        env.engine.tick()
+        drain(env.engine)
+        assert env.engine.live_enabled and env.transport.posts == int(secs == 230 and not first_during_hold)
+    if first_during_hold:
+        assert '首个可成交机会已过去' in env.store.read()['instances'][key]['reason']
+        return
+    new, = [o for o in env.store.read()['orders'].values() if o['id'] != old['id']]
+    assert new['market']['marketId']=='second' and old['budget']==new['budget'] and not new.get('retryOf')
+    assert calls==['/order'] and env.store.read()['instances'][key]['account']['step']==0
+
+
 def legacy(env, monkeypatch):
     key, instance, before, reader = install_reader(env, monkeypatch)
     with env.store.transaction() as s:
@@ -102,6 +197,52 @@ def legacy(env, monkeypatch):
         for k in ('makerAmount','takerAmount'):
             order['prepared'][k]=order['execution'][k]
     return key, instance, before, reader
+
+
+@pytest.mark.parametrize('conflict', [None, 'trades', 'opens', 'timeout', 'identity'])
+def test_masked_503_v3_only_operator_can_release_after_matching_account_check(env, monkeypatch, conflict):
+    key, instance, before, reader = legacy(env, monkeypatch)
+    with env.store.transaction() as s:
+        order = s['orders'][key]
+        label = 'HTTP 状态或响应格式不符合拒单规则'
+        order.update(receiptPolicyVersion=3, accountIdentity=recovery.order_identity(order),
+                     reason=f'{label}，保持UNKNOWN，禁止自动重试',
+                     receipt=dict(version=3, reason='unsupported', message=label, responses=1, format='json',
+                                  httpStatus=503, bytes=122, otherFields=1,
+                                  body=dict(code='[已隐藏]', error='[已隐藏] orders and [已隐藏]'),
+                                  extra=[dict(field='[其他字段]', type='number')]))
+    assert env.engine.state()['orders'][0]['legacyReview']['kind'] == 'masked_503'
+    for delta in [dict(responses=2), dict(bytes=123), dict(version=4), dict(httpStatus=502), dict(extra=[])]:
+        assert not recovery.legacy_candidate(s, dict(order, receipt=dict(order['receipt'], **delta)))
+    for delta in [dict(pendingSettlementIds=['x']),dict(confirmedCost='1'),dict(remoteId='x'),dict(tradeIds=['x'])]:
+        assert not recovery.legacy_candidate(s, dict(order, **delta))
+    with pytest.raises(Rejected, match='本场结束'):
+        env.engine.review_legacy_rejection(key, fok_receipt.POST_REVIEW)
+    env.engine.clock = lambda: order['market']['endUs'] + 1
+    env.engine.reconcile(key)
+    drain(env.engine)
+    money_unchanged(env, key, instance, before)
+    with pytest.raises(Rejected, match='明确确认'):
+        env.engine.review_legacy_rejection(key, fok_receipt.CONFIRMATION)
+    if conflict == 'identity':
+        monkeypatch.setattr(env.engine, '_identity', lambda: None)
+        with pytest.raises(Rejected):
+            env.engine.review_legacy_rejection(key, fok_receipt.POST_REVIEW)
+    else:
+        if conflict == 'timeout':
+            reader.list_open_orders = lambda: (_ for _ in ()).throw(TimeoutError())
+        elif conflict:
+            getattr(reader, conflict).append(SimpleNamespace(market=order['market']['conditionId'], asset_id=order['tokenId']))
+        env.engine.review_legacy_rejection(key, fok_receipt.POST_REVIEW)
+        drain(env.engine)
+    after = env.store.read()['orders'][key]
+    assert after['status'] == ('UNKNOWN' if conflict else 'REJECTED')
+    if not conflict:
+        assert after['rejectionCode']=='legacy_503_reviewed' and after['receipt']==order['receipt']
+        with pytest.raises(Rejected):
+            env.engine.review_legacy_rejection(key, fok_receipt.POST_REVIEW)
+    money_unchanged(env, key, instance, before, frozen=bool(conflict))
+    env.store.verify_events()
 
 
 @pytest.mark.parametrize('conflict', [None, 'trades', 'opens', 'timeout'])

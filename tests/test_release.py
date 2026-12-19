@@ -40,11 +40,12 @@ def test_release_hashes_and_offline_activation_without_research_or_site_packages
         if p.is_file()
     }
     assert research == {"__init__.py", "portable_strategy/README.md"} | {
-        "portable_strategy/" + name for name in env.core.bundle.HASHED_RUNTIME_FILES
+        "portable_strategy/" + name for name in env.core.files
     } | {
         'execution_telemetry/' + name for name in ('__init__.py', 'contract.py', 'storage.py', 'observer.py')
     }
     assert manifest["runtime"] == env.core.descriptor
+    assert manifest["runtimes"] == env.core.descriptors
     fixture = tmp_path / "synthetic.json"
     fixture.write_text(json.dumps(dict(bundle=bundle(env.core), snapshot=snapshot(), now=NOW)))
     code = """
@@ -68,6 +69,19 @@ try:
     state=engine.state()
     assert state['core']['ready'] and not state['liveEnabled']
     assert not state['orders'] and not state['positions']
+    t121 = core.t121_bundle.build_bundle('T121_S147_H4')
+    engine.import_bundle(json.dumps(t121).encode())
+    engine.activate(t121['contentHash'])
+    start = payload['snapshot']['market']['startUs']
+    candles = core.t121.CandleBuffer()
+    for i in range(1,106):
+        at = start-i*60000000
+        candles.accept(dict(openUs=at,endUs=at+60000000,open=100,high=102,low=99,close=101,
+                            volume=2 if i<=5 else 1),start)
+    payload['snapshot']['data'] = {'t121':candles}
+    engine.tick(payload['snapshot'],payload['now'] + 1000000)
+    assert store.read()['instances'][store.read()['active']]['observer']['window']['side']=='UP'
+    assert engine.state()['entryStatus']['available'] and not engine.live_enabled
     assert all(not name.startswith(('httpx','websockets','polymarket','arb_research.live')) for name in sys.modules)
     print(json.dumps(dict(core=core.descriptor,mode='observe',orders=len(state['orders']))))
 finally:

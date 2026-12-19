@@ -63,7 +63,14 @@ class Features:
         core.require()
         shared = importlib.import_module("arb_research.portable_strategy.features")
         self.state = shared.FeatureState()
+        # Inventory keeps just 62 minutes for trend aggregation. T121 needs the
+        # previous 105 closed minutes, including their original receipt times.
+        self.volume_minutes = {}
+        self.needs_volume_seed = bool(saved and 'volumeMinutes' not in saved)
+        self._buffer_class = core.t121.CandleBuffer
+        self._buffer = None
         if saved:
+            self.volume_minutes = deepcopy(saved.get('volumeMinutes', {}))
             for key, state in saved["trends"].items():
                 tf, period, factor = key.split(":")
                 self.state.trends[(int(tf), int(period), float(factor))].s = state
@@ -75,6 +82,16 @@ class Features:
     @property
     def minutes(self):
         return self.state.minutes
+
+    def __deepcopy__(self, memo):
+        # A staged repair may not mutate the last published buffer (it also
+        # owns a lock). Rebuild it on the next snapshot after the atomic swap.
+        clone = object.__new__(type(self))
+        clone.state = deepcopy(self.state, memo)
+        clone.volume_minutes = self.volume_minutes.copy()
+        clone.needs_volume_seed = self.needs_volume_seed
+        clone._buffer_class, clone._buffer = self._buffer_class, None
+        return clone
 
     @staticmethod
     def validate_bar(tf, bar, received):
@@ -89,8 +106,22 @@ class Features:
         ):
             raise Rejected("OHLC边界不一致")
 
+    def _record_volume(self, bar, received):
+        if 'volume' not in bar:
+            return
+        key = str(bar['openUs'])
+        if key not in self.volume_minutes:
+            self.volume_minutes[key] = dict(bar, receivedUs=received)
+            self._buffer = None
+            if len(self.volume_minutes) > 130:
+                del self.volume_minutes[min(self.volume_minutes, key=int)]
+
     def push(self, tf, bar, received):
         self.validate_bar(tf, bar, received)
+        if tf == 1:
+            # REST can backfill volume for an older checkpoint without
+            # reapplying those prices to ATR/EMA or changing first receipt.
+            self._record_volume(bar, received)
         if bar["endUs"] <= self.state.last_end[tf]:
             return False
         self.state._push(tf, bar, received)
@@ -103,15 +134,25 @@ class Features:
         if self.state.last_end[1] and bar['openUs'] != self.state.last_end[1]:
             raise Rejected('分钟线不连续，须先补齐缺口')
         self.state.accept_bar(bar, received)
+        self._record_volume(bar, received)
         return True
 
     def snapshot(self):
-        return deepcopy(dict(rows=self.state.rows, ema=self.state.ema, five=self.state.five))
+        data = deepcopy(dict(rows=self.state.rows, ema=self.state.ema, five=self.state.five))
+        if self.volume_minutes:
+            if self._buffer is None:
+                buffer = self._buffer_class()
+                for bar in self.volume_minutes.values():
+                    buffer.accept(bar, bar['receivedUs'])
+                self._buffer = buffer
+            data['t121'] = self._buffer
+        return data
 
     def checkpoint(self):
         return deepcopy(
             dict(
                 continuousVersion=1,
+                **({} if self.needs_volume_seed else {'volumeMinutes': self.volume_minutes}),
                 trends={
                     f"{tf}:{period}:{factor:g}": t.s for (tf, period, factor), t in self.state.trends.items()
                 },
@@ -313,7 +354,7 @@ class Feed:
             health = deepcopy(self.health)
             if clock["status"] not in {"synced", "unsynced"}:
                 health["clock_sync"] = dict(health.get("clock_sync", {}), status="blocked", atUs=clock["atUs"], error=clock.get("detail", "等待可靠的应用自动校时"))
-            return deepcopy(
+            result = deepcopy(
                 dict(
                     market=self.market,
                     books={side: decision_book(dict(book, clockUncertaintyUs=clock["uncertaintyUs"])) for side, book in self.books.items() if not self._awaiting_stream},
@@ -331,12 +372,13 @@ class Feed:
                         publicRecovery=public_view(self.recovery.snapshot()),
                         candles=dict(lastEndUs=end, blocked=gap, recent=candle_recovery.public(self.candle_repair)),
                     ),
-                    data=self.features.snapshot() if self.features and not gap else dict(rows={}, ema={}, five={}),
                     fee=self.fee,
                     labels=self.labels,
                     health=health,
                 )
             )
+            result['data'] = self.features.snapshot() if self.features and not gap else dict(rows={}, ema={}, five={})
+            return result
 
     def _diagnostic_books(self):
         result = {}
@@ -590,7 +632,10 @@ class Feed:
                 if tf != 1 and end == cutoff:
                     continue
                 gap = (cutoff - end) // width
-                limit = min(500, max(20 if tf == 1 else 2, gap + 2)) if end else 500
+                minimum = 2
+                if tf == 1:
+                    minimum = 131 if staged.needs_volume_seed else 20
+                limit = min(500, max(minimum, gap + 2)) if end else 500
                 params = dict(symbol='BTCUSDT', interval=interval, limit=limit)
                 rows = await self.get(BINANCE + '/api/v3/klines', params)
                 if generation != self.time_basis.generation or self.features is not original:
@@ -604,6 +649,7 @@ class Feed:
                     if tf == 1:
                         staged.minutes[str(bar['openUs'])] = bar
                 if tf == 1:
+                    staged.needs_volume_seed = False
                     opens = prices
                     loaded = len(bars)
             with self.lock:
@@ -725,14 +771,14 @@ class Feed:
                         self.opens = dict(sorted(self.opens.items(), key=lambda x: int(x[0]))[-20:])
                         if k["x"] is True and self.features:
                             self.features.minute(
-                                dict(
+                                candle_recovery.with_volume(dict(
                                     openUs=opened,
                                     endUs=(int(k["T"]) + 1) * 1000,
                                     open=float(k["o"]),
                                     high=float(k["h"]),
                                     low=float(k["l"]),
                                     close=float(k["c"]),
-                                ),
+                                ), k.get('v')),
                                 received,
                             )
                 if payload["e"] == "kline" and payload["k"]["x"] is True:

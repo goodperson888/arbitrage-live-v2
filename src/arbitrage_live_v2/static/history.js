@@ -68,6 +68,8 @@
       if(stage[x.stage])facts.push(`判断阶段：${stage[x.stage]}`);
       if(x.spot)facts.push(`Spot ${x.spot} / 开盘 ${x.anchor??'—'}`);
       if(x.barEndUs)facts.push(`指标收盘 ${time(x.barEndUs)}`);
+      if(x.volumeMinutes!==undefined)facts.push(`T121 量价分钟线 ${x.volumeMinutes}/105`);
+      if(x.volumeBTC!==undefined)facts.push(`上根五分钟成交量 ${x.volumeBTC} BTC`);
       if(x.probeQuotePassed===false)facts.push('本次 1U 理论报价深度不足，未进入档位扩额');
       if(x.probeAtUs)facts.push(`首次 1U 探测 ${time(x.probeAtUs)}${x.probeAllowed===false?'（EMA 拒绝）':''}`);
       if(b){
