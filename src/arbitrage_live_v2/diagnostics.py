@@ -83,7 +83,7 @@ def clock_view(value):
     result = integer_fields(value, ("atUs", "uncertaintyUs", "toleranceUs", "offsetLowerUs", "offsetUpperUs",
                                     "estimatedOffsetUs", "measurementUncertaintyUs", "policyVersion", "generation",
                                     "localAtUs", "localErrorBoundUs", "compensationUs", "sampleId",
-                                    "anchorDeltaUs", "previousBoundUs"))
+                                    "anchorDeltaUs", "previousBoundUs", "scheduleLagUs", "requestUs"))
     if value.get('anchorReason') in {'initial', 'rollback', 'correction'}:
         result['anchorReason'] = value['anchorReason']
     result["status"] = value.get("status") if value.get("status") in {"synced", "skewed", "unreliable", "unsynced", "expired"} else "unsynced"

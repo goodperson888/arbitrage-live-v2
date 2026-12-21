@@ -141,6 +141,9 @@ class NetworkSettings:
         self.public_enabled, self.checker = public_enabled, checker
         self.lock = threading.RLock()
         self.restart_required = False
+        self.pending = None
+        self.switch_failed = False
+        self.revision = 0
         self.diagnostic = None
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="v2-network-check")
         self.future = None
@@ -151,17 +154,28 @@ class NetworkSettings:
         with self.lock:
             return deepcopy(dict(version=1, active=self.active, saved=saved or self.active,
                                  source=self.source, startupOverride=self.source in {"cli", "environment"},
-                                 publicEnabled=self.public_enabled, restartRequired=self.restart_required,
+                                 publicEnabled=self.public_enabled, restartRequired=self.restart_required and not self.pending,
+                                 applying=bool(self.pending),
                                  diagnostic=self.diagnostic))
 
-    def save(self, value):
+    def save(self, value, *, hot=False):
         value = normalize(value)
         with self.store.transaction() as state:
             with self.lock:
                 state["networkConfig"] = value
-                self.store.event("NETWORK_CONFIG_SAVED", config=value, configHash=digest(value), restartRequired=value != self.active)
-                self.restart_required = value != self.active
+                changed = value != self.active or self.switch_failed
+                self.pending = value if hot and changed else None
+                self.store.event("NETWORK_CONFIG_SAVED", config=value, configHash=digest(value),
+                                 restartRequired=changed and not hot, applying=bool(self.pending))
+                self.restart_required = changed
         return self.snapshot()
+
+    def applied(self):
+        with self.store.transaction(), self.lock:
+            self.store.event('NETWORK_CONFIG_APPLIED', configHash=digest(self.pending))
+            self.active, self.source = self.pending, 'saved'
+            self.revision += 1
+            self.restart_required, self.pending, self.switch_failed = False, None, False
 
     def test(self, value):
         value = normalize(value)

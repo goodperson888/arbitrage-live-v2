@@ -472,6 +472,13 @@ class VenueTransport:
         # A cancellation response is not evidence that an earlier fill did not occur.
         return self.reconcile(order)
 
+    def switch_proxy(self, proxy):
+        # The host drains all SDK jobs before entering. Keep only the in-memory
+        # credentials, never a prepared signature or a client bound to the old route.
+        with self._connect_lock:
+            self.close()
+            self.proxy = proxy
+
     def close(self):
         self.metadata.close()
         if self.read_client and self.read_client is not self.client:

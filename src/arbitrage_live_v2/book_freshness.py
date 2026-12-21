@@ -9,7 +9,34 @@ from .common import Rejected, dec, digest
 from .time_sync import cache_evidence
 
 POLICY_VERSION = 2
-VERIFY_INTERVAL_SECONDS = .5
+# Timers schedule a refresh only. They never renew the evidence themselves.
+BOOK_RETRY_BASE_SECONDS = .6
+BOOK_RETRY_MAX_SECONDS = 4
+
+
+def renewal_wait(book, check, now):
+    """Seconds until the next REST attempt; keep ~1s of the 2s budget for I/O."""
+    retry = check.get('nextRetryUs') or 0
+    if retry > now:
+        return (retry - now) / 1e6
+    if not book or (check.get('status') == 'blocked' and book.get('verification')):
+        return 0
+    # Only the feed can install a proof. Its integrity is checked again by
+    # decision_book for each decision, regardless of this scheduling hint.
+    proof = book.get('verification')
+    evidence = proof or book
+    age = max(now - evidence['sourceUs'], now - evidence['receivedUs'])
+    if age < 0:
+        return 0
+    # A full REST proof has whole-second Date precision. Requests in the
+    # same second cannot advance it. Also recheck market metadata on busy WS.
+    deadline = 1_000_000 if proof else 850_000
+    metadata = check.get('lastConfirmedUs', 0) + 15_000_000
+    if check.get('status') == 'superseded':
+        metadata = max(metadata, check['atUs'] + 750_000)
+    return max(0, min(deadline - age, metadata - now)) / 1e6
+
+
 REASONS = {
     "clock": "等待公开校时后核验完整盘口",
     "timing": "盘口核验耗时过长或本机时间发生跳变",

@@ -146,7 +146,11 @@ def test_direction_blocks_deduplicated_until_same_instance_sends(env):
     assert env.engine.state()['streamHealth']['blockedSeconds'] == 1
     blocks.record(owner, snap['market'], NOW)
     blocks.record('other', snap['market'], NOW, sent=True)
-    assert diagnostics.report(env.engine)['streamHealth'] == dict(blockedSeconds=1, unsentRounds=1)
+    health = diagnostics.report(env.engine)['streamHealth']
+    quality = health.pop('scheduling')
+    assert health == dict(blockedSeconds=1, unsentRounds=1)
+    assert quality['blockedSamples'] == quality['bookBlocks'] == 1
+    assert quality['walletBlocks'] == quality['clockBlocks'] == 0
     snap['books'] = snapshot()['books']
     env.engine.tick(now=NOW+1_000_000)
     drain(env.engine)

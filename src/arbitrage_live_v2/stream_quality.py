@@ -1,6 +1,7 @@
 """Local-only feed telemetry. Immutable intervals, no message log or worker I/O."""
 from collections import deque
 from math import ceil
+from threading import Lock
 from time import monotonic
 from typing import NamedTuple
 
@@ -78,3 +79,29 @@ def summarize(now, rows):
                            processing=_distribution(r.processing for r in active),
                            samplerLate=_distribution(r.late for r in recent)))
     return result
+
+
+class SchedulingQuality:
+    """Bounded, process-local timing samples, with no order or account identifiers."""
+
+    def __init__(self, clock=monotonic):
+        self.clock, self.lock = clock, Lock()
+        self.rows = {k: deque(maxlen=2000) for k in ('decision', 'clock', 'wallet', 'blocked')}
+
+    def add(self, kind, *values):
+        with self.lock:
+            self.rows[kind].append((self.clock(), values))
+
+    def snapshot(self):
+        with self.lock:
+            cutoff = self.clock() - 1800
+            data = {k: [row for at, row in rows if at > cutoff] for k, rows in self.rows.items()}
+        return dict(windowSeconds=1800,
+                    gridLag=_distribution(x[0] for x in data['decision']),
+                    clockLag=_distribution(x[0] for x in data['clock']),
+                    clockRequest=_distribution(x[1] for x in data['clock']),
+                    walletQueue=_distribution(x[0] for x in data['wallet']),
+                    blockedSamples=len(data['blocked']),
+                    clockBlocks=sum(x[0] for x in data['blocked']),
+                    bookBlocks=sum(x[1] for x in data['blocked']),
+                    walletBlocks=sum(x[2] for x in data['blocked']))

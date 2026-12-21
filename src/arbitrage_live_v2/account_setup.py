@@ -12,6 +12,7 @@ JOB = "credentials:wallet"
 class AccountSetup:
     def __init__(self, engine):
         self.engine = engine
+        self.task_id = 0
         self.status = dict(status="idle", message="填写私钥和官网交易钱包地址后，可在本机生成／恢复交易API凭据")
 
     def snapshot(self):
@@ -20,8 +21,8 @@ class AccountSetup:
 
     def clock(self, generation=None):
         engine = self.engine
-        now = engine.clock()
         sync = engine.feed.snapshot()["feed"].get("timeSync", {})
+        now = engine.clock()
         basis = getattr(engine.feed, "time_basis", None)
         current = sync.get("generation", 0)
         if (sync.get("status") != "synced" or sync.get("uncertaintyUs", 1_000_001) > 500_000
@@ -56,7 +57,9 @@ class AccountSetup:
             transport = engine.transport
             with engine.store.transaction():
                 engine.store.event("CREDENTIAL_BOOTSTRAP_STARTED", mode=mode)
-            self.status = dict(status="running", message="正在生成／恢复交易API；页面保持观察模式，请勿重复提交")
+            self.task_id += 1
+            task_id = self.task_id
+            self.status = dict(taskId=task_id, status="running", message="正在生成／恢复交易API；页面保持观察模式，请勿重复提交")
 
             def work():
                 try:
@@ -75,14 +78,14 @@ class AccountSetup:
                             raise BootstrapError("生成结果与原账户不一致，原凭据未修改")
                         transport.configure_credentials(generated)
                         engine._credentials_changed(state, "CREDENTIAL_BOOTSTRAP_SUCCEEDED", identity)
-                        self.status = dict(status="succeeded", message="交易API凭据已保存到本次进程，敏感输入已清空。请点击“只读核对余额”；尚未开启实盘。")
+                        self.status = dict(taskId=task_id, status="succeeded", message="交易API凭据已保存到本次进程，敏感输入已清空。请点击“只读核对余额”；尚未开启实盘。")
                 except Exception as exc:
                     runtime_errors.capture(engine.store, 'credentials', exc)
                     # Provider errors can contain keys, response bodies and signed headers.
                     message = str(exc) if isinstance(exc, BootstrapError) else "生成／恢复失败，原本地凭据未修改；请检查账户、应用校时与本地代理"
                     with engine.lock, engine.store.transaction():
-                        self.status = dict(status="failed", message=message)
+                        self.status = dict(taskId=task_id, status="failed", message=message)
                         engine.store.event("CREDENTIAL_BOOTSTRAP_FAILED", reason=message)
 
             engine.jobs[JOB] = engine.pool.submit(work)
-            return dict(queued=True)
+            return dict(queued=True, taskId=task_id)

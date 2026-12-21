@@ -152,7 +152,7 @@ def test_automatic_rebuild_joins_old_tasks_waits_for_evidence_and_preserves_ever
             return self
 
         async def __aexit__(self, *_):
-            assert len(canceled) == len(clients) * 4
+            assert len(canceled) == len(clients) // 2 * 4
             closed.append(self)
 
     async def channel():
@@ -183,7 +183,7 @@ def test_automatic_rebuild_joins_old_tasks_waits_for_evidence_and_preserves_ever
                 feed._health("binance", "reconnecting", failure=dict(failureCode="timeout"))
             ticks[0] = 61
             await asyncio.wait_for(until(lambda: len(started) == 8), 1)
-            assert closed == clients[:1] and canceled == [1] * 4
+            assert closed == clients[:2][::-1] and canceled == [1] * 4
             value = feed.snapshot()
             assert value["market"] is None and not value["books"] and not value["fee"]
             assert value["feed"]["timeSync"]["status"] != "synced"
@@ -210,7 +210,7 @@ def test_automatic_rebuild_joins_old_tasks_waits_for_evidence_and_preserves_ever
         finally:
             feed.stop_event.set()
             await asyncio.wait_for(task, 1)
-        assert closed == clients and canceled == [1] * 4 + [2] * 4
+        assert closed == clients[:2][::-1] + clients[2:4][::-1] and canceled == [1] * 4 + [2] * 4
         assert not [t for t in asyncio.all_tasks() if t is not asyncio.current_task() and not t.done()]
 
     asyncio.run(run())

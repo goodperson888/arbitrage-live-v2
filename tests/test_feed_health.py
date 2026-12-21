@@ -135,7 +135,8 @@ def test_report_distinguishes_shared_timeout_from_clock_error_and_preserves_expi
     assert connectivity({}, feed.clock, online=False)["code"] == "offline"
 
 
-def test_public_reconnect_replaces_clients_and_joins_old_tasks_without_account_io(env, monkeypatch):
+@pytest.mark.parametrize('route', [None, profile('direct'), profile(proxy_url='http://127.0.0.1:8899')])
+def test_public_reconnect_replaces_clients_and_joins_old_tasks_without_account_io(env, monkeypatch, route):
     feed = Feed(env.core, env.store, proxy="http://127.0.0.1:7897")
     clients, closed, started, canceled = [], [], [], []
     before = env.store.read()
@@ -168,16 +169,19 @@ def test_public_reconnect_replaces_clients_and_joins_old_tasks_without_account_i
 
     async def run():
         task = asyncio.create_task(feed.run())
-        await asyncio.wait_for(until(lambda: len(clients) == 1 and len(started) == 4), timeout=1)
+        await asyncio.wait_for(until(lambda: len(clients) == 2 and len(started) == 4), timeout=1)
         feed.market, feed.books, feed.fee = snapshot()["market"], snapshot()["books"], snapshot()["fee"]
-        result = await asyncio.to_thread(feed.request_reconnect)
+        assert feed.http is not feed.clock_http
+        result = await asyncio.to_thread(feed.request_reconnect, profile=route)
         assert result["queued"] and not result["liveEnabled"]
         assert feed.market is None and not feed.books and feed.fee is None
-        await asyncio.wait_for(until(lambda: len(clients) == 2 and len(started) == 8), timeout=1)
-        assert closed == clients[:1] and len(canceled) == 4
+        await asyncio.wait_for(until(lambda: len(clients) == 4 and len(started) == 8), timeout=1)
+        assert feed.proxy == (route['proxyUrl'] if route else 'http://127.0.0.1:7897')
+        assert feed.http is clients[2] and feed.clock_http is clients[3]
+        assert closed == clients[:2][::-1] and len(canceled) == 4
         feed.stop_event.set()
         await asyncio.wait_for(task, timeout=1)
-        assert closed == clients and len(canceled) == 8
+        assert closed == clients[:2][::-1] + clients[2:4][::-1] and len(canceled) == 8
         assert not [t for t in asyncio.all_tasks() if t is not asyncio.current_task() and not t.done()]
 
     asyncio.run(run())

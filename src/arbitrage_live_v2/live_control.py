@@ -4,7 +4,7 @@ VERSION = 2
 MESSAGES = {
     "user_pause": "用户暂停实盘，已有订单和持仓继续核对",
     "public_reconnect": "用户重连公共行情，程序回到观察模式",
-    "network_saved": "代理配置已保存，重启生效；程序回到观察模式",
+    "network_saved": "代理配置已保存；程序回到观察模式",
     "process_exit": "程序退出时停止新增交易，重启后保持观察",
     "strategy_switch": "策略实例已切换，须重新核对并明确开启实盘",
     "clock_reanchored": "应用时间基准变化，已停止实盘。请核对时间和未决订单后手动开启",

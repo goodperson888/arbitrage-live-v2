@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from arbitrage_live_v2.cli import Worker
+from arbitrage_live_v2.cli import Worker, wallet_sync_due
 from arbitrage_live_v2.common import Rejected, canonical
 from arbitrage_live_v2.transport import VenueTransport
 from conftest import NOW, START, activate, bundle, drain, fill, placed, snapshot, spec_for
@@ -283,3 +283,19 @@ def test_fixed_and_martin11_share_readiness_without_changing_the_bundle(env):
         assert env.engine.state()["readiness"]["canEnable"]
         assert env.store.read()["bundles"][b["contentHash"]] == original
     assert env.transport.posts == 0
+
+
+def test_wallet_sync_schedule_waits_until_snapshot_near_expiry():
+    state = {"wallet": {"atUs": 1_000_000}, "config": {"maxWalletAgeUs": 15_000_000}}
+    assert not wallet_sync_due(state, 6_000_000)
+    assert wallet_sync_due(state, 11_000_001)
+    state["wallet"]["atUs"] = 0
+    assert wallet_sync_due(state, 6_000_000)
+
+
+def test_wallet_sync_schedule_prefers_active_instance_limit():
+    state = {"active": "i", "wallet": {"atUs": 1_000_000},
+             "config": {"maxWalletAgeUs": 15_000_000},
+             "instances": {"i": {"config": {"maxWalletAgeUs": 30_000_000}}}}
+    assert not wallet_sync_due(state, 20_000_000)
+    assert wallet_sync_due(state, 26_000_001)

@@ -161,6 +161,22 @@ class Store:
             (kind, key, self._encode(value), value.get("status", ""), at, owner),
         )
 
+    def maintenance_state(self, include_orders=False):
+        """Scheduling hints only. Never load history or fills on the worker's idle path."""
+        with self.lock:
+            state = self._decode(self.db.execute('SELECT body FROM state WHERE id=1').fetchone()[0])
+            active = state.get('active')
+            state['instances'], state['orders'] = {}, {}
+            if active:
+                row = self.db.execute("SELECT body FROM entities WHERE kind='instances' AND id=?", (active,)).fetchone()
+                if row:
+                    state['instances'][active] = self._decode(row[0])
+            if include_orders:
+                marks = ','.join('?' for _ in OPEN_ORDERS)
+                rows = self.db.execute(f"SELECT id,status FROM entities WHERE kind='orders' AND status IN ({marks})", OPEN_ORDERS)
+                state['orders'] = {key: dict(id=key, status=status) for key, status in rows}
+            return state
+
     def read(self, *, _original=None):
         """Working set: all unresolved exposure plus recent history. Full history stays indexed."""
         def entity(kind, key, body):

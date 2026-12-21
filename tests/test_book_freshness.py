@@ -232,6 +232,8 @@ def test_failed_recheck_does_not_extend_evidence_or_hide_reason(env, monkeypatch
     assert check["reasonCode"] == {"cached": "cache", "timeout": "request", "version": "newer_stream"}[fault]
     if fault == 'timeout':
         assert check['failureCode'] == 'timeout' and check['rttUs'] >= 0
+    if fault != "version":
+        assert check["retryCount"] == 1 and check["nextRetryUs"] > NOW + 500_000
     assert "SYNTHETIC_SECRET" not in check.get("error", "")
     if fault == "version":
         assert check["versionLagUs"] == 1_000_000 and "error" not in check
@@ -378,3 +380,25 @@ def test_rest_and_fee_workers_do_not_block_ws_and_pong_does_not_refresh_asks(env
     assert flags.count("started") == 2 and flags.count("cancelled") == 2
     assert feed.health["polymarket_book"]["lastPongUs"] == NOW
     assert not feed.books  # No confirmation survives the subscription's lifetime.
+
+
+def test_periodic_book_retry_backoff_skips_proxy_request_until_due(env, monkeypatch):
+    feed = Feed(env.core, env.store)
+    market = feed.market = snapshot()["market"]
+    feed.clock = dict(status="synced", uncertaintyUs=100_000, atUs=NOW)
+    feed.stop_event = asyncio.Event()
+    feed.book_checks["UP"] = dict(status="blocked", nextRetryUs=NOW + 5_000_000, retryCount=2)
+    calls = []
+
+    class NoRequest:
+        async def get(self, *args, **kwargs):
+            calls.append((args, kwargs))
+            raise AssertionError("periodic verifier retried before backoff elapsed")
+
+    async def run():
+        feed.http = NoRequest()
+        await feed._refresh_book(market, "UP", periodic=True)
+
+    monkeypatch.setattr("arbitrage_live_v2.marketdata.Feed.now_us", lambda self: NOW)
+    asyncio.run(run())
+    assert calls == []

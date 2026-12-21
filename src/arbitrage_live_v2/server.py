@@ -204,9 +204,7 @@ def make_server(engine, *, host="127.0.0.1", port=8782):
                     if path == "/api/network/test":
                         result = engine.network_settings.test(value)
                     else:
-                        with engine.lock:
-                            engine.pause("本地网络配置已保存，回到观察模式；连接变更在重启后生效")
-                            result = engine.network_settings.save(value)
+                        result = engine.save_network(value)
                 elif path == "/api/live/enable":
                     engine.enable(data.get("confirmation"))
                     result = dict(enabled=True)

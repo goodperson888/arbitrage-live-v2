@@ -127,10 +127,11 @@ def install_transport(env):
 def test_success_changes_memory_only_and_requires_separate_balance_check(env, http_mock):
     transport = install_transport(env)
     http_mock(lambda _: httpx.Response(200, json=CREDS))
-    assert env.engine.account_setup.start(REQUEST) == dict(queued=True)
+    assert env.engine.account_setup.start(REQUEST) == dict(queued=True, taskId=1)
     drain(env.engine)
     public = env.engine.state()
     assert public["accountSetup"]["status"] == "succeeded"
+    assert public["accountSetup"]["taskId"] == 1
     assert all(public["credentialStatus"].values())
     assert not transport.connected and not public["liveEnabled"]
     assert public["wallet"]["atUs"] == 0 and public["wallet"]["balance"] is None
@@ -240,7 +241,7 @@ def test_http_bootstrap_csrf_and_no_sensitive_response(env, http_mock):
         with pytest.raises(HTTPError):
             post(csrf, "https://attacker.invalid")
         with post(csrf) as r:
-            assert json.load(r) == dict(ok=True, result=dict(queued=True))
+            assert json.load(r) == dict(ok=True, result=dict(queued=True, taskId=1))
         drain(env.engine)
         for path in ("/api/state", "/api/events"):
             with opener.open(base+path, timeout=3) as r:

@@ -12,7 +12,10 @@ from . import candle_recovery, runtime_errors, stream_quality
 from .candle_recovery import MINUTE
 from .common import Rejected, dec
 from .application_clock import ApplicationClock
-from .book_freshness import REASONS as BOOK_REASONS, VERIFY_INTERVAL_SECONDS, decision_book, snapshot_proof
+from .book_freshness import (
+    BOOK_RETRY_BASE_SECONDS, BOOK_RETRY_MAX_SECONDS, renewal_wait,
+    REASONS as BOOK_REASONS, decision_book, snapshot_proof,
+)
 from .book_metrics import BookMinute, public_minute
 from .network import connection_error
 from .feed_health import connectivity, failure_info
@@ -227,6 +230,11 @@ class Feed:
         self.labels, self.health = {}, {}
         self.book_revisions, self.book_checks = {}, {}
         self.book_cursors = {}
+        self.scheduling = None
+        self.live_monitoring = False
+        self.clock_http = None
+        self._clock_failures = self._clock_due_ns = self._fee_after_us = 0
+        self._clock_wake = asyncio.Event()
         self.clock = dict(status="unsynced", atUs=0, uncertaintyUs=1000000)
         saved = {} if core.error else store.read().get('features') or {}
         # A legacy checkpoint may already contain an ATR restarted across a hole.
@@ -236,6 +244,7 @@ class Feed:
         self.running = False
         self.stop_event = None
         self.loop = self.reconnect_event = None
+        self._pending_profile = None
         self.reconnect_requests = 0
         self.last_reconnect_us = 0
         self.recovery = PublicRecovery()
@@ -245,7 +254,7 @@ class Feed:
         self.book_generation = 0
         self._stream_generation = None
         self._awaiting_stream = set()
-        self._verify_now = asyncio.Event()
+        self._verify_now = {side: asyncio.Event() for side in ('UP', 'DOWN')}
         self.tick_events = {}
         self.minutes = {side: BookMinute() for side in ('UP', 'DOWN')}
         self.minute_view = {}
@@ -310,11 +319,13 @@ class Feed:
         self.clock.update(status="unsynced", reason="unavailable", atUs=self.now_us(), resetPending=True,
                           detail="公共连接重建中，等待新的校时、市场与完整行情证据")
 
-    def request_reconnect(self):
+    def request_reconnect(self, *, profile=None):
         """Recreate public clients only; called after the host revokes live sends."""
         with self.lock:
             if not self.running or not self.loop or not self.loop.is_running() or not self.reconnect_event:
                 raise Rejected("公共行情线程未运行，请用公共行情入口重新启动应用")
+            if profile is not None:
+                self._pending_profile = dict(profile)
             self._reset_public_evidence()
             self.recovery.begin("manual", "manual", self.now_us())
             self.reconnect_requests += 1
@@ -344,10 +355,21 @@ class Feed:
     def now_us(self):
         return self.time_basis.now_us()
 
+    def decision_snapshot(self, clock):
+        # Pair the cutoff and the book under the same lock. An update arriving
+        # during diagnostic sampling must not look like a future receipt.
+        with self.lock:
+            now = clock()
+            return now, self.snapshot(now)
+
     def snapshot(self, now=None):
         now = self.now_us() if now is None else now
         with self.lock:
             clock = self.time_basis.view(self.clock, at_us=now)
+            if self._pending_profile is not None:
+                # A late response from the closing session cannot qualify a send.
+                clock.update(status='unsynced', reason='unavailable', resetPending=True,
+                             detail='正在切换代理，等待新连接校时')
             end = self.features.state.last_end[1] if isinstance(self.features, Features) else 0
             overdue = bool(end and now >= end + MINUTE + candle_recovery.GRACE_US)
             gap = overdue or self._repair_started is not None
@@ -550,12 +572,27 @@ class Feed:
                     pass
                 delay = min(30, delay * 2)
 
+    def expedite_recovery(self, first_at=0):
+        # Called from the decision thread, never wait on networking here.
+        with self.lock:
+            if first_at:
+                self._fee_after_us = first_at
+            if self.loop and self.running and not self._clock_failures:
+                self.loop.call_soon_threadsafe(self._clock_wake.set)
+
     async def _clock(self):
+        self._clock_wake.clear()
+        started = time.monotonic_ns()
+        lag = max(0, (started - self._clock_due_ns) // 1000) if self._clock_due_ns else 0
+        client = self.clock_http or self.http
         self._phase("clock_sync", "clock_request")
         samples = await asyncio.gather(
-            sample(self.http, "binance", BINANCE + "/api/v3/time", wall=self.time_basis.wall, monotonic_ns=self.time_basis.monotonic_ns),
-            sample(self.http, "clob", CLOB + "/time", wall=self.time_basis.wall, monotonic_ns=self.time_basis.monotonic_ns),
+            sample(client, "binance", BINANCE + "/api/v3/time", wall=self.time_basis.wall, monotonic_ns=self.time_basis.monotonic_ns),
+            sample(client, "clob", CLOB + "/time", wall=self.time_basis.wall, monotonic_ns=self.time_basis.monotonic_ns),
         )
+        request_us = (time.monotonic_ns() - started) // 1000
+        if self.scheduling:
+            self.scheduling.add('clock', lag, request_us)
         measurement = evaluate(samples, at_us=self.time_basis.wall())
         with self.lock:
             previous = self.time_basis.generation
@@ -566,6 +603,19 @@ class Feed:
                 self.features = Features(self.core) if not self.core.error else None
                 self._repair_started = None
                 self.candle_repair = {}
+            synced = clock['status'] == 'synced'
+            recovering = self._clock_failures or (previous and previous != clock['generation']) or (
+                previous and self.clock.get('status') != 'synced')
+            self._clock_failures = 0 if synced else self._clock_failures + 1
+            delay = (1.5 if recovering else 15) if synced else min(15, 2 ** min(4, self._clock_failures - 1))
+            if synced and recovering:
+                self._fee_after_us = clock['atUs']
+                for side, wake in self._verify_now.items():
+                    check = self.book_checks.get(side, {})
+                    if check.get('reasonCode') == 'clock':
+                        check.pop('nextRetryUs', None)
+                    wake.set()
+            clock.update(scheduleLagUs=lag, requestUs=request_us, nextSampleSeconds=delay)
             clock["history"] = (self.clock.get("history", []) + [deepcopy(clock)])[-12:]
             self.clock = clock
             if clock["status"] == "synced":
@@ -573,8 +623,15 @@ class Feed:
             else:
                 codes = {s.get("failureCode") for s in samples}
                 self._health("clock_sync", "blocked", failure=dict(failureCode=next(iter(codes)) if len(codes) == 1 and None not in codes else "validation"),
-                             error=clock["detail"], nextRetryUs=self.now_us() + 15_000_000)
-        await asyncio.sleep(15)
+                             error=clock["detail"], nextRetryUs=self.now_us() + delay * 1_000_000)
+        self._clock_due_ns = time.monotonic_ns() + int(delay * 1e9)
+        if delay == 15 and synced and self.running:
+            try:
+                await asyncio.wait_for(self._clock_wake.wait(), timeout=delay)
+            except asyncio.TimeoutError:
+                pass
+        else:
+            await asyncio.sleep(delay)
 
     def _repair_event(self, status, start, target, filled=0):
         now = self.now_us()
@@ -787,6 +844,13 @@ class Feed:
     async def _polymarket(self):
         from websockets.asyncio.client import connect
 
+        # Do not spend Gamma/CLOB requests while the application has no trusted
+        # UTC anchor. The clock task owns recovery; this task wakes as soon as
+        # the first valid generation is available.
+        while self.running and not self.time_basis.generation and not self.stop_event.is_set():
+            await asyncio.sleep(.2)
+        if self.stop_event.is_set():
+            return
         generation = self.time_basis.generation
         start = self.now_us() // ROUND * ROUND
         self._phase("polymarket_book", "market_lookup")
@@ -803,7 +867,7 @@ class Feed:
             self._health("polymarket_fee", "ready", success=True, phase="fee_metadata")
             self._awaiting_stream = {'UP', 'DOWN'}
             self.stream_retry = StreamRetry()
-            self._verify_now = asyncio.Event()
+            self._verify_now = {side: asyncio.Event() for side in ('UP', 'DOWN')}
         # One HTTP verifier and one fee updater per market, independent of WS retries.
         workers = [asyncio.create_task(self._verify_books(market)),
                    asyncio.create_task(self._refresh_fees(market, self.now_us()))]
@@ -885,7 +949,8 @@ class Feed:
                 self._clear_books()
                 subscription = self._stream_generation = self.book_generation
                 self._awaiting_stream = {'UP', 'DOWN'}
-            self._verify_now.set()
+            for wake in self._verify_now.values():
+                wake.set()
             last_ping = last_message = self.now_us()
             baseline_deadline = time.monotonic() + 8
             yield_at = time.monotonic() + .005
@@ -945,15 +1010,10 @@ class Feed:
             old = self.books.get(side)
             confirmed = self.book_checks.get(side, {}).get("lastConfirmedUs", 0)
             now = self.now_us()
-            if old and 0 <= now - old["sourceUs"] < 750000 and 0 <= now - old["receivedUs"] < 750000 and now - confirmed < 15000000:
-                return  # A genuinely new source event already supplies evidence.
-            # Date has one-second precision. Another fast request within that
-            # same second adds no time evidence for an unchanged snapshot.
-            proof = (old or {}).get('verification')
-            if (periodic and proof and self.book_checks.get(side, {}).get('status') == 'confirmed'
-                    and proof['receivedUs'] == confirmed and proof['rttUs'] < 300_000
-                    and 0 <= now - proof['sourceUs'] < 1_000_000 and 0 <= now - confirmed < 1_000_000
-                    and decision_book(old)['freshnessSource'] == 'clob_rest_snapshot'):
+            check = self.book_checks.get(side, {})
+            if periodic and renewal_wait(old, check, now) > 0:
+                return
+            if not periodic and old and 0 <= now - old['sourceUs'] < 750000 and 0 <= now - old['receivedUs'] < 750000 and now - confirmed < 15000000:
                 return
             revision = self.book_revisions.get(side, 0)
             tick_event = self.tick_events.get(side)
@@ -1008,7 +1068,8 @@ class Feed:
                 self.stream_health.check(True)
                 self.minutes[side].check()
                 self.book_checks[side] = dict(status="confirmed", atUs=after, lastConfirmedUs=after,
-                                              rttUs=elapsed, snapshotSourceUs=source, streamSourceUs=stream)
+                                              rttUs=elapsed, snapshotSourceUs=source, streamSourceUs=stream,
+                                              retryCount=0)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -1022,25 +1083,49 @@ class Feed:
                     timing = exc.timing if hasattr(exc, "timing") else {}
                     self.stream_health.check(False)
                     self.minutes[side].check(code)
-                    self.book_checks[side] = dict(status="blocked", atUs=self.now_us(), lastConfirmedUs=confirmed,
-                                                 reasonCode=code, error=message,
+                    previous = self.book_checks.get(side, {})
+                    retry_count = int(previous.get("retryCount", 0)) + 1
+                    delay = min(BOOK_RETRY_MAX_SECONDS, BOOK_RETRY_BASE_SECONDS * (2 ** min(retry_count - 1, 3)))
+                    failure = failure_info(exc)
+                    # No multi-second backoff for ordinary network jitter while
+                    # armed. Respect explicit HTTP failures (including 429).
+                    if self.live_monitoring and not failure.get('httpStatus'):
+                        delay = .5
+                    failed_at = self.now_us()
+                    self.book_checks[side] = dict(status="blocked", atUs=failed_at, lastConfirmedUs=confirmed,
+                                                 reasonCode=code, error=message, retryCount=retry_count,
+                                                 nextRetryUs=failed_at + round(delay * 1_000_000),
+                                                 retryDelaySeconds=delay,
                                                  rttUs=max(0, (time.monotonic_ns()-mono)//1000),
-                                                 **failure_info(exc), **timing)
+                                                 **failure, **timing)
 
-    async def _verify_books(self, market):
-        while self.now_us() < market["endUs"] and not self.stop_event.is_set() and self.market is market:
-            self._verify_now.clear()
-            await asyncio.gather(*(self._refresh_book(market, side, periodic=True) for side in ("UP", "DOWN")))
-            # Keep checks alive during interruptions without polling at trading speed.
+    async def _verify_side(self, market, side):
+        wake = self._verify_now[side]
+        while self.now_us() < market['endUs'] and not self.stop_event.is_set() and self.market is market:
+            wake.clear()
+            with self.lock:
+                delay = renewal_wait(self.books.get(side), self.book_checks.get(side, {}), self.now_us())
+                if self.clock.get('status') != 'synced':
+                    delay = .5  # A snapshot cannot qualify until calibration succeeds.
+            if not delay:
+                await self._refresh_book(market, side, periodic=True)
+                # Bound attempts even for a rejected or superseded snapshot.
+                delay = .2
             try:
-                await asyncio.wait_for(self._verify_now.wait(), timeout=2 if self._awaiting_stream else VERIFY_INTERVAL_SECONDS)
+                await asyncio.wait_for(wake.wait(), timeout=min(delay, .5))
             except asyncio.TimeoutError:
                 pass
+
+    async def _verify_books(self, market):
+        # One in-flight request per side. A slow DOWN cannot stall UP renewal.
+        async with asyncio.TaskGroup() as group:
+            for side in ('UP', 'DOWN'):
+                group.create_task(self._verify_side(market, side))
 
     async def _refresh_fees(self, market, last):
         while self.now_us() < market["endUs"] and not self.stop_event.is_set() and self.market is market:
             await asyncio.sleep(1)
-            if self.now_us() - last < 15000000:
+            if self.now_us() - last < 15000000 and last >= self._fee_after_us:
                 continue
             try:
                 raw = await self.get(CLOB + "/clob-markets/" + market["conditionId"])
@@ -1183,6 +1268,9 @@ class Feed:
                     # Join/close the old tasks before the next iteration. Clear
                     # once more so late old-generation data cannot be reused.
                     self._reset_public_evidence()
+                    if self._pending_profile is not None:
+                        self.proxy = self._pending_profile['proxyUrl']
+                        self._pending_profile = None
                     self.recovery.session_started()
                     for value in self.health.values():
                         value.update(status="pending", consecutiveFailures=0)
@@ -1191,7 +1279,12 @@ class Feed:
                 async with httpx.AsyncClient(
                     proxy=self.proxy, timeout=8, follow_redirects=False, trust_env=False,
                     event_hooks={'response': [self.traffic.public_response]}
-                ) as self.http:
+                ) as self.http, httpx.AsyncClient(
+                    proxy=self.proxy, timeout=1.2, follow_redirects=False, trust_env=False,
+                    limits=httpx.Limits(max_connections=4, max_keepalive_connections=4, keepalive_expiry=40),
+                    event_hooks={'response': [self.traffic.public_response]}
+                ) as self.clock_http:
+                    self._clock_due_ns = self._clock_failures = self._fee_after_us = 0
                     tasks = [
                         asyncio.create_task(self._retry(name, job))
                         for name, job in (

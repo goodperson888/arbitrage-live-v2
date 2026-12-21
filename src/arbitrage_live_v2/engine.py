@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -90,6 +91,7 @@ class Engine:
         self.clock_hold = None
         self.live_enabled = False  # Never persisted; restart cannot silently re-enable trading.
         self.network_settings = None
+        self._binding_remote = 0
         self.manual_ticket = self.manual_authorized = None
         self.session = uuid4().hex
         self.lock = threading.RLock()
@@ -98,6 +100,8 @@ class Engine:
         self.metadata_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="v2-public-metadata")
         from .execution_timing import ExecutionTiming
         from .stream_health import SignalBlocks
+        from .stream_quality import SchedulingQuality
+        self.scheduling = SchedulingQuality()
         self.signal_blocks = SignalBlocks()
         self.timings = ExecutionTiming()
         self.closing = False
@@ -291,6 +295,44 @@ class Engine:
         else:
             account.update(cycleId=uuid4().hex, cycleInvested="0", cycleFees="0")
         finish_chain(account, reason)
+
+    def save_network(self, value):
+        with self.lock:
+            settings = self.network_settings
+            hot = (settings.public_enabled and settings.source not in ('cli', 'environment')
+                   and getattr(self.feed, 'running', False) and hasattr(type(self.transport), 'switch_proxy'))
+            self.pause('本地网络配置已保存，回到观察模式')
+            settings.save(value, hot=hot)
+            self.apply_pending_network()
+            return settings.snapshot()
+
+    def apply_pending_network(self):
+        """Drain in-flight requests; never close a sender or a reader mid-request."""
+        with self.lock:
+            settings = self.network_settings
+            if not settings or not settings.pending or self.closing:
+                return False
+            if self._binding_remote or any(not work.done() for work in self.jobs.values()):
+                return False
+            resume_reads = self.transport.connected or self.account_health.retry_initial_connection()
+            value = settings.pending
+            with self.store.transaction() as state:
+                self._invalidate_wallet(state)
+                state['wallet']['status'] = '代理已变更，等待新连接只读核对'
+            try:
+                self.transport.switch_proxy(value['proxyUrl'])
+                self.feed.request_reconnect(profile=value)
+                settings.applied()
+            except Exception as exc:
+                # Keep the new-order interlock even if only one pool was switched.
+                with settings.lock:
+                    settings.pending, settings.switch_failed, settings.restart_required = None, True, True
+                runtime_errors.capture(self.store, 'feed', exc)
+                raise Rejected('代理已保存，连接重建失败，请重启应用。实盘保持关闭') from None
+            self.account_health = AccountHealth()
+            if resume_reads:
+                self.enqueue('wallet')
+            return True
 
     def reconnect_public(self):
         with self.lock:
@@ -544,6 +586,7 @@ class Engine:
             credentials=self.transport.credential_status()
             if hasattr(type(self.transport), "credential_status") else {},
             setupRunning=self.account_setup.status["status"] == "running",
+            networkApplying=bool(self.network_settings and self.network_settings.pending),
             restartRequired=bool(self.network_settings and self.network_settings.restart_required),
             worker=self.worker_monitor() if self.worker_monitor else None,
             error=self.error, basisGeneration=basis.generation if basis else None,
@@ -569,6 +612,8 @@ class Engine:
         generation = sync.get('generation', 0)
         self.clock_hold = self.clock_hold.restart(generation) if self.clock_hold else clock_recovery.Hold(now, generation)
         self._invalidate_wallet(state)
+        if hasattr(type(self.feed), 'expedite_recovery'):
+            self.feed.expedite_recovery()
         self._cancel_retries(state, '校时挂起，原机会不重试')
         for order in state['orders'].values():
             if order['status'] in {'INTENT', 'PREPARED'}:
@@ -590,7 +635,11 @@ class Engine:
         if inst['account']['stopped'] or inst['account']['failureStopped']:
             self._disable_live('strategy_stopped', at_us=now)
             return
-        if not hold.observe(sync, now, inst['config']) or not hold.market_ready(snap, now):
+        previous_sample = hold.sample
+        confirmed = hold.observe(sync, now, inst['config'])
+        if hold.count == 1 and previous_sample != hold.sample and hasattr(type(self.feed), 'expedite_recovery'):
+            self.feed.expedite_recovery(hold.first_at)
+        if not confirmed or not hold.market_ready(snap, now):
             return
         if state['wallet']['atUs'] < hold.first_at:
             hold.stage = 'wallet'
@@ -660,6 +709,7 @@ class Engine:
                          causeLabel=entry_audit.GAP_LABELS[cause], **evidence)
 
     def tick(self, snapshot=None, now=None):
+        current = now is None and snapshot is None
         now = self.clock() if now is None else now
         if self.execution_diagnostics is not None and not 0 <= now-self._diagnostic_last_us < 250_000:
             try:
@@ -672,9 +722,14 @@ class Engine:
                 self.execution_diagnostics.observer.health.update(
                     errors=self.execution_diagnostics.observer.health['errors']+1,
                     error=f'诊断采样：{type(exc).__name__}')
+        if current:
+            now = self.clock()
+            if now // 1_000_000 != self._last_grid and hasattr(type(self.feed), 'decision_snapshot'):
+                now, snapshot = self.feed.decision_snapshot(self.clock)
         if now // 1000000 == self._last_grid:
             return False
         self._last_grid = now // 1000000
+        self.scheduling.add('decision', now % 1_000_000)
         self._tick(snapshot, now)
         return True
 
@@ -1103,8 +1158,12 @@ class Engine:
                 "prewarm": self._warm_market,
             }[action]
 
+            queued_ns = time.monotonic_ns()
+
             def safe():
                 try:
+                    if action == 'wallet':
+                        self.scheduling.add('wallet', (time.monotonic_ns() - queued_ns) // 1000)
                     if action == "submit":
                         self.timings.mark(order_id, "workerStarted")
                     job(order_id)
@@ -1396,7 +1455,13 @@ class Engine:
                 raise Rejected("远端ID包含非十六进制字符") from None
             # Validate the remote identity before persisting a binding; a failed fetch
             # must leave an operator free to correct the ID without editing the ledger.
-            report = self.transport.reconcile(dict(current, remoteId=remote_id))
+            with self.lock:
+                self._binding_remote += 1
+            try:
+                report = self.transport.reconcile(dict(current, remoteId=remote_id))
+            finally:
+                with self.lock:
+                    self._binding_remote -= 1
         with self.store.transaction() as state:
             if order_id not in state["orders"]:
                 raise Rejected("订单不存在")
@@ -1772,6 +1837,11 @@ class Engine:
                                       live_enabled=mode == "live", session=self.session)
             evidence = entry_audit.evidence(inst, view, budget, mode)
             evidence['dataBlocks'] = incident.blockers(evidence, checks, suspended)
+            if incident.eligible(evidence):
+                failed = {c['id'] for c in checks if not c['passed']}
+                blockers = (suspended or 'clock' in failed, bool({'book_UP', 'book_DOWN'} & failed), 'wallet' in failed)
+                if any(blockers):
+                    self.scheduling.add('blocked', *blockers)
             if evidence['dataBlocks']:
                 self.signal_blocks.record(inst['id'], snap.get('market'), now)
             available = ready['conditionsPassed'] and not ready['waits'] and not suspended
@@ -1818,7 +1888,7 @@ class Engine:
         stats = self.feed.stream_stats() if hasattr(type(self.feed), 'stream_stats') else {}
         for window in stats.get('windows', ()):
             window.update(self.signal_blocks.snapshot(window['windowSeconds']))
-        return dict(stats, **self.signal_blocks.snapshot())
+        return dict(stats, scheduling=self.scheduling.snapshot(), **self.signal_blocks.snapshot())
 
     def state(self):
         with self.lock:

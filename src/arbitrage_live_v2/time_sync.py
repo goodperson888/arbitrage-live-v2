@@ -50,7 +50,9 @@ async def sample(http, source, url, *, wall=now_us, monotonic_ns=time.monotonic_
     try:
         # Binance rejects unknown query parameters, so use HTTP cache directives,
         # not a cache-busting query string. Neither endpoint needs authentication.
-        response = await http.get(url, headers={"Cache-Control": "no-cache, no-store", "Pragma": "no-cache"})
+        # Bound total wait, including pool acquisition and a stalled response body.
+        async with asyncio.timeout(1.25):
+            response = await http.get(url, headers={"Cache-Control": "no-cache, no-store", "Pragma": "no-cache"})
         after = wall()
         after_mono = monotonic_ns()
         elapsed = max(0, (after_mono - mono) // 1000)

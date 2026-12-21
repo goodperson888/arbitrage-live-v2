@@ -20,6 +20,27 @@ from .store import Store
 from .transport import VenueTransport
 
 
+def wallet_sync_due(state, clock_now, *, live=False, after=0):
+    """Refresh early when armed, and require a new sample after clock recovery."""
+    wallet = state.get("wallet") or {}
+    active = state.get("active")
+    instance = state.get("instances", {}).get(active) if active else None
+    config = (instance or {}).get("config") or state.get("config") or {}
+    max_age = int(config.get("maxWalletAgeUs", 15_000_000))
+    safety_margin = min(5_000_000, max(1_000_000, max_age // 3))
+    wallet_at = wallet.get("atUs", 0)
+    interval = min(5_000_000, max_age // 2) if live else max_age - safety_margin
+    return wallet_at <= 0 or wallet_at < after or not 0 <= clock_now - wallet_at < max(1_000_000, interval)
+
+
+def decision_wait(now_us, last_grid=None):
+    # Align to the shared one-second strategy grid. Never move a probe earlier
+    # within the previous grid, or replay a tick for every websocket message.
+    if last_grid is not None and now_us // 1_000_000 != last_grid:
+        return 0
+    return min(.1, (1_000_000 - now_us % 1_000_000) / 1e6)
+
+
 class Worker:
     def __init__(self, engine, feed, network=False):
         self.engine, self.feed, self.network = engine, feed, network
@@ -29,6 +50,7 @@ class Worker:
         self.decision_thread = self.network_thread = None
         self.last_decision_ns = None
         engine.worker_monitor = self.health
+        feed.scheduling = engine.scheduling
 
     def health(self):
         recent = self.last_decision_ns is not None and 0 <= time.monotonic_ns() - self.last_decision_ns <= 3_000_000_000
@@ -51,40 +73,58 @@ class Worker:
                 self.loop.close()
 
         def decisions():
-            last_wallet = last_reconcile = last_prewarm = 0
+            last_wallet = last_reconcile = last_prewarm = last_housekeeping = 0
+            wait = 0
             warmed_market = None
-            while not self.stop.is_set():
+            while not self.stop.wait(wait):
+                wait = .1
                 try:
-                    if self.engine.tick():
+                    self.feed.live_monitoring = self.engine.live_enabled
+                    decided = self.engine.tick()
+                    if decided:
                         if self.engine.core.status["ready"]:
                             self.engine.error = None
                         self.last_decision_ns = time.monotonic_ns()
                     now = time.monotonic_ns() // 1000
-                    state = self.engine.store.read()
+                    wait = decision_wait(self.engine.clock(), self.engine._last_grid)
+                    if wait == 0 or (not decided and (now - last_housekeeping < 250_000 or wait < .04)):
+                        continue
+                    last_housekeeping = now
+                    if self.engine.network_settings and self.engine.network_settings.pending:
+                        if not self.engine.apply_pending_network():
+                            continue
+                        warmed_market = None
+                    reconcile = self.engine.transport.connected and now - last_reconcile > 2_000_000
+                    state = self.engine.store.maintenance_state(include_orders=reconcile)
                     setup_idle = self.engine.account_setup.status["status"] != "running"
                     market = state.get("market")
                     market_id = market.get("conditionId") if market else None
+                    warm_key = (market_id, self.engine.network_settings.revision if self.engine.network_settings else 0)
                     if (self.network and setup_idle and market_id
                             and hasattr(type(self.engine.transport), "warm_market")
-                            and (market_id != warmed_market or now-last_prewarm > 15_000_000)):
+                            and (warm_key != warmed_market or now-last_prewarm > 15_000_000)):
                         self.engine.enqueue("prewarm")
-                        warmed_market, last_prewarm = market_id, now
-                    if (setup_idle and now - last_wallet > 5_000_000 and
+                        warmed_market, last_prewarm = warm_key, now
+                    hold = self.engine.clock_hold
+                    after = hold.first_at if hold and hold.count else 0
+                    wallet_due = wallet_sync_due(state, self.engine.clock(), live=self.engine.live_enabled, after=after)
+                    retry = 1_000_000 if after and not self.engine.account_health.snapshot()['consecutiveFailures'] else 5_000_000
+                    if (setup_idle and wallet_due and now - last_wallet >= retry and
                             (self.engine.transport.connected or self.engine.account_health.retry_initial_connection())):
                         self.engine.enqueue("wallet")
                         last_wallet = now
-                    if self.engine.transport.connected and now - last_reconcile > 2000000:
+                    if reconcile:
                         for order in state["orders"].values():
                             if order["status"] in UNRESOLVED - {"INTENT", "PREPARED", "SUBMITTING"}:
                                 self.engine.enqueue("reconcile", order["id"])
                         last_reconcile = now
+                    wait = decision_wait(self.engine.clock(), self.engine._last_grid)
                 except Exception as exc:
                     runtime_errors.capture(self.engine.store, 'decision', exc)
                     error = safe_error(exc)
                     if error != self.engine.error:
                         self.engine.error = error
                         self.engine.pause(error)
-                self.stop.wait(0.1)
 
         if self.network:
             self.network_thread = threading.Thread(target=network, name="v2-feeds", daemon=True)

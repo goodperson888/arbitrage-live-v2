@@ -127,7 +127,7 @@ function renderLiveReview(){
 }
 function markStateStale(){
   depthRequest++;$('#test-depth').replaceChildren();$('#test-depth-time').textContent='等待本机状态更新';
-  stateStale=true;$('#connection-error').hidden=false;$('#readiness-hero').dataset.status='stale';
+  stateStale=true;renderCredentialSetup();$('#connection-error').hidden=false;$('#readiness-hero').dataset.status='stale';
   $('#reason').textContent='状态已过期，无法确认实盘条件';$('#reason-detail').textContent='请恢复本机控制台连接；此页面不能确认后台是否仍在运行或交易。';
   $('#readiness-count').textContent='状态过期';$('#readiness-count').className='badge blocked';
   $('#readiness-explanation').textContent='以下是已过期的上次快照，不能用于确认当前是否可以实盘。等待控制台连接恢复。';
@@ -183,6 +183,18 @@ function renderStreamHealth(){
   kv(box,'完整快照采纳率',h.checks?`${rate(h.accepted,h.checks)}（${h.accepted}/${h.checks} 次，含被更新推送取代的请求）`:'暂无核验');
   kv(box,'实盘方向达标后数据受阻',`${h.blockedSeconds||0} 秒 · 其中 ${h.unsentRounds||0} 场尚未发单`,h.unsentRounds?'warning':'muted');
   const distribution=x=>x?.samples?`${[x.p50Us,x.p95Us,x.maxUs].map(us=>(us/1000).toFixed(2)).join(' / ')} ms（${x.samples} 个区间）`:'暂无可测样本';
+  const q=h.scheduling;
+  if(q){
+    const row=el('div',undefined,'network-channel');
+    row.append(el('strong','近 30 分钟 · 调度与入场检查'));
+    kv(row,'每秒判断启动偏移',distribution(q.gridLag));
+    kv(row,'校时任务启动迟到',distribution(q.clockLag));
+    kv(row,'双源校时请求耗时',distribution(q.clockRequest));
+    kv(row,'余额核对排队',distribution(q.walletQueue));
+    kv(row,'实盘方向达标时未通过',`${q.blockedSamples} 次采样 · 校时或恢复 ${q.clockBlocks} · 盘口 ${q.bookBlocks} · 余额 ${q.walletBlocks}`);
+    row.append(el('p','依次为中位数 / P95 / 最大值。判断偏移从应用整秒算起。校时启动迟到反映本机调度，双源请求耗时含代理与网络等待。一次采样可能有多个原因，不能按漏单笔数解读。','muted'));
+    box.append(row);
+  }
   for(const w of h.windows||[]){
     const row=el('div',undefined,'network-channel');
     row.append(el('strong',w.windowSeconds===600?'近 10 分钟':'近 1 小时'));
@@ -221,9 +233,10 @@ function renderBookMinute(){
 function renderFeed(){
   renderStreamHealth();
   renderBookMinute();
-  const p=$('#feed-status');p.replaceChildren();const sync=state.feed.timeSync;$('#reconnect-public').disabled=state.feed.status==='offline'||Boolean(state.network?.restartRequired);
-  kv(p,'应用自动校时（不修改系统时间）',({synced:sync.applied?'已自动补偿':'误差在上限内',expired:'已过期',unsynced:'未就绪',skewed:'时钟偏差',unreliable:'校时证据不可靠'})[sync.status]||'未就绪',sync.status==='synced'?'positive':'warning');
+  const p=$('#feed-status');p.replaceChildren();const sync=state.feed.timeSync;$('#reconnect-public').disabled=state.feed.status==='offline'||Boolean(state.network?.restartRequired||state.network?.applying);
+  kv(p,'应用自动校时（不修改系统时间）',clockFailure(sync)||({synced:sync.applied?'已自动补偿':'误差在上限内',expired:'已过期',unsynced:'未就绪',skewed:'时钟偏差',unreliable:'校时证据不可靠'})[sync.status]||'未就绪',sync.status==='synced'?'positive':'warning');
   kv(p,'补偿后时间误差上界',sync.status==='synced'?`${Math.ceil((sync.uncertaintyUs||0)/1000)} ms / 上限 500 ms`:'未取得可靠测量，暂停新增订单');
+  if(Number.isFinite(sync.scheduleLagUs))kv(p,'最近校时 · 启动迟到 / 请求耗时',`${(sync.scheduleLagUs/1000).toFixed(1)} / ${(sync.requestUs/1000).toFixed(1)} ms`);
   if(Number.isFinite(sync.estimatedOffsetUs))kv(p,'测得本机偏差',`约${sync.estimatedOffsetUs>=0?'慢':'快'} ${Math.round(Math.abs(sync.estimatedOffsetUs)/1000)} ms（区间 ${Math.floor(sync.offsetLowerUs/1000)} 至 ${Math.ceil(sync.offsetUpperUs/1000)} ms）`);
   if(sync.applied)kv(p,'应用内时间补偿',`${sync.compensationUs>=0?'+':''}${Math.round(sync.compensationUs/1000)} ms · ${sync.status==='synced'?'无需手动同步Windows':'沿用上次基准推进，当前校时未通过'}`);
   const guidance=$('#clock-guidance');guidance.hidden=state.feed.status==='offline'||sync.status==='synced';$('#clock-guidance-reason').textContent=sync.detail||'等待可靠的公开校时；未通过前禁止新增交易。';$('#clock-system-help').hidden=sync.reason!=='offset_limit';
@@ -565,7 +578,7 @@ function renderNetwork(){
   if(n.startupOverride)current.append(el('p','启动参数或ARB_V2_PROXY优先于页面保存值。要使用页面配置，请在下次启动时移除原代理覆盖。','warning'));
   if(!networkDirty&&!form.contains(document.activeElement)){form.elements.mode.value=n.saved.mode;form.elements.proxyUrl.value=n.saved.proxyUrl||'http://127.0.0.1:7890';}
   form.elements.proxyUrl.disabled=form.elements.mode.value==='direct';form.elements.proxyUrl.required=form.elements.mode.value==='proxy';
-  const restart=$('#network-restart');restart.hidden=!n.restartRequired;restart.textContent=n.restartRequired?'已保存，尚未生效：请关闭本应用控制台并重新启动。重启前禁止新增实盘订单；当前连接继续核对已有订单。':'';
+  const restart=$('#network-restart');restart.hidden=!n.restartRequired&&!n.applying;restart.textContent=n.applying?'实盘已暂停，等待在途请求结束后自动重连。':n.restartRequired?'已保存，尚未生效：请关闭本应用控制台并重新启动。重启前禁止新增实盘订单；当前连接继续核对已有订单。':'';
   const d=n.diagnostic,box=$('#network-diagnostic');box.replaceChildren();$('#test-network').disabled=d?.status==='running';$('#test-network').textContent=d?.status==='running'?'正在测试连接…':'测试所填连接';
   if(d){box.append(el('h3',({running:'正在测试公开接口…',passed:'所填连接测试通过',failed:'连接测试未全部通过'})[d.status]));box.append(el('p',`本次测试：${connectionText(d.profile)}。测试不代表账户可用、已订阅市场或可以成交。`,'muted'));
     for(const r of d.results){const row=el('div',undefined,'network-channel');kv(row,r.label,`${r.status==='ok'?'通过':'失败'} · ${r.latencyMs} ms`,r.status==='ok'?'positive':'warning');row.append(el('p',r.detail,r.status==='ok'?'muted':'network-error'));box.append(row);}if(d.error)box.append(el('p',d.error,'network-error'));
@@ -624,7 +637,7 @@ function renderLiveControl(){
 
 function render(){$('#app-version').textContent=state.version;const active=state.instances.find(i=>i.id===state.active);const held=state.liveEnabled&&Boolean(state.liveControl?.clockHold||state.readiness.blockingCount),stopped=!state.liveEnabled&&state.liveControl?.current?.evidence==='recorded_transition';
   const mode=held?'实盘暂时挂起':state.liveEnabled?'实盘运行中':stopped?'实盘已停止':'观察模式';
-  $('#mode').textContent=mode;$('#mode').dataset.phase=held?'hold':state.liveEnabled?'running':stopped?'stopped':'observe';$('#mode').classList.toggle('live',state.liveEnabled&&!held);$('#hero-label').textContent=mode;$('#balance').textContent=state.capital?.projection.platformAvailable==null?'—':`${money(state.capital.projection.platformAvailable)} U`;$('#wallet-age').textContent=walletValid()?`核对于 ${time(state.wallet.atUs)}`:accountSummary();$('#reserved').textContent=`${money(state.reserve)} U`;$('#exposure').textContent=`${money(state.exposure)} U`;$('#pnl').textContent=`${money(state.pnl)} U`;$('#pnl').className=Number(state.pnl)<0?'negative':Number(state.pnl)>0?'positive':'';$('#clock').textContent=time(state.atUs);$('#last-update').textContent=`状态更新 ${time(state.atUs)}`;$('#core-short').textContent=state.core.ready?'共享核心已连接':'共享核心未就绪';$('#open-live').disabled=state.liveEnabled||Boolean(state.network?.restartRequired);renderStrategy(active);renderLiveControl();renderReadiness();renderFeed();renderExecution();renderMarket();renderOrders();renderInstances();renderSettings();renderNetwork();renderCapital($('#capital-plan'),state.capital,'已保存资金计划');renderAccounting();const libraryDigest=state.bundles.map(b=>b.contentHash).join(',');if($('#bundle-list').dataset.digest!==libraryDigest){renderBundles();$('#bundle-list').dataset.digest=libraryDigest;}}
+  $('#mode').textContent=mode;$('#mode').dataset.phase=held?'hold':state.liveEnabled?'running':stopped?'stopped':'observe';$('#mode').classList.toggle('live',state.liveEnabled&&!held);$('#hero-label').textContent=mode;$('#balance').textContent=state.capital?.projection.platformAvailable==null?'—':`${money(state.capital.projection.platformAvailable)} U`;$('#wallet-age').textContent=walletValid()?`核对于 ${time(state.wallet.atUs)}`:accountSummary();$('#reserved').textContent=`${money(state.reserve)} U`;$('#exposure').textContent=`${money(state.exposure)} U`;$('#pnl').textContent=`${money(state.pnl)} U`;$('#pnl').className=Number(state.pnl)<0?'negative':Number(state.pnl)>0?'positive':'';$('#clock').textContent=time(state.atUs);$('#last-update').textContent=`状态更新 ${time(state.atUs)}`;$('#core-short').textContent=state.core.ready?'共享核心已连接':'共享核心未就绪';$('#open-live').disabled=state.liveEnabled||Boolean(state.network?.restartRequired||state.network?.applying);renderStrategy(active);renderLiveControl();renderReadiness();renderFeed();renderExecution();renderMarket();renderOrders();renderInstances();renderSettings();renderNetwork();renderCapital($('#capital-plan'),state.capital,'已保存资金计划');renderAccounting();const libraryDigest=state.bundles.map(b=>b.contentHash).join(',');if($('#bundle-list').dataset.digest!==libraryDigest){renderBundles();$('#bundle-list').dataset.digest=libraryDigest;}}
 
 function coverageText(c){if(c.plan.failureStopped)return '已停止，无第12笔';if(!c.plan.amountsReady)return '手续费与tick待核验，尚不可确认';if(c.coverageWaiting)return '未结交易核对后重算';return c.coverageThroughLevel<c.plan.currentLevel?'当前档无法覆盖':`至第 ${c.coverageThroughLevel} 档（${c.projection.walletFresh?'按余额快照，假设后续全损':'本地限额估算，平台未核对'}）`;}
 function renderCapital(parent,c,title){
@@ -670,40 +683,101 @@ $('#suggest-config').addEventListener('click',async()=>{try{const c=(await api('
 $('#config-form').addEventListener('submit',async e=>{e.preventDefault();try{await api('/api/config',Object.fromEntries(new FormData(e.target)));configDirty=false;$('#config-draft-status').textContent='配置已保存；真实交易仍需明确开启。';$('#config-preview').replaceChildren();notify('配置已保存，版本、哈希与轮次已记入审计。');await refresh();await loadEvents();}catch(err){notify(err.message,true);}});
 function networkDraft(){const form=$('#network-form');return {mode:form.elements.mode.value,proxyUrl:form.elements.mode.value==='direct'?null:form.elements.proxyUrl.value};}
 $('#network-shortcut').addEventListener('click',()=>requestAnimationFrame(()=>$('#network-panel').scrollIntoView({block:'start'})));
-$('#network-form').addEventListener('input',()=>{networkDirty=true;$('#network-form-status').textContent='所填连接尚未保存。可先测试，再保存并重启应用。';});
+$('#network-form').addEventListener('input',()=>{networkDirty=true;$('#network-form-status').textContent='所填连接尚未保存。可先测试，再保存切换。';});
 $('#network-form').addEventListener('change',()=>{networkDirty=true;$('#proxy-url').disabled=$('#proxy-mode').value==='direct';$('#proxy-url').required=$('#proxy-mode').value==='proxy';});
-$('#reconnect-public').addEventListener('click',async()=>{const b=$('#reconnect-public');b.disabled=true;try{await api('/api/network/reconnect',{});notify('已关闭实盘新增发送并安排公共行情重连；原实例、档位和未决账本保留。连接恢复后仍需重新审阅并明确开启实盘。');await refresh();await loadEvents();}catch(e){notify(e.message,true);}finally{b.disabled=state?.feed.status==='offline'||Boolean(state?.network?.restartRequired);}});
+$('#reconnect-public').addEventListener('click',async()=>{const b=$('#reconnect-public');b.disabled=true;try{await api('/api/network/reconnect',{});notify('已关闭实盘新增发送并安排公共行情重连；原实例、档位和未决账本保留。连接恢复后仍需重新审阅并明确开启实盘。');await refresh();await loadEvents();}catch(e){notify(e.message,true);}finally{b.disabled=state?.feed.status==='offline'||Boolean(state?.network?.restartRequired||state?.network?.applying);}});
 $('#test-network').addEventListener('click',async()=>{if(!$('#network-form').reportValidity())return;const b=$('#test-network'),status=$('#network-form-status');b.disabled=true;b.textContent='正在提交测试…';status.className='muted';status.textContent='正在测试所填连接，仅访问公开接口…';try{await api('/api/network/test',networkDraft());status.textContent='测试已提交，不保存配置、不连接账户。结果显示在下方。';await refresh();}catch(e){status.textContent=e.message;status.className='error-text';}finally{b.disabled=state?.network?.diagnostic?.status==='running';if(!b.disabled)b.textContent='测试所填连接';}});
-$('#network-form').addEventListener('submit',async e=>{e.preventDefault();const b=$('#save-network'),status=$('#network-form-status');b.disabled=true;status.textContent='正在保存本地代理配置…';status.className='muted';try{const n=(await api('/api/network',networkDraft())).result;networkDirty=false;status.textContent=n.restartRequired?'已保存并暂停实盘，请关闭本应用控制台后重新启动。':'已保存，当前连接配置一致；实盘保持关闭。';notify(status.textContent);await refresh();await loadEvents();}catch(err){status.textContent=err.message;status.className='error-text';}finally{b.disabled=false;}});
+$('#network-form').addEventListener('submit',async e=>{e.preventDefault();const b=$('#save-network'),status=$('#network-form-status');b.disabled=true;status.textContent='正在保存本地代理配置…';status.className='muted';try{const n=(await api('/api/network',networkDraft())).result;networkDirty=false;status.textContent=n.applying?'已保存，等待在途请求结束后自动切换。':n.restartRequired?'已保存并暂停实盘，请检查启动参数后重新启动。':'配置已应用，当前为观察模式。请核对行情和账户状态后再开启实盘。';notify(status.textContent);await refresh();await loadEvents();}catch(err){status.textContent=err.message;status.className='error-text';}finally{b.disabled=false;}});
+// A draft lives only in the masked controls. Never copy it to browser storage,
+// the state snapshot or a timer closure. No automatic authentication or retry.
+let draftTimer, draftUntil=0, draftSession=null, pendingSetup=null;
+function discardDraft(){
+  clearTimeout(draftTimer);draftUntil=0;draftSession=null;
+  $('#credential-form').reset();$('#discard-draft').hidden=true;
+}
+function expireDraft(){
+  if(!draftUntil||Date.now()<draftUntil)return;
+  discardDraft();$('#credential-result').textContent='本页输入已超时清空，已保存凭据不受影响。';
+}
+$('#credential-form').addEventListener('input',()=>{
+  clearTimeout(draftTimer);draftUntil=Date.now()+300000;draftSession=state?.session;
+  draftTimer=setTimeout(expireDraft,300000);$('#discard-draft').hidden=false;
+});
+$('#discard-draft').addEventListener('click',()=>{discardDraft();$('#credential-result').textContent='本页输入已清空。';});
+addEventListener('pagehide',discardDraft);
+function clockFailure(sync){
+  if(!sync||sync.status==='synced'||sync.resetPending||sync.status==='expired')return '';
+  return (sync.samples||[]).filter(x=>['unavailable','invalid','slow','cached'].includes(x.status)).map(x=>{
+    const source=x.source==='binance'?'Binance':'Polymarket';
+    const reason=({timeout:'请求超时',proxy:'代理连接失败',connect:'连接失败',http:`HTTP ${x.httpStatus||'异常'}`,format:'响应格式错误',slow:'往返超过 1 秒',cached:'疑似缓存'})[x.failureCode||x.status]||'请求失败';
+    return `${source} 校时${reason}`;
+  }).join('；');
+}
+function credentialBlock(){
+  if(!state||stateStale)return '等待本机控制台更新状态';
+  if(state.liveEnabled)return '请先暂停实盘，再操作账户凭据';
+  if(state.network?.applying)return '正在切换代理，请等待重新校时';
+  if(state.network?.restartRequired)return '代理配置尚未生效，请查看上方连接提示';
+  if(state.feed.status==='offline')return '离线入口不校时，请用联网入口启动';
+  const sync=state.feed.timeSync;
+  if(sync.status!=='synced')return clockFailure(sync)||sync.detail||'等待公开校时';
+  const age=state.atUs-sync.atUs;
+  if(!(age>=0&&age+(performance.now()-lastStateReceivedAt)*1000<=45000000&&sync.uncertaintyUs<=500000))return '等待新的可靠校时';
+  return '';
+}
 function renderCredentialSetup(){
-  const setup=state?.accountSetup, busy=credentialPosting||setup?.status==='running';
+  expireDraft();
+  if(draftSession&&state?.session!==draftSession)discardDraft();
+  const setup=state?.accountSetup,result=$('#credential-result');
+  if(pendingSetup&&state?.session!==pendingSetup.session)pendingSetup=null;
+  if(pendingSetup&&setup?.taskId===pendingSetup.id&&['succeeded','failed'].includes(setup.status)){
+    if(setup.status==='succeeded')discardDraft();
+    result.textContent=setup.status==='failed'&&draftUntil?'本页输入暂留，可手动重试。创建结果未确认时请优先选“仅恢复已有API”。':'';
+    result.className='muted';pendingSetup=null;
+  }
+  if(pendingSetup&&(setup?.taskId>pendingSetup.id||setup?.status==='idle'&&performance.now()-pendingSetup.at>5000)){discardDraft();pendingSetup=null;}
+  const busy=credentialPosting||setup?.status==='running'||Boolean(pendingSetup);
   document.querySelectorAll('#credential-form input, #credential-form button, #clear-credentials, #sync-wallet').forEach(x=>x.disabled=busy);
+  const blocked=credentialBlock(),clock=$('#credential-clock');
+  clock.textContent=blocked?`${blocked}。暂不能生成或恢复 API。可先填写，恢复后请手动点击；输入仅在本页暂留 5 分钟。`:'校时已通过，可提交账户认证。认证成功后请单独核对余额。';
+  clock.className=blocked?'notice':'positive';
+  $('#bootstrap-credentials').disabled=$('#recover-credentials').disabled=busy||Boolean(blocked);
   const recovery=state?.accountRecovery;$('#account-recovery').textContent=recovery?.sameAccountRequired?recovery.message:'';$('#account-recovery').hidden=!recovery?.sameAccountRequired;const p=$('#credential-bootstrap-status'),message=setup?.message||'';
   if(p.textContent!==message)p.textContent=message;
   p.className=setup?.status==='failed'?'error-text':setup?.status==='succeeded'?'positive':'muted';
 }
 async function bootstrapCredentials(mode){
-  if(credentialPosting||state?.accountSetup?.status==='running')return;
+  if(draftUntil&&Date.now()>=draftUntil){expireDraft();return;}
+  renderCredentialSetup();
+  if(credentialPosting||pendingSetup||state?.accountSetup?.status==='running'||credentialBlock())return;
   const recovering=mode==='recover';
   if(!confirm(recovering?'本次只查询并恢复已有交易API凭据，私钥留在本机。不会发送订单、授权或赎回，确认继续？':'本次将连接Polymarket官方认证接口，生成或恢复交易API凭据。私钥留在本机；不会发送订单、授权或赎回。确认继续？'))return;
+  if(draftUntil&&Date.now()>=draftUntil){expireDraft();return;}
+  if(credentialBlock()){renderCredentialSetup();return;}
   const form=$('#credential-form'),result=$('#credential-result');
   const values={PRIVATE_KEY:form.elements.PRIVATE_KEY.value,WALLET:form.elements.WALLET.value,mode,confirmation:'生成或恢复交易API凭据'};
-  form.reset();credentialPosting=true;renderCredentialSetup();result.textContent='正在提交本机账户设置任务…';result.className='muted';
-  try{await api('/api/credentials/bootstrap',values);result.textContent='任务已提交，请查看下方进度。';await refresh();await loadEvents();}
+  credentialPosting=true;renderCredentialSetup();result.textContent='正在提交本机账户设置任务…';result.className='muted';
+  const session=state.session;
+  try{
+    const {result:task}=await api('/api/credentials/bootstrap',values);
+    pendingSetup={id:task.taskId,session,at:performance.now()};result.textContent='任务已提交，请查看下方进度。';
+    await refresh();await loadEvents();
+  }
   catch(err){result.textContent=err.message;result.className='error-text';}
   finally{credentialPosting=false;renderCredentialSetup();}
 }
 $('#bootstrap-credentials').addEventListener('click',()=>bootstrapCredentials('create_or_recover'));
 $('#recover-credentials').addEventListener('click',()=>bootstrapCredentials('recover'));
 $('#credential-form').addEventListener('submit',async e=>{
-  e.preventDefault();if(credentialPosting||state?.accountSetup?.status==='running')return;
+  e.preventDefault();if(credentialPosting||pendingSetup||state?.accountSetup?.status==='running')return;
+  if(draftUntil&&Date.now()>=draftUntil){expireDraft();return;}
   const form=e.target,values=Object.fromEntries(new FormData(form)),result=$('#credential-result');
-  form.reset();credentialPosting=true;renderCredentialSetup();result.textContent='正在保存本地凭据…';result.className='muted';
-  try{await api('/api/credentials',values);result.textContent='已保存到本次进程，输入已清空。可单独执行只读余额核对。';result.className='positive';await refresh();await loadEvents();}
+  credentialPosting=true;renderCredentialSetup();result.textContent='正在保存本地凭据…';result.className='muted';
+  try{await api('/api/credentials',values);discardDraft();result.textContent='已保存到本次进程，输入已清空。可单独执行只读余额核对。';result.className='positive';await refresh();await loadEvents();}
   catch(err){result.textContent=err.message;result.className='error-text';}
   finally{credentialPosting=false;renderCredentialSetup();}
 });
-$('#clear-credentials').addEventListener('click',async()=>{if(await action('/api/credentials',{clear:true},'本次进程的凭据已清除。')){$('#credential-form').reset();$('#credential-result').textContent='本次凭据已清除。';}});
+$('#clear-credentials').addEventListener('click',async()=>{if(await action('/api/credentials',{clear:true},'本次进程的凭据已清除。')){discardDraft();$('#credential-result').textContent='本次凭据已清除。';}});
 $('#bind-form').addEventListener('submit',async e=>{e.preventDefault();await action('/api/orders/reconcile',Object.fromEntries(new FormData(e.target)),'已核对并提交关联。');});
 $('#open-live').addEventListener('click',()=>{if(!state||stateStale)return;renderLiveReview();$('#live-form').reset();$('#live-error').textContent='';$('#live-dialog').showModal();});
 $('#close-live').addEventListener('click',()=>$('#live-dialog').close());
