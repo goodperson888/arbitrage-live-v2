@@ -127,15 +127,16 @@ def checks(state, inst, snap, now, *, budget, context, order_id=None):
         "检查实例与轮次记录；失败实例只能观察对账", "strategy")
     preview = context["preview"]
     order = state["orders"].get(order_id) if order_id else None
-    side = order["side"] if order else (account.get("pending") or {}).get("side")
-    selected = [p for p in preview if p["side"] == side] if side else preview
-    executable = any(p["allowed"] for p in selected)
-    add("minimum", "整单份额、精度与盘口余量", executable,
-        ("最小订单、精度或深度未通过；" if not executable else "") +
-        ("；".join(p["side"] + "：" + p["message"] for p in selected) or "尚无可执行订单预检"),
-        "核对预算、最低份额、费用与tick及限价内累计深度；可审阅盘口占用上限，不自动加额")
-    result[-1]["entryOnly"] = True
-    result[-1]["directions"] = preview
+    if preview is not None:  # Automatic send review validates the actual order instead of a hypothetical preview.
+        side = order["side"] if order else (account.get("pending") or {}).get("side")
+        selected = [p for p in preview if p["side"] == side] if side else preview
+        executable = any(p["allowed"] for p in selected)
+        add("minimum", "整单份额、精度与盘口余量", executable,
+            ("最小订单、精度或深度未通过；" if not executable else "") +
+            ("；".join(p["side"] + "：" + p["message"] for p in selected) or "尚无可执行订单预检"),
+            "核对预算、最低份额、费用与tick及限价内累计深度；可审阅盘口占用上限，不自动加额")
+        result[-1]["entryOnly"] = True
+        result[-1]["directions"] = preview
     if order_id and market:
         spec = bundle["strategy"]["definition"]
         within = entry_time(spec, market, now)

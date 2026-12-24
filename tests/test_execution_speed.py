@@ -214,8 +214,12 @@ def test_prewarm_does_not_reuse_wrong_stale_or_conflicting_parameters(monkeypatc
     else:
         order['execution']['rules']['rate' if change == 'fee' else 'tickSize'] = '.1'
     if change in {'fee', 'tick'}:
-        with pytest.raises(Rejected, match='不一致'):
-            warmer.seed(native, order)
+        for _ in range(2):  # A conflicting cache cannot be silently reused as a cold cache.
+            with pytest.raises(Rejected, match='不一致'):
+                warmer.seed(native, order)
+        assert warmer.snapshot(order['market'])['status'] == 'conflict'
+        warmer.refresh(order['market'])
+        assert warmer.seed(native, request())
     else:
         assert not warmer.seed(native, order)
     warmer.close()

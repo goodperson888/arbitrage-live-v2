@@ -11,6 +11,10 @@ PAIRS = {
     "recognitionToQueueUs": ("identified", "queued"),
     "queueUs": ("queued", "workerStarted"),
     "signReviewUs": ("workerStarted", "prepareStarted"),
+    "signLoadUs": ("workerStarted", "signLoaded"),
+    "finalLoadUs": ("reviewStarted", "finalLoaded"),
+    "metadataRefreshUs": ("refreshStarted", "refreshEnded"),
+    "recognitionToBlockUs": ("identified", "blocked"),
     "prepareUs": ("prepareStarted", "prepared"),
     "finalReviewUs": ("reviewStarted", "reviewed"),
     "recognitionToSendUs": ("identified", "transportStarted"),
@@ -21,7 +25,7 @@ OUTCOMES = {"pending", "acknowledged", "rejected", "unknown", "abandoned"}
 
 
 class ExecutionTiming:
-    def __init__(self, *, monotonic_ns=time.monotonic_ns):
+    def __init__(self, *, monotonic_ns=time.perf_counter_ns):
         self.now = monotonic_ns
         self._items, self._lock = OrderedDict(), threading.Lock()
         self._public = OrderedDict()

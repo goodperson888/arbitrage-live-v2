@@ -58,7 +58,7 @@ def test_self_check_imports_packaged_dependencies_without_store_or_network(monke
     assert result["entryAuditPolicyVersion"] == 1
     assert result["executionPolicy"] == dict(
         version=2, orderType="FOK", depthScope="all_asks_within_cap", maxDepthUsagePct="80",
-        feeIncluded=True, depthHeadroomEnabled=False, minOrderPolicy="venue", fokRetryEnabled=False,
+        feeIncluded=True, depthHeadroomEnabled=False, depthReview='entry', minOrderPolicy="venue", fokRetryEnabled=False,
         fokMaxRetries=2, fokRetryIntervalMs=1000, fokRetryWindowMs=5000,
     )
     assert not path.exists()

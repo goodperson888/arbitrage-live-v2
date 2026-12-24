@@ -11,6 +11,7 @@ from uuid import uuid4
 from . import runtime_errors, book_savings, decision_trace
 from . import __version__, accounting, capital, risk, order_rules, readiness, liquidity_guard, execution_retry, entry_status, live_control, entry_audit, clock_recovery
 from .audit import ACCOUNT_FIELDS, decision_evidence, decision_id, evidence_copy, link, snapshot_evidence
+from .sdk_metadata import MetadataConflict
 from .common import Rejected, canonical, dec, digest, now_us, safe_error
 from .core import entry_time, run_config_hash
 from .pricing import fresh, quote_budget
@@ -572,8 +573,11 @@ class Engine:
             if order:
                 risk_budget = order.get("budget", budget)
             price_cap = self.core.runtime.price_cap(spec) if manual_cap is None else manual_cap
-            preview = order_rules.preview(snap, now, nominal, price_cap,
-                                          inst["config"]["maxBookAgeUs"], inst["config"])
+            if order_id and order and not order.get('manualTest') and manual_cap is None:
+                preview = None  # _send_review checks the original quantity, price, rules and latest book once.
+            else:
+                preview = order_rules.preview(snap, now, nominal, price_cap,
+                                              inst["config"]["maxBookAgeUs"], inst["config"])
             if amounts.mode(inst["config"]) == "principal" and not order and dec(nominal) > 0:
                 try:
                     risk_budget = amounts.plan(nominal, price_cap, snap["fee"])["budget"]
@@ -1191,7 +1195,7 @@ class Engine:
                 self.timings.mark(order_id, "queued")
             self.jobs[key] = pool.submit(safe)
 
-    def _send_review(self, state, order, snap, now):
+    def _send_review(self, state, order, snap, now, *, final=False):
         inst = state["instances"][order["instanceId"]]
         if order.get('manualTest'):
             issues = []
@@ -1235,21 +1239,21 @@ class Engine:
                 rules = order_rules.constraints(snap["fee"], snap["books"][order["side"]], inst["config"])
                 if rules != order["execution"]["rules"]:
                     raise Rejected("签名前后费用、tick或最小订单份额改变；等待下一机会")
-                quote = amounts.quote(snap["books"][order["side"]]["asks"],
-                                      order.get("nominalAmount", order["budget"]),
-                                      order["cap"], rules, inst["config"])
-                if not quote:
-                    raise Rejected("发送前完整预算深度不足")
-                quote["liquidity"] = liquidity_guard.require(
-                    snap["books"][order["side"]]["asks"], order["budget"], order["cap"],
-                    snap["fee"], inst["config"], quantity=order["quote"].get("shares"))
+                spec = state['bundles'][inst['contentHash']]['strategy']['definition']
+                quote = liquidity_guard.review_depth(snap['books'][order['side']], order, snap['fee'],
+                                                     inst['config'], final=final, ask_min=spec.get('askMin', 0))
                 # Validate the original order that will actually be signed/sent.
                 order_rules.check(order["budget"], order["cap"], order["quote"], rules)
             except Rejected as exc:
                 issues.append(str(exc))
         return issues, quote
 
-    def _reject_send(self, state, order, phase, issues):
+    def _reject_send(self, state, order, phase, issues, snap=None, now=None):
+        self.timings.mark(order['id'], 'blocked')
+        order['rejectStage'] = phase
+        if snap:
+            config = state['instances'][order['instanceId']]['config']
+            order['localDepth'] = liquidity_guard.local_depth(snap, now, order, config)
         order.update(status="REJECTED", reserve="0", reason="；".join(issues))
         order["executionTiming"] = self.timings.snapshot(order["id"], "rejected")
         self._clear_pending(state, order)
@@ -1257,43 +1261,82 @@ class Engine:
             state["instances"][order["instanceId"]]["reason"] = order["reason"]
         self.store.event(phase, orderId=order["id"], reasons=issues, cycleId=order["cycleId"],
                          configHash=order["configHash"], riskVersion=capital.VERSION,
+                         localDepth=order.get('localDepth'), metadataReview=order.get('metadataReview'),
                          executionTiming=deepcopy(order["executionTiming"]), **link(order))
 
     def _submit(self, key):
-        with self.lock, self.store.transaction() as state:
+        with self.lock, self.store.transaction(review_key=key) as state:
+            self.timings.mark(key, 'signLoaded')
             snap, now = self.feed.snapshot(), self.clock()
             order = state["orders"][key]
             if order["status"] != "INTENT":
                 return
             issues, _ = self._send_review(state, order, snap, now)
             if issues:
-                self._reject_send(state, order, "SIGN_GATE_REJECTED", issues)
+                self._reject_send(state, order, "SIGN_GATE_REJECTED", issues, snap, now)
                 return
             order["signRiskProjection"] = risk.project(state, state["instances"][order["instanceId"]],
                                                        now, order["budget"], order_id=key)
+        evidence = None
         try:
             self.timings.mark(key, "prepareStarted")
-            prepared = self.transport.prepare(deepcopy(order))
+            try:
+                prepared = self.transport.prepare(deepcopy(order))
+            except MetadataConflict as conflict:
+                # seed() failed BEFORE signing. One public lookup; never retry a POST.
+                self.timings.mark(key, 'refreshStarted')
+                evidence = dict(differences=conflict.differences, result='failed')
+                try:
+                    self.transport.warm_market(deepcopy(order['market']))
+                finally:
+                    self.timings.mark(key, 'refreshEnded')
+                with self.lock, self.store.transaction(review_key=key) as state:
+                    order = state['orders'][key]
+                    if order['status'] != 'INTENT':
+                        return
+                    snap, now = self.feed.snapshot(), self.clock()
+                    evidence['result'] = 'rechecking'
+                    order['metadataReview'] = evidence
+                    issues, _ = self._send_review(state, order, snap, now)
+                    if issues:
+                        evidence['result'] = 'blocked'
+                        self._reject_send(state, order, 'SIGN_GATE_REJECTED', issues, snap, now)
+                        return
+                evidence['result'] = 'unverified'
+                try:
+                    prepared = self.transport.prepare(dict(deepcopy(order), _requireFreshMetadata=True))
+                except MetadataConflict as repeated:
+                    evidence.update(result='conflict', remaining=repeated.differences)
+                    raise
+                evidence['result'] = 'verified'
         except Exception as exc:
             self.timings.mark(key, "prepared")
-            with self.store.transaction() as state:
+            with self.store.transaction(review_key=key) as state:
                 current = state["orders"][key]
                 if current["status"] == "INTENT":
-                    self._reject_send(state, current, "PREPARE_REJECTED", [safe_error(exc)])
+                    if evidence:
+                        current['metadataReview'] = evidence
+                    reason = safe_error(exc)
+                    if evidence and evidence['result'] == 'failed':
+                        reason = '预热市场参数冲突，公开参数重查失败；未签名发送'
+                    self._reject_send(state, current, "PREPARE_REJECTED", [reason])
             runtime_errors.capture(self.store, 'prepare', exc)
             return
         self.timings.mark(key, "prepared")
         self.timings.mark(key, "reviewStarted")
-        with self.lock, self.store.transaction() as state:
+        with self.lock, self.store.transaction(review_key=key) as state:
+            self.timings.mark(key, 'finalLoaded')
             snap, now = self.feed.snapshot(), self.clock()
             order = state["orders"][key]
+            if evidence:
+                order['metadataReview'] = evidence
             if order["status"] != "INTENT":
                 if hasattr(type(self.transport), "discard"):
                     self.transport.discard(key)
                 return
-            issues, quote = self._send_review(state, order, snap, now)
+            issues, quote = self._send_review(state, order, snap, now, final=True)
             if issues:
-                self._reject_send(state, order, "SEND_GATE_REJECTED", issues)
+                self._reject_send(state, order, "SEND_GATE_REJECTED", issues, snap, now)
                 if hasattr(type(self.transport), "discard"):
                     self.transport.discard(key)
                 return
@@ -1315,6 +1358,7 @@ class Engine:
                     submittedUs=now, submissionSnapshot=snapshot_evidence(snap, now, quote=quote),
                     submittedTimeKind="local_durable_dispatch_boundary_not_exchange_receipt")
             self.store.event("ORDER_SUBMITTING", orderId=key, prepared=prepared,
+                             metadataReview=order.get('metadataReview'),
                              executionPolicy=order["executionPolicy"], liquidity=order["sendLiquidity"],
                              comparisonEvidence=evidence_copy(order), **link(order))
         # SUBMITTING is durable before POST, including a process death during the request.
@@ -1337,6 +1381,7 @@ class Engine:
                     current["comparisonEvidence"].update(transportCallStartedUs=call_started_us,
                                                          transportReturnedUs=current["updatedUs"])
                 self.store.event("ORDER_UNKNOWN", orderId=key, reason=safe_error(exc), receipt=current["receipt"],
+                                 metadataReview=current.get('metadataReview'),
                                  comparisonEvidence=evidence_copy(current),
                                  executionTiming=deepcopy(current["executionTiming"]), **link(current))
                 self._disable_live("unknown_order")
@@ -1417,7 +1462,7 @@ class Engine:
                              receipt=order.get("receipt"),
                              rejectionCode=order.get("rejectionCode"), venueMessage=order.get("venueMessage"),
                              rejectionEvidence=order.get("rejectionEvidence"),
-                             rejectionDepth=order.get('rejectionDepth'),
+                             rejectionDepth=order.get('rejectionDepth'), metadataReview=order.get('metadataReview'),
                              reason=order.get("reason"),
                              comparisonEvidence=evidence_copy(order),
                              executionTiming=deepcopy(order["executionTiming"]), **link(order))

@@ -19,7 +19,8 @@ FIELDS = {
     'submittedUs', 'acknowledgedUs', 'confirmedUs', 'exchangeExecutionUs',
     'plannedDelayMs', 'actualDelayMs', 'shadowStatus', 'shadowVwap', 'shadowQuantity',
     'shadowCost', 'shadowFee', 'shadowBasis', 'integrityIssue', 'attemptNo',
-    'checkRejected',
+    'checkRejected', 'move1', 'move3', 'move5', 'venueRate', 'venueExponent', 'venueFeeEstimate',
+    'resizeRejected', 'executionShallow',
 }
 
 

@@ -9,6 +9,7 @@ from .application_clock import ApplicationClock
 from .time_sync import POLICY_VERSION as CLOCK_POLICY_VERSION, evaluate
 from .readiness import VERSION as READINESS_VERSION
 from .liquidity_guard import policy as execution_policy
+from .store import initial_state
 from .entry_status import VERSION as ENTRY_STATUS_VERSION
 from .live_control import VERSION as LIVE_CONTROL_VERSION
 from .feed_recovery import VERSION as RECOVERY_VERSION, PublicRecovery
@@ -79,6 +80,6 @@ def check():
         publicFeedPolicyVersion=1,
         publicRecoveryPolicyVersion=RECOVERY_VERSION,
         executionTimingPolicyVersion=EXECUTION_VERSION,
-        executionPolicy=execution_policy({}),
+        executionPolicy=execution_policy(initial_state()['config']),
         sdkMetadata=sdk_status(),
     )

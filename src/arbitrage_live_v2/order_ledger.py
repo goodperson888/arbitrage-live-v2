@@ -11,7 +11,7 @@ TIMES = {'created': 'createdUs', 'opened': 'openedUs', 'resolved': 'resolvedUs'}
 ORDER_FIELDS = ('id', 'instanceId', 'manualTest', 'attempt', 'side', 'createdUs', 'status', 'budget',
                 'reserve', 'confirmedCost', 'confirmedQuantity', 'cap', 'remoteId', 'reason', 'feeReviewed',
                 'reconciliation', 'sendLiquidity', 'rejectionCode', 'rejectionDepth', 'receipt', 'integrityIssue',
-                'reviewConflict', 'cycleId')
+                'reviewConflict', 'cycleId', 'rejectStage', 'executionTiming', 'localDepth', 'metadataReview')
 POSITION_FIELDS = ('id', 'orderId', 'status', 'quantity', 'cost', 'fee', 'won', 'pnl', 'payout',
                    'resolvedUs', 'collateralStatus')
 
@@ -28,7 +28,38 @@ def _first_confirmations(db):
     return result
 
 
+LOCAL = ('SIGN_GATE_REJECTED', 'PREPARE_REJECTED', 'SEND_GATE_REJECTED')
+
+
+def _legacy_blocks(db):
+    return {json.loads(body).get('orderId'): kind for kind, body in db.execute(
+        'SELECT kind,body FROM events WHERE kind IN (?,?,?)', LOCAL)}
+
+
+def _execution_stats(rows):
+    # SUBMITTING is persisted before I/O. It is not proof of receipt or a zero fill.
+    result = dict(local=0, venue=0, venueZero=0, filled=0, uncertain=0,
+                  stages=dict.fromkeys(LOCAL, 0), fokZero=0)
+    for r in rows:
+        if 'position' in r:
+            result['filled'] += 1
+        elif r.get('rejectStage') in LOCAL and _matches(r, 'zero'):
+            result['local'] += 1
+            result['stages'][r['rejectStage']] += 1
+            continue
+        elif (r['status'] in ('UNKNOWN', 'SUBMITTING') or r.get('reviewedLocally')
+              or not (r.get('remoteId') or r.get('rejectionCode'))):
+            result['uncertain'] += 1
+            continue
+        elif _matches(r, 'zero'):
+            result['venueZero'] += 1
+            result['fokZero'] += int(r.get('rejectionCode') == 'fok_not_filled')
+        result['venue'] += 1
+    return result
+
+
 def _records(db):
+    legacy = None
     first = None
     rows = db.execute("""SELECT o.body,p.body FROM entities o LEFT JOIN entities p
                          ON p.kind='positions' AND p.id=o.id
@@ -37,6 +68,13 @@ def _records(db):
         order = Store._decode(raw)
         pos = Store._decode(position) if position else {}
         row = _pick(order, ORDER_FIELDS)
+        if order['status'] == 'REJECTED' and not (order.get('rejectStage') or order.get('rejectionCode') or pos):
+            if legacy is None:
+                legacy = _legacy_blocks(db)
+            if order['id'] in legacy:
+                row['rejectStage'] = legacy[order['id']]
+        if str(row.get('rejectionCode', '')).endswith('_reviewed'):
+            row['reviewedLocally'] = True
         row['market'] = _pick(order.get('market', {}), ('slug', 'startUs', 'endUs'))
         row['execution'] = _pick(order.get('execution') or {}, ('principal',))
         if pos:
@@ -98,4 +136,5 @@ def query(path, params):
                      cost=str(sum(Decimal(p['cost']) for p in positions)),
                      fee=str(sum(Decimal(p['fee']) for p in positions)),
                      pnl=str(sum(Decimal(p['pnl']) for p in settled)))
-    return dict(items=rows[(page-1)*size:page*size], page=page, pages=pages, size=size, stats=stats)
+    return dict(items=rows[(page-1)*size:page*size], page=page, pages=pages, size=size, stats=stats,
+                executionStats=_execution_stats(rows))

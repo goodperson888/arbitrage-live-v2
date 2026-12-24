@@ -119,6 +119,7 @@ function renderLiveReview(){
   kv(p,'当前策略',active?state.bundles.find(b=>b.contentHash===active.contentHash).strategy.name:'未激活');
   kv(p,'下一笔本金＋手续费总上限',active?`${money(state.capital.plan.nextBudget)} U`:'—');
   kv(p,'最低份额校验',policy.minOrderPolicy==='venue'?'仅提示，允许尝试；平台/SDK仍可拒绝':'本地严格拦截');
+  kv(p,'自动单深度复查',reviewLabel(policy));
   kv(p,'额外盘口余量',policy.depthHeadroomEnabled?`开启，占用上限${policy.maxDepthUsagePct}%`:'关闭');
   kv(p,'明确零成交后重试',policy.firstSubmissionOnly?'T121 每场仅尝试一次，零成交不重试':policy.fokRetryEnabled?`最多${policy.fokMaxRetries}次（不含首次），间隔${policy.fokRetryIntervalMs}ms，有效期${policy.fokRetryWindowMs}ms；与原纸上执行不同`:'关闭，本场同方向只试一次');
   kv(p,'最新检查',time(state.readiness.atUs));
@@ -270,16 +271,19 @@ function renderFeed(){
   const gates=$('#gates');gates.replaceChildren();(state.gates.length?state.gates:['执行条件已通过；仍需明确开启实盘']).forEach(x=>gates.append(el('li',x)));
   renderRecovery();
 }
+function reviewLabel(policy){
+  return ({final:'只在发送前复查',entry:'只查入场深度，交平台 FOK 判断'})[policy.depthReview]||'签名前和发送前都查';
+}
 function renderExecution(){
   const p=$('#execution-status'),t=$('#execution-timings'),x=state.execution;p.replaceChildren();t.replaceChildren();
   const d=state.executionDiagnostics;
   if(d){kv(p,'执行质量记录',d.complete===false?'记录不完整，请查看诊断':d.status==='ready'?'正在积累新增数据':'等待诊断就绪',d.complete===false?'warning':'');if(d.error)p.append(el('p',d.error,'network-error'));kv(p,'诊断说明','独立索引；不改变交易和倍投。纸上程序关联本机V2日志后可展开查看。');}
   if(!x){empty(p,'当前版本尚无耗时证据');return;}
-  const m=x.metadata||{};kv(p,'公开市场参数预热',({waiting:'等待当前市场',loading:'正在查询公开参数',ready:'已预热（发送前仍重新核验）',expired:'已过期，等待刷新',failed:'查询失败，冷缓存走SDK原校验',unavailable:'当前通道不支持'})[m.status]||'等待');
+  const m=x.metadata||{};kv(p,'公开市场参数预热',({waiting:'等待当前市场',loading:'正在查询公开参数',ready:'已预热（发送前仍重新核验）',expired:'已过期，等待刷新',conflict:'参数冲突，等待重查',failed:'查询失败，冷缓存走SDK原校验',unavailable:'当前通道不支持'})[m.status]||'等待');
   if(Number.isInteger(m.ageUs))kv(p,'预热参数年龄',`${(m.ageUs/1e6).toFixed(1)} 秒`);
   kv(p,'调度方式','独立发送通道 / 账户核对通道 / 公开参数通道');
   if(!x.sampleCount){empty(t,'尚无发送意图耗时样本；观察模式不会产生真实发送数据。');return;}
-  const names={recognitionToQueueUs:'识别至入队',queueUs:'发送排队',signReviewUs:'签名前核验及持久化',prepareUs:'SDK准备与签名',finalReviewUs:'最终核验及持久化',recognitionToSendUs:'识别至调用发送',httpResponseUs:'发送调用至收到响应',recognitionToResponseUs:'识别至收到响应'};
+  const names={recognitionToQueueUs:'识别至入队',queueUs:'发送排队',signReviewUs:'签名前核验及持久化',signLoadUs:'其中：签前等锁及读取',prepareUs:'准备与签名（含重查）',metadataRefreshUs:'其中：公开参数重查',finalReviewUs:'最终核验及持久化',finalLoadUs:'其中：最终等锁及读取',recognitionToBlockUs:'识别至本地拦截',recognitionToSendUs:'识别至调用发送',httpResponseUs:'发送调用至收到响应',recognitionToResponseUs:'识别至收到响应'};
   const ms=v=>Number.isInteger(v)?`${(v/1000).toFixed(1)} ms`:'—';
   table(t,['阶段','最近样本','P50','P95 / 样本数'],Object.entries(names).map(([k,label])=>{const a=x.statistics[k];return[label,ms(x.latest?.durations?.[k]),ms(a?.p50Us),a?`${ms(a.p95Us)} / ${a.samples}`:'—'];}),'等待测量');
   t.append(el('p',`最近结果：${({pending:'尚未完成',acknowledged:'已收到下单响应，成交另行核对',rejected:'发送前拦截或平台拒绝',unknown:'发送结果未知，冻结并对账',abandoned:'已取消未发送'})[x.latest?.outcome]||'等待'}。统计取本地最近最多100份样本，缺失阶段显示 —；旧版本订单不会补造耗时。`,'muted'));
@@ -333,10 +337,35 @@ function feeProgress(o){
   const message=n.code==='review_failed'?'上次复核失败，旧版未记录具体步骤和状态码。'+n.message:n.message;
   return {busy,failed,message:`${time(n.atUs)} · ${message}`};
 }
+function reviewFacts(o){
+  const facts=[],d=o.localDepth,r=o.metadataReview;
+  if(d?.cap!=null){
+    facts.push(`本地复查 · 卖一 ${d.bestAsk??'无'} · 限价 ${d.cap} 内 ${d.availableShares} 份 · 本单 ${d.quantity} 份`);
+    if(d.requiredBudget!=null)facts.push(`可承接 ${d.availableBudget} U，需 ${d.requiredBudget} U`);
+    if(d.requiredShares!=null)facts.push(`需至少 ${d.requiredShares} 份`);
+    if(d.receiptAgeUs!=null)facts.push(`盘口接收距复查 ${(d.receiptAgeUs/1000).toFixed(1)} ms`);
+  }
+  if(r){
+    const result=({verified:'重查一致',failed:'查询失败',blocked:'重新校验未通过',conflict:'重查仍冲突',unverified:'准备失败',rechecking:'核验中'})[r.result]||'待核实';
+    facts.push('公开参数：'+result);
+    for(const [key,name] of Object.entries({tickSize:'价格步长',rate:'费率',exponent:'费用指数'})){
+      const x=r.differences?.[key],y=r.remaining?.[key];
+      if(x)facts.push(`${name} 缓存 ${x.cached} / 预期 ${x.expected}${y?' / 重查 '+y.cached:''}`);
+    }
+  }
+  return facts;
+}
 function orderRecoveryCell(o,act,pos,prefix=''){
+  const local=({SIGN_GATE_REJECTED:'本地 · 签名前拦截',PREPARE_REJECTED:'本地 · 准备失败',SEND_GATE_REJECTED:'本地 · 发送前拦截'})[o.rejectStage];
   const box=idCell(o.remoteId,`${statusNames[o.status]||o.status}${o.reason?' · '+o.reason:''}`);
+  if(local)box.append(el('p',local+'，未发送至平台。','warning'));
+  const facts=reviewFacts(o),dur=o.executionTiming?.durations;
+  for(const [key,name] of Object.entries({recognitionToBlockUs:'识别至拦截',recognitionToSendUs:'识别至调用发送',signLoadUs:'签前等锁及读取',prepareUs:'准备与签名',metadataRefreshUs:'其中参数重查',finalLoadUs:'发送前等锁及读取',httpResponseUs:'发送调用往返'})){
+    if(dur?.[key]!=null)facts.push(name+' '+(dur[key]/1000).toFixed(1)+' ms');
+  }
+  if(facts.length)box.append(el('p',facts.join(' · '),'muted'));
   box.append(el('p',`本地订单 ${o.id} · 实例 ${o.instanceId} · ${o.market.slug}`,'muted'));
-  box.append(el('p',`下单 ${time(o.createdUs)} · 开仓 ${time(o.openedUs)} · 结算 ${time(o.resolvedUs)}`,'muted'));
+  box.append(el('p',`创建意图 ${time(o.createdUs)} · 开仓 ${time(o.openedUs)} · 结算 ${time(o.resolvedUs)}`,'muted'));
   box.append(el('p',`含费预算 ${money(o.budget)} U · 冻结 ${money(o.reserve)} U · 限价 ${money(o.cap)}`,'muted'));
   if(pos)box.append(el('p',pos.status==='OPEN'?'持仓等待官方结算':`官方结算${pos.won?'胜':'负'} · 兑付 ${money(pos.payout)} U · ${pos.collateralStatus||''}`));
   if(pos&&Number(o.confirmedQuantity)>0){
@@ -378,6 +407,7 @@ function orderRecoveryCell(o,act,pos,prefix=''){
   if(o.reconciliation){const r=o.reconciliation;box.append(el('p',`最近核对 ${time(r.atUs)}：${r.message}`,r.status==='failed'?'error-text':'muted'));}
   const d=o.sendLiquidity;
   if(d?.availableBudget&&!d.quantity)box.append(el('p',`发送前本地快照 · 限价 ${d.cap} · 限价内可承接 ${d.availableBudget} U · 本单预算 ${d.budget} U`,'muted'));
+  if(d?.advisoryOnly)box.append(el('p','此次发送仅记录最新深度，整单成交由平台 FOK 判断。','muted'));
   if(d?.quantity)box.append(el('p',`发送前本地快照 · 限价 ${d.cap} · 限价内共 ${d.availableShares} 份 · 本单 ${d.quantity} 份`,'muted'));
   if(o.rejectionCode==='fok_not_filled'){
     const r=o.rejectionDepth;
@@ -405,7 +435,8 @@ function orderRecoveryCell(o,act,pos,prefix=''){
   const alert=o.feeReviewBlock||o.feeReview||o.integrityIssue||o.reviewConflict||o.status==='UNKNOWN';
   const progress=o.feeReview&&feeProgress(o);
   const label=o.feeReviewBlock?'超预算 · 暂不可复核':progress?.busy?'已成交 · 复核中':progress?.failed?'已成交 · 复核失败':o.feeReview?(o.feeReview.settled?'已成交 · 费用待复核':'已成交 · 等待结算'):o.feeReviewed?.orderLookup?'已成交 · 交叉复核通过':o.feeReviewed?'已成交 · 已复核':o.integrityIssue?'成交异常':o.status==='UNKNOWN'?'待核对':statusNames[o.status]||o.status;
-  return compactStatus(prefix+'order-'+o.id,label,box,alert);
+  const stage=local||(o.reviewedLocally?'历史 · 人工复核':null)||(o.status==='REJECTED'&&o.rejectionCode?(o.rejectionCode==='fok_not_filled'?'平台 · FOK 零成交':'平台 · 拒绝'):null);
+  return compactStatus(prefix+'order-'+o.id,!alert&&stage?stage:label,box,alert);
 }
 let manualPreview=null, manualBusy=false;
 let depthRequest=0,depthTimer,manualContext;
@@ -584,7 +615,7 @@ function renderNetwork(){
     for(const r of d.results){const row=el('div',undefined,'network-channel');kv(row,r.label,`${r.status==='ok'?'通过':'失败'} · ${r.latencyMs} ms`,r.status==='ok'?'positive':'warning');row.append(el('p',r.detail,r.status==='ok'?'muted':'network-error'));box.append(row);}if(d.error)box.append(el('p',d.error,'network-error'));
   }
 }
-function renderSettings(){renderCredentialSetup();const form=$('#config-form');if(!configDirty&&!form.contains(document.activeElement)){for(const [k,v]of Object.entries(state.config)){if(form.elements.namedItem(k))form.elements.namedItem(k).value=v??'';}}const c=$('#credentials');c.replaceChildren();const cn={PRIVATE_KEY:'签名私钥',API_KEY:'API Key',API_SECRET:'API Secret',API_PASSPHRASE:'API Passphrase',WALLET:'交易钱包'};Object.entries(state.credentialStatus).forEach(([k,v])=>kv(c,cn[k]||k,v?'已在本机进程配置':'未配置',v?'positive':'warning'));const a=$('#account-status');a.replaceChildren();kv(a,'账户只读核对',accountSummary());kv(a,'上次成功',time(state.accountHealth?.lastSuccessUs));kv(a,'连续失败',`${state.accountHealth?.consecutiveFailures||0} 次`);kv(a,'可用授权额度',walletValid()?`${money(state.wallet.allowance)} U`:'等待有效快照');kv(a,'进程实盘入口',state.liveAllowed?'可申请开启':'未启用（--allow-live）');if(state.wallet.externalOrders?.length)kv(a,'外部订单',`${state.wallet.externalOrders.length} 笔，需先处理`,'warning');$('#runtime-info').textContent=JSON.stringify({core:state.core,transport:state.transport,session:state.session,config:state.config},null,2);}
+function renderSettings(){renderCredentialSetup();const form=$('#config-form');if(!configDirty&&!form.contains(document.activeElement)){for(const [k,v]of Object.entries({depthReview:"both",...state.config})){if(form.elements.namedItem(k))form.elements.namedItem(k).value=v??'';}}const c=$('#credentials');c.replaceChildren();const cn={PRIVATE_KEY:'签名私钥',API_KEY:'API Key',API_SECRET:'API Secret',API_PASSPHRASE:'API Passphrase',WALLET:'交易钱包'};Object.entries(state.credentialStatus).forEach(([k,v])=>kv(c,cn[k]||k,v?'已在本机进程配置':'未配置',v?'positive':'warning'));const a=$('#account-status');a.replaceChildren();kv(a,'账户只读核对',accountSummary());kv(a,'上次成功',time(state.accountHealth?.lastSuccessUs));kv(a,'连续失败',`${state.accountHealth?.consecutiveFailures||0} 次`);kv(a,'可用授权额度',walletValid()?`${money(state.wallet.allowance)} U`:'等待有效快照');kv(a,'进程实盘入口',state.liveAllowed?'可申请开启':'未启用（--allow-live）');if(state.wallet.externalOrders?.length)kv(a,'外部订单',`${state.wallet.externalOrders.length} 笔，需先处理`,'warning');$('#runtime-info').textContent=JSON.stringify({core:state.core,transport:state.transport,session:state.session,config:state.config},null,2);}
 function eventExplanation(event, parent){
   const d=event.details||{};
   if(['ACCOUNT_READ_FAILED','ACCOUNT_READER_RESET','ACCOUNT_READ_RECOVERED'].includes(event.type)){
@@ -645,7 +676,7 @@ function renderCapital(parent,c,title){
   parent.append(el('h3',title));const summary=el('div',undefined,'rules');
   kv(summary,'当前方案',c.config?.capitalMode==='full'||(!c.config&&state.config.capitalMode==='full')?'完整资金计划':'自定义硬限额，允许提前停止');
   kv(summary,'金额口径',c.plan.amountMode==='principal'?'各档本金固定，手续费另外预留':'本档金额为含费总上限');
-  if(c.executionPolicy){const p=c.executionPolicy;kv(summary,'订单成交要求','FOK整单成交或零成交，允许限价内跨档');kv(summary,'额外盘口余量',p.depthHeadroomEnabled?`开启，占用上限${p.maxDepthUsagePct}%（含费）`:'关闭，仅检查限价内完整深度');kv(summary,'最低份额',p.minOrderPolicy==='venue'?'仅提示，允许尝试，由平台最终判断':'本地严格校验');kv(summary,'明确零成交后重试',p.firstSubmissionOnly?'T121 每场仅尝试一次，零成交不重试':p.fokRetryEnabled?`最多${p.fokMaxRetries}次（不含首次），间隔${p.fokRetryIntervalMs}ms，原机会${p.fokRetryWindowMs}ms内`:'关闭，本场同方向只试一次');}
+  if(c.executionPolicy){const p=c.executionPolicy;kv(summary,'订单成交要求','FOK整单成交或零成交，允许限价内跨档');kv(summary,'自动单深度复查',reviewLabel(p));kv(summary,'额外盘口余量',p.depthHeadroomEnabled?`开启，占用上限${p.maxDepthUsagePct}%（含费）`:'关闭，仅检查限价内完整深度');kv(summary,'最低份额',p.minOrderPolicy==='venue'?'仅提示，允许尝试，由平台最终判断':'本地严格校验');kv(summary,'明确零成交后重试',p.firstSubmissionOnly?'T121 每场仅尝试一次，零成交不重试':p.fokRetryEnabled?`最多${p.fokMaxRetries}次（不含首次），间隔${p.fokRetryIntervalMs}ms，原机会${p.fokRetryWindowMs}ms内`:'关闭，本场同方向只试一次');}
   kv(summary,'首档设定 / 最大单笔总风险',`${money(c.plan.baseAmount)} / ${money(c.plan.maxOrder)} U`);
   if(c.plan.amountMode==='principal'){kv(summary,'整轮本金 / 手续费预留',`${money(c.plan.principalRound)} / ${c.plan.amountsReady?money(c.plan.feeReserveRound):'待核验'} U`);kv(summary,'下一笔本金 / 手续费预留',`${money(c.plan.nextPrincipal??c.plan.nextAmount)} / ${c.plan.amountsReady?money(c.plan.nextFeeReserve):'待核验'} U`);}
   kv(summary,c.plan.maxLevels===11?'完整11笔最坏累计':'单笔含费预算',`${money(c.plan.fullRound)} U`);
@@ -677,7 +708,14 @@ $('#refresh-events').addEventListener('click',()=>loadEvents());
 $('#event-view').addEventListener('change',()=>loadEvents());
 $('#older-events').addEventListener('click',()=>loadEvents({older:true}));
 $('#config-form').addEventListener('input',()=>{configDirty=true;$('#config-draft-status').textContent='草稿未保存；自动刷新不会覆盖。请预检并审阅后保存。';$('#config-preview').replaceChildren();});
-$('#config-form').addEventListener('change',()=>{configDirty=true;});
+$('#config-form').addEventListener('change',e=>{
+  configDirty=true;
+  const fields=e.currentTarget.elements;
+  if(['depthHeadroomEnabled','depthReview'].includes(e.target.name)&&fields.depthHeadroomEnabled.value==='true'&&fields.depthReview.value!=='both'){
+    fields.depthReview.value='both';
+    $('#config-draft-status').textContent='额外盘口余量已开启，草稿使用两次复查。只查入场需先关闭额外余量，再选择复查方式。';
+  }
+});
 $('#preview-config').addEventListener('click',async()=>{try{const c=(await api('/api/config/preview',Object.fromEntries(new FormData($('#config-form'))))).result;renderCapital($('#config-preview'),c,'草稿预检（未保存）');}catch(e){notify(e.message,true);}});
 $('#suggest-config').addEventListener('click',async()=>{try{const c=(await api('/api/config/preview',Object.fromEntries(new FormData($('#config-form'))))).result;if(!c.suggestionAvailable)throw Error(c.suggestionUnavailableReason);for(const [k,v]of Object.entries(c.suggestedConfig)){const input=$('#config-form').elements.namedItem(k);if(input)input.value=v??'';}configDirty=true;$('#config-draft-status').textContent='已预填建议，尚未保存。请核对提高的每项金额；保存不会开启实盘。';const draft=(await api('/api/config/preview',Object.fromEntries(new FormData($('#config-form'))))).result;renderCapital($('#config-preview'),draft,'完整计划建议草稿（未保存）');}catch(e){notify(e.message,true);}});
 $('#config-form').addEventListener('submit',async e=>{e.preventDefault();try{await api('/api/config',Object.fromEntries(new FormData(e.target)));configDirty=false;$('#config-draft-status').textContent='配置已保存；真实交易仍需明确开启。';$('#config-preview').replaceChildren();notify('配置已保存，版本、哈希与轮次已记入审计。');await refresh();await loadEvents();}catch(err){notify(err.message,true);}});

@@ -99,7 +99,8 @@ class Worker:
                     setup_idle = self.engine.account_setup.status["status"] != "running"
                     market = state.get("market")
                     market_id = market.get("conditionId") if market else None
-                    warm_key = (market_id, self.engine.network_settings.revision if self.engine.network_settings else 0)
+                    warm_key = (market_id, getattr(self.engine.feed, 'tick_revision', 0),
+                                self.engine.network_settings.revision if self.engine.network_settings else 0)
                     if (self.network and setup_idle and market_id
                             and hasattr(type(self.engine.transport), "warm_market")
                             and (warm_key != warmed_market or now-last_prewarm > 15_000_000)):

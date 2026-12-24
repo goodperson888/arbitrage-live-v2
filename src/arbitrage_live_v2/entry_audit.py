@@ -14,6 +14,8 @@ LABELS = {
     'minimum': '本地最低份额校验未通过',
     'market_buy_minimum': '平台明确拒绝：费前买入本金低于最低金额',
     'stopped': '策略账户已停止，查看轮次与风控记录',
+    'metadata': '预热市场参数冲突或重查失败，未发送',
+    'price_range': '最新卖一为空或超出允许价格区间',
     'precision': '订单金额、份额或价格精度未通过',
     'depth': '限价内完整预算深度或盘口余量未通过',
     'probe': '等待首个1U理论可成交探测（未发送订单）',
@@ -69,6 +71,8 @@ def code(reason):
         (('11档失败', '账户已停止', '账户停止'), 'stopped'),
         (('小于CLOB最小',), 'minimum'),
         (('深度不足', '盘口占用', '盘口余量', '足够当前档完整预算'), 'depth'),
+        (('预热市场参数', '预热参数冲突'), 'metadata'),
+        (('最新卖一为空',), 'price_range'),
         (('tick', '精度', '取整', '签名金额'), 'precision'),
         (('首个可成交机会已过去',), 'probe_expired'),
         (('EMA拒绝',), 'ema'),
@@ -118,6 +122,42 @@ def number(value):
 
 def mapping(value):
     return value if isinstance(value, dict) else {}
+
+
+def public_number(raw):
+    # Reject exponents/strings that could be arbitrary identifiers or huge numeric payloads.
+    if type(raw) not in (str, int, float) or len(str(raw)) > 24:
+        return None
+    value = number(raw)
+    return value if value and 'E' not in value else None
+
+
+def public_review(data):
+    """One allowlist for the time-range report and anonymous diagnostic export."""
+    row = {}
+    local = mapping(data.get('localDepth'))
+    if local:
+        row['localDepth'] = {k: v for k in ('bestAsk', 'cap', 'quantity', 'availableShares', 'requiredShares',
+                                            'availableBudget', 'requiredBudget', 'eligibleLevels', 'receiptAgeUs', 'rawAgeUs')
+                             if (v := public_number(local.get(k))) is not None}
+    review = mapping(data.get('metadataReview'))
+    if review.get('result') in ('verified', 'blocked', 'conflict', 'failed', 'unverified'):
+        evidence = dict(result=review['result'])
+        for field in ('differences', 'remaining'):
+            pairs = mapping(review.get(field))
+            if pairs:
+                evidence[field] = {k: {n: v for n in ('cached', 'expected')
+                                       if (v := public_number(mapping(pairs[k]).get(n))) is not None}
+                                   for k in ('tickSize', 'rate', 'exponent') if k in pairs}
+        row['metadataReview'] = evidence
+    if data.get('executionTiming'):
+        durations = mapping(mapping(data.get('executionTiming')).get('durations'))
+        for k in ('recognitionToQueueUs', 'queueUs', 'signReviewUs', 'prepareUs', 'finalReviewUs',
+                  'recognitionToSendUs', 'httpResponseUs', 'signLoadUs', 'finalLoadUs',
+                  'metadataRefreshUs', 'recognitionToBlockUs'):
+            if type(durations.get(k)) is int and 0 <= durations[k] < 86_400_000_000:
+                row[k] = durations[k]
+    return row
 
 
 def candidates(value):
@@ -239,6 +279,7 @@ def public_report(store):
         reason = '；'.join(v for v in reasons if isinstance(v, str)) if isinstance(reasons, list) else ''
         key = code(raw.get('reason') or reason)
         item = dict(atUs=event['atUs'], stage=event['type'], code=key, message=LABELS[key])
+        item.update(public_review(raw))
         if event['type'] == 'ORDER_UNKNOWN':
             item.update(code='unknown', message='订单结果未知，冻结中，必须先对账')
             if raw.get('reason') == recovery.PREFIX + fok_receipt.MESSAGE:

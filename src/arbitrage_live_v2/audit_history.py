@@ -74,12 +74,7 @@ def _time(us):
     return datetime.fromtimestamp(us // 1_000_000, BEIJING).strftime('%Y-%m-%d %H:%M:%S')
 
 
-def _number(raw):
-    # Reject exponents/strings that could be arbitrary identifiers or huge numeric payloads.
-    if type(raw) not in (str, int, float) or len(str(raw)) > 24:
-        return None
-    value = audit.number(raw)
-    return value if value and 'E' not in value else None
+_number = audit.public_number
 
 
 def _entry(row, data):
@@ -149,12 +144,7 @@ def _order_evidence(row, data):
                   if (v := _number(depth.get(k))) is not None}
         if fields:
             row['sendDepth'] = fields
-    if row['type'] in ('ORDER_ACK', 'ORDER_UNKNOWN', 'ORDER_LEGACY_REJECTION_REVIEWED'):
-        durations = audit.mapping(audit.mapping(data.get('executionTiming')).get('durations'))
-        for k in ('recognitionToQueueUs', 'queueUs', 'signReviewUs', 'prepareUs', 'finalReviewUs',
-                  'recognitionToSendUs', 'httpResponseUs'):
-            if type(durations.get(k)) is int and 0 <= durations[k] < 86_400_000_000:
-                row[k] = durations[k]
+    row.update(audit.public_review(data))
     if row['type'] in ('ORDER_ACK', 'ORDER_UNKNOWN'):
         depth = audit.mapping(data.get('rejectionDepth'))
         if depth.get('status') in ('updated', 'no_update', 'unavailable'):
@@ -226,7 +216,7 @@ def _manual_preview(row, data):
 
 def _event(at, kind, data, db):
     row = dict(time=_time(at), type=kind, message=GROUPS[GROUP[kind]][kind])
-    if kind.startswith('ORDER_'):
+    if kind.startswith('ORDER_') or kind in ('SIGN_GATE_REJECTED', 'SEND_GATE_REJECTED', 'PREPARE_REJECTED'):
         _order_evidence(row, data)
     if data.get('mode') in ('live', 'observe'):
         row['mode'] = data['mode']
@@ -304,7 +294,9 @@ def _event(at, kind, data, db):
                     row['httpStatus'] = 400
     elif kind.endswith('_REJECTED'):
         reason = audit.code(data.get('reason') or data.get('reasons'))
-        if reason in ('depth', 'minimum', 'precision', 'fee', 'risk', 'book', 'clock', 'market_buy_minimum'):
+        if reason in ('depth', 'minimum', 'precision', 'fee', 'risk', 'book', 'clock', 'market_buy_minimum',
+                      'metadata', 'price_range'):
+            row['code'] = reason
             row['message'] += ' · ' + audit.LABELS[reason]
     if data.get('manualTest') is True:
         row['manualTest'] = True

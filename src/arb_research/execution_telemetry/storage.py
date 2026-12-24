@@ -82,6 +82,22 @@ def _change_summary(db, before, after):
     _add(summary['counts'], delta)
     cell = '|'.join((after['side'], after['priceBin'], after['remainingBin']))
     _add(summary['strata'].setdefault(cell, {}), delta)
+    # Freeze attributes on the first observation. Retries and revised outcomes
+    # change the contribution, never the number of independent opportunities.
+    if after.get('entryStudy'):
+        extra = {k:int(bool(after.get(k))) - int(bool((before or {}).get(k)))
+                 for k in ('resizeRejected', 'executionShallow', 'hasIntent')}
+        extra['waitCount'] = int('waitUs' in after) - int('waitUs' in (before or {}))
+        extra['waitUs'] = after.get('waitUs',0) - (before or {}).get('waitUs',0)
+        for field in ('move1','move3','move5','level'):
+            group = after['entryStudy'].get(field)
+            if group is None:
+                continue
+            stats = summary.setdefault('entryStudy', {}).setdefault(field, {}).setdefault(group, {})
+            _add(stats, {k:delta[k] for k in ('opportunities','submittedOpportunities','filledOpportunities',
+                'filledSettled','filledWins','unfilledSettled','unfilledSignalWins','netPnl')})
+            if field == 'level':
+                _add(stats, extra)
     summary['lastUs'] = max(summary['lastUs'], after.get('updatedUs', after['firstUs']))
     db.execute('INSERT INTO summaries VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body',
                (key, after['source'], after['accountId'], after['mode'], encoded(summary)))
@@ -104,6 +120,18 @@ def record(db, row):
     opp.update(id=key, priceBin=opp.get('priceBin', price_bin),
                remainingBin=opp.get('remainingBin', remaining_bin), updatedUs=row['atUs'])
     kind = row['kind']
+    if not before and row.get('mode') == 'paper' and 'move1' in row:
+        opp['entryStudy'] = {f'move{s}':row.get(f'move{s}', '缺测') for s in (1,3,5)}
+        if row.get('sizing') == 'martin11' and type(row.get('step')) is int and 0 <= row['step'] <= 10:
+            opp['entryStudy']['level'] = str(2**row['step'])
+    if opp.get('entryStudy'):
+        if kind == 'attempt':
+            opp['hasIntent'] = True
+        for field in ('resizeRejected', 'executionShallow'):
+            if row.get(field):
+                opp[field] = True
+        if kind == 'filled' and row.get('anchorUs') and row['anchorUs'] >= opp['firstUs']:
+            opp.setdefault('waitUs', row['anchorUs']-opp['firstUs'])
     if kind in ('checked_rejected', 'venue_rejected') or row.get('checkRejected'):
         opp.update(checkRejected=True, lastReason=row.get('reason'))
     if kind in ('encoded', 'no_fill', 'filled', 'unknown', 'venue_rejected'):

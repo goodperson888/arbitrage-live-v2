@@ -42,6 +42,8 @@ def initial_state():
             maxDepthUsagePct="80",
             executionPolicyVersion=2,
             depthHeadroomEnabled=False,
+            # Only inserted for a new ledger. Existing settings keep their saved or legacy policy.
+            depthReview="entry",
             minOrderPolicy="venue",
             fokRetryEnabled=False,
             fokMaxRetries=2,
@@ -177,7 +179,7 @@ class Store:
                 state['orders'] = {key: dict(id=key, status=status) for key, status in rows}
             return state
 
-    def read(self, *, _original=None):
+    def read(self, *, _original=None, _review_key=None):
         """Working set: all unresolved exposure plus recent history. Full history stays indexed."""
         def entity(kind, key, body):
             # Current compressed rows were encoded with canonical(). Keep the already
@@ -201,13 +203,18 @@ class Store:
                 }
             for kind, statuses in (("orders", OPEN_ORDERS), ("positions", ("OPEN",))):
                 placeholders = ",".join("?" for _ in statuses)
-                rows = self.db.execute(
-                    f"SELECT id,body FROM entities WHERE kind=? AND (status IN ({placeholders}) OR id IN "
-                    "(SELECT id FROM entities WHERE kind=? ORDER BY rowid DESC LIMIT 100)) ORDER BY rowid",
-                    (kind, *statuses, kind),
-                )
+                # Send reviews need ALL open exposure, not the last 100 closed trades.
+                if _review_key is not None:
+                    rows = self.db.execute(
+                        f"SELECT id,body FROM entities WHERE kind=? AND (status IN ({placeholders}) OR id=?)",
+                        (kind, *statuses, _review_key))
+                else:
+                    rows = self.db.execute(
+                        f"SELECT id,body FROM entities WHERE kind=? AND (status IN ({placeholders}) OR id IN "
+                        "(SELECT id FROM entities WHERE kind=? ORDER BY rowid DESC LIMIT 100)) ORDER BY rowid",
+                        (kind, *statuses, kind))
                 state[kind] = {key: entity(kind, key, body) for key, body in rows}
-            state["cycles"] = {key: entity('cycles', key, body) for key, body in self.db.execute(
+            state["cycles"] = {} if _review_key is not None else {key: entity('cycles', key, body) for key, body in self.db.execute(
                 "SELECT id,body FROM entities WHERE kind='cycles' ORDER BY rowid DESC LIMIT 100")}
             # OPEN positions may belong to older terminal orders. Keep their order evidence.
             for position in state["positions"].values():
@@ -218,6 +225,14 @@ class Store:
                         state["orders"][position["orderId"]] = entity('orders', position['orderId'], row[0])
             keys = list(state["orders"])
             state["fills"] = {}
+            if _review_key is not None:
+                predecessor = state['orders'].get(_review_key, {}).get('retryOf')
+                if predecessor and predecessor not in state['orders']:
+                    row = self.db.execute("SELECT body FROM entities WHERE kind='orders' AND id=?",
+                                          (predecessor,)).fetchone()
+                    if row:
+                        state['orders'][predecessor] = entity('orders', predecessor, row[0])
+                return state
             if keys:
                 placeholders = ",".join("?" for _ in keys)
                 state["fills"] = {
@@ -254,10 +269,10 @@ class Store:
             self.db.execute('UPDATE state SET body=? WHERE id=1', (self._encode(meta),))
 
     @contextmanager
-    def transaction(self):
+    def transaction(self, *, review_key=None):
         with self.write_batch():
             previous = {kind: {} for kind in ENTITY_KINDS}
-            state = self.read(_original=previous)
+            state = self.read(_original=previous, _review_key=review_key)
             yield state
             for kind in ENTITY_KINDS:
                 for key, value in state[kind].items():

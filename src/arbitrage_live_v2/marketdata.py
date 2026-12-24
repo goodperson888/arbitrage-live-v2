@@ -239,6 +239,7 @@ class Feed:
         saved = {} if core.error else store.read().get('features') or {}
         # A legacy checkpoint may already contain an ATR restarted across a hole.
         self.features = Features(core, saved if saved.get('continuousVersion') == 1 else None) if not core.error else None
+        self._candle_lock = asyncio.Lock()
         self.candle_repair = {}
         self._repair_started = None
         self.running = False
@@ -256,6 +257,7 @@ class Feed:
         self._awaiting_stream = set()
         self._verify_now = {side: asyncio.Event() for side in ('UP', 'DOWN')}
         self.tick_events = {}
+        self.tick_revision = 0
         self.minutes = {side: BookMinute() for side in ('UP', 'DOWN')}
         self.minute_view = {}
         self._standby = None
@@ -461,6 +463,8 @@ class Feed:
                                 (book or {}).get('sourceUs', 0), self.tick_events.get(side, (0,))[0]):
                             continue
                         tick = dec(event['new_tick_size'], minimum='0.0001', maximum='0.1')
+                        if self.tick_events.get(side, (0, None))[1] != tick:
+                            self.tick_revision += 1
                         self.tick_events[side] = (source, tick)
                         if book:
                             book['tickSize'] = str(tick)
@@ -663,7 +667,37 @@ class Feed:
         elif self.time_basis.generation:
             raise Rejected('等待可靠校时后核对已收盘K线')
 
+    async def _candle_watch(self):
+        """Independent of WS traffic, reconnect sleeps and the decision loop."""
+        backoff = 1
+        while not self.stop_event.is_set():
+            now = self.now_us()
+            generation = self.time_basis.generation
+            end = self.features.state.last_end[1] if isinstance(self.features, Features) else 0
+            due = end + MINUTE + candle_recovery.GRACE_US
+            if (self._repair_started is not None and end and end >= self.candle_repair.get('targetUs', end+1)
+                    and not self._candle_lock.locked()):
+                self._repair_event('repaired', self.candle_repair['firstMissingEndUs']-MINUTE, end)
+            if not generation or not end or now < due or self.time_basis.view(self.clock, at_us=now)['status'] != 'synced':
+                await asyncio.sleep(min(1, (due-now)/1e6) if end and due > now else .5)
+                continue
+            target = (now - candle_recovery.GRACE_US) // MINUTE * MINUTE
+            if target - end > 498 * MINUTE:  # Existing bootstrap owns long-gap reseeding.
+                await asyncio.sleep(1)
+                continue
+            try:
+                await self._catch_up(generation, target)
+                backoff = 1
+            except Exception as exc:
+                runtime_errors.capture(self.store, 'market', exc)
+                await asyncio.sleep(backoff)
+                backoff = min(8, backoff*2)
+
     async def _bootstrap(self):
+        async with self._candle_lock:
+            await self._seed_closed()
+
+    async def _seed_closed(self):
         original = self.features
         if not original:
             return
@@ -725,11 +759,17 @@ class Feed:
         self.checkpoint()
 
     async def _catch_up(self, generation, target):
+        async with self._candle_lock:
+            await self._repair_closed(generation, target)
+
+    async def _repair_closed(self, generation, target):
         original = self.features
         if generation != self.time_basis.generation or not isinstance(original, Features):
             return
         start = original.state.last_end[1]
         if not start or start >= target:
+            if self._repair_started is not None and start >= self.candle_repair.get('targetUs', target):
+                self._repair_event('repaired', self.candle_repair['firstMissingEndUs']-MINUTE, start)
             return
         count = (target - start) // MINUTE
         self._repair_event('repairing', start, target)
@@ -791,7 +831,7 @@ class Feed:
                     if opened % MINUTE or opened > now:
                         raise Rejected('分钟线起点不匹配')
                     await self._catch_up(generation, opened)
-                elif now >= next_check:
+                elif now >= next_check and not self._candle_lock.locked():
                     target = (now - candle_recovery.GRACE_US) // MINUTE * MINUTE
                     await self._catch_up(generation, target)
                     next_check = target + MINUTE + candle_recovery.GRACE_US
@@ -1259,6 +1299,7 @@ class Feed:
 
         self.running = True
         self.stop_event = asyncio.Event()
+        self._candle_lock = asyncio.Lock()
         self.reconnect_event = asyncio.Event()
         self.loop = asyncio.get_running_loop()
         try:
@@ -1294,6 +1335,7 @@ class Feed:
                             ("polymarket_settlement", self._settlements),
                         )
                     ]
+                    tasks.append(asyncio.create_task(self._candle_watch()))
                     stop_wait = asyncio.create_task(self.stop_event.wait())
                     restart_wait = asyncio.create_task(self._monitor_recovery())
                     try:

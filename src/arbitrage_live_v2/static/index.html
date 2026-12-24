@@ -72,7 +72,7 @@
 <article class="panel" id="ledger-panel">
 <div class="panel-heading"><h2>交易明细</h2><div class="ledger-tools" id="ledger-ranges"><button type="button" data-days="1">今天</button><button type="button" data-days="-1">昨天</button><button type="button" data-days="7">近 7 天</button><button type="button" data-days="0">全部时间</button></div></div>
 <form id="ledger-filter" class="ledger-tools" autocomplete="off">
-<label>时间依据<select name="basis"><option value="created">下单时间</option><option value="opened">开仓时间</option><option value="resolved">结算时间</option></select></label>
+<label>时间依据<select name="basis"><option value="created">意图创建时间</option><option value="opened">开仓时间</option><option value="resolved">结算时间</option></select></label>
 <label>开始时间<input name="start" type="datetime-local"></label><label>结束时间（含该分钟）<input name="end" type="datetime-local"></label>
 <label>来源<select name="source"><option value="all">全部来源</option><option value="strategy">策略订单</option><option value="manual">手动试单</option></select></label>
 <label>状态<select name="status"><option value="all">全部状态</option><option value="pending">未决订单</option><option value="filled">有成交</option><option value="open">持仓中</option><option value="resolved">已结算</option><option value="zero">零成交</option></select></label>
@@ -104,6 +104,7 @@
 <label>订单金额口径<select name="amountMode"><option value="total">含费总预算（保留原配置）</option><option value="principal">本金固定，所有档位手续费另计</option></select><small>本金模式按1、2、4…逐档签名本金，按市场费率预留不同成交价下的费用和取整余量；总支出与风险会增加，先预检再保存，不自动提高硬上限。含费模式会从本档金额扣出费用，1U签名本金可能低于平台最低金额。</small></label>
 <label>首档金额 / U<input name="baseAmount" type="number" min="0.01" max="1000000" step="0.01" placeholder="留空使用策略包的 1U"><small>按所选口径解释，签名本金按分向下取整。原始首个1U理论信号保持不变；手续费另计仍不保证最低份额、价格精度、深度或平台校验通过。</small></label>
 <label>最低份额校验<select name="minOrderPolicy"><option value="venue">仅提示，由平台最终判断（允许尝试1U）</option><option value="strict">按盘口元数据在本地严格拦截</option></select><small>仅提示不保证平台接受；仍检查价格tick、精度、余额和硬限额，不自动加额凑份额。</small></label>
+<label>自动单深度复查<select name="depthReview"><option value="both">签名前和发送前都查</option><option value="final">只在发送前复查</option><option value="entry">只查入场深度，交平台 FOK 判断（新安装默认）</option></select><small>入场必须有完整深度。只查入场时，之后数量变少不拦单，仍核对卖价、时效、费用、余额和风控，平台可能拒单。开启额外余量时自动改为两次复查；手动试单始终两次复查。</small></label>
 <label>额外盘口余量<select name="depthHeadroomEnabled"><option value="false">关闭，只要求限价内完整深度</option><option value="true">开启，限制盘口占用比例</option></select><small>新配置默认关闭。旧版保存的80%继续保留，需审阅后保存才能关闭。</small></label>
 <label>余量开启时占用上限 / %<input name="maxDepthUsagePct" type="number" min="1" max="100" step="0.01" required><small>80%表示100U订单需至少125U含费深度；关闭余量时此数值不生效。汇总策略限价内全部允许档位。</small></label>
 <label>FOK明确零成交后重试<select name="fokRetryEnabled"><option value="false">关闭，本场同方向只试一次</option><option value="true">开启，同一机会有限重试</option></select><small>明确零成交会释放本单冻结，保留档位并继续监控下一场。此开关只控制同一机会的重试，默认关闭。T121 固定每场仅尝试一次，不应用此开关。超时或成交证据冲突仍需对账。</small></label>

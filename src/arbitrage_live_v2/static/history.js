@@ -91,6 +91,7 @@
       if(d.minimumWarning)facts.push('最低份额仅警告');
       if(d.message&&!e.message.includes(d.message))facts.push(d.message);
     }
+    facts.push(...reviewFacts(e));
     if(e.sendDepth){
       const d=e.sendDepth;
       facts.push(`发送前本地快照 · 限价 ${d.cap??'未知'}`);
@@ -101,7 +102,7 @@
     if(e.excess)facts.push(`超过原预算 ${e.excess} U`);
     if(e.newBudget)facts.push(`复核含费预算 ${e.newBudget} U`);
     if(e.recognitionToSendUs!=null)facts.push(`识别至发送 ${ms(e.recognitionToSendUs)}`);
-    for(const [key,label] of Object.entries({recognitionToQueueUs:'识别至入队',queueUs:'排队',signReviewUs:'签前核验',prepareUs:'签名准备',finalReviewUs:'发送前核验'})){
+    for(const [key,label] of Object.entries({recognitionToQueueUs:'识别至入队',queueUs:'排队',recognitionToBlockUs:'识别至本地拦截',signLoadUs:'签前等锁及读取',finalLoadUs:'发送前等锁及读取',metadataRefreshUs:'参数重查',signReviewUs:'签前核验',prepareUs:'签名准备',finalReviewUs:'发送前核验'})){
       if(e[key]!=null)facts.push(`${label} ${ms(e[key])}`);
     }
     if(e.httpResponseUs!=null)facts.push(`请求往返 ${ms(e.httpResponseUs)}`);

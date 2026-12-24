@@ -10,7 +10,7 @@ from .pricing import fee_per_share, fresh
 VERSION = 2
 ORDER_TYPE = "FOK"
 DEFAULT_USAGE_PCT = "80"
-DEFAULTS = dict(depthHeadroomEnabled=False, minOrderPolicy="venue", fokRetryEnabled=False,
+DEFAULTS = dict(depthReview="both", depthHeadroomEnabled=False, minOrderPolicy="venue", fokRetryEnabled=False,
                 fokMaxRetries=2, fokRetryIntervalMs=1000, fokRetryWindowMs=5000)
 CONFIG_FIELDS = {*DEFAULTS, "maxDepthUsagePct"}
 
@@ -23,6 +23,10 @@ def normalize_options(config, changes):
             if type(value) is not bool and value not in ("true", "false"):
                 raise Rejected(f"{key}必须为明确的开启或关闭")
             result[key] = value is True or value == "true"
+        elif key == 'depthReview':
+            if not isinstance(value, str) or value not in ('both', 'final', 'entry'):
+                raise Rejected('请选择有效的盘口深度复查方式')
+            result[key] = value
         elif key == "minOrderPolicy":
             if not isinstance(value, str) or value not in {"strict", "venue"}:
                 raise Rejected("最低份额校验必须为本地严格拦截或仅提示交平台判断")
@@ -39,6 +43,11 @@ def normalize_options(config, changes):
             result[key] = int(number)
     for key, value in DEFAULTS.items():
         result.setdefault(key, value)
+    if result['depthHeadroomEnabled'] and 'depthReview' not in changes and 'depthHeadroomEnabled' in changes:
+        # An older UI can still turn on headroom without knowing about depthReview.
+        result['depthReview'] = 'both'
+    if result['depthHeadroomEnabled'] and result['depthReview'] != 'both':
+        raise Rejected('启用额外盘口余量时须在签名前和发送前均复查深度')
     if result["fokRetryEnabled"] and result["fokMaxRetries"] < 1:
         raise Rejected("开启重试时，最大重试次数至少为1（不含首次）")
     if result["fokRetryEnabled"] and result["fokRetryWindowMs"] <= result["fokRetryIntervalMs"]:
@@ -113,6 +122,51 @@ def require(levels, budget, cap, fee, config, *, quantity=None):
     if not result["allowed"]:
         raise Rejected(result["message"])
     return result
+
+
+def review_depth(book, order, fee, config, *, final, ask_min):
+    """Initial full depth is mandatory. A lighter repeat check never changes the signed order."""
+    from . import amounts
+
+    levels, cap = book['asks'], order['cap']
+    mode = 'both' if order.get('manualTest') else policy(config)['depthReview']
+    strict = mode == 'both' or (mode == 'final' and final)
+    if strict:
+        quote = amounts.quote(levels, order.get('nominalAmount', order['budget']), cap,
+                              order['execution']['rules'], config)
+        if not quote:
+            raise Rejected('限价内完整预算深度不足')
+    else:
+        best = min((dec(p) for p, size in levels if dec(size) > 0), default=None)
+        if best is None or not dec(ask_min) <= best <= dec(cap):
+            raise Rejected('最新卖一为空或超出策略允许价格区间；不发送')
+        if not final:
+            # The caller discards the signing snapshot. Do not total depth just to throw it away.
+            return {}
+        quote = {}  # No simulated fill price from the entry snapshot.
+    depth = evaluate(levels, order['budget'], cap, fee, config, quantity=order['quote'].get('shares'))
+    if strict and not depth['allowed']:
+        raise Rejected(depth['message'])
+    if not strict:
+        depth.update(advisoryOnly=True, message='仅记录当前深度，交平台 FOK 判断整单成交或零成交')
+    quote['liquidity'] = depth
+    return quote
+
+
+def local_depth(snap, now, order, config):
+    """Only same-market public numbers; diagnostics may never block release of a local intent."""
+    try:
+        side = order['side']
+        if snap['market']['tokenByOutcome'][side] != order['tokenId']:
+            return {}
+        book = snap['books'][side]
+        depth = evaluate(book['asks'], order['budget'], order['cap'], snap['fee'], config,
+                         quantity=order['quote'].get('shares'))
+        return dict(_observation(book, now), quantity=order['execution']['shares'],
+                    **{k: depth[k] for k in ('cap', 'availableShares', 'requiredShares', 'requiredBudget',
+                                              'availableBudget', 'eligibleLevels') if k in depth})
+    except (KeyError, TypeError, ValueError, ArithmeticError):
+        return {}
 
 
 def _observation(book, now):

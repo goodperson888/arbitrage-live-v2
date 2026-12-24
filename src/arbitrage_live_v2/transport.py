@@ -263,6 +263,8 @@ class VenueTransport:
         checked = check(request["budget"], request["cap"], request["quote"], request["execution"]["rules"])
         self.connect()
         metadata_warmed = self.metadata.seed(self.client, request)
+        if request.get('_requireFreshMetadata') and not metadata_warmed:
+            raise Rejected('预热参数冲突后未取得同一市场的有效新参数；不签名发送')
         amount = dec(checked['principal'])
         if amount <= 0:
             raise Rejected("预算精度不足")
