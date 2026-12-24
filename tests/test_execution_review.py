@@ -186,6 +186,8 @@ def test_fresh_ledger_keeps_original_fok_when_only_size_drops(env, monkeypatch):
     result = state['orders'][order['id']]
     assert result['rejectionCode'] == 'fok_not_filled' and result['reserve'] == '0'
     assert result['sendLiquidity']['advisoryOnly'] and not result['sendLiquidity']['allowed']
+    evidence = result['comparisonEvidence']['submissionSnapshot']['fullBudgetQuote']
+    assert evidence['fullBudgetAvailable'] is False and 'quantity' not in evidence
     assert result['execution'] == order['execution'] and result['cap'] == order['cap']
     assert state['instances'][owner]['account']['step'] == 0
     assert env.transport.prepares == 1

@@ -131,19 +131,21 @@ def review_depth(book, order, fee, config, *, final, ask_min):
     levels, cap = book['asks'], order['cap']
     mode = 'both' if order.get('manualTest') else policy(config)['depthReview']
     strict = mode == 'both' or (mode == 'final' and final)
-    if strict:
-        quote = amounts.quote(levels, order.get('nominalAmount', order['budget']), cap,
-                              order['execution']['rules'], config)
-        if not quote:
-            raise Rejected('限价内完整预算深度不足')
-    else:
+    if not strict:
         best = min((dec(p) for p, size in levels if dec(size) > 0), default=None)
         if best is None or not dec(ask_min) <= best <= dec(cap):
             raise Rejected('最新卖一为空或超出策略允许价格区间；不发送')
         if not final:
             # The caller discards the signing snapshot. Do not total depth just to throw it away.
             return {}
-        quote = {}  # No simulated fill price from the entry snapshot.
+    # The comparison snapshot keeps only 20 levels. Quote the full send book for
+    # evidence even in entry-only mode; never reuse an old price or veto thin size.
+    quote = amounts.quote(levels, order.get('nominalAmount', order['budget']), cap,
+                          order['execution']['rules'], config)
+    if not quote:
+        if strict:
+            raise Rejected('限价内完整预算深度不足')
+        quote = dict(fullBudgetAvailable=False)
     depth = evaluate(levels, order['budget'], cap, fee, config, quantity=order['quote'].get('shares'))
     if strict and not depth['allowed']:
         raise Rejected(depth['message'])
