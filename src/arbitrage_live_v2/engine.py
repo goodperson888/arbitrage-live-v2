@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from decimal import Decimal as D
 from uuid import uuid4
 
-from . import runtime_errors, book_savings, decision_trace
+from . import runtime_errors, book_savings, decision_trace, entry_motion
 from . import __version__, accounting, capital, risk, order_rules, readiness, liquidity_guard, execution_retry, entry_status, live_control, entry_audit, clock_recovery
 from .audit import ACCOUNT_FIELDS, decision_evidence, decision_id, evidence_copy, link, snapshot_evidence
 from .sdk_metadata import MetadataConflict
@@ -142,6 +142,7 @@ class Engine:
                 elif order["status"] in UNRESOLVED:
                     order["status"] = "UNKNOWN"
             self.store.event("PROCESS_STARTED", session=self.session, mode="observe", recovery=True)
+        self.motion = entry_motion.Trail()
         self.execution_diagnostics = None
         self._diagnostic_last_us = 0
         self.diagnostic_error = None
@@ -807,6 +808,15 @@ class Engine:
             if grid == state["grid"]:
                 return
             state["grid"] = grid
+            self.motion.current = None
+            if state['active']:
+                try:
+                    active = self._active(state)
+                    definition = state['bundles'][active['contentHash']]['strategy']['definition']
+                    self.motion.sample(snap, now, active['id'], self.core.runtime.price_cap(definition))
+                except Exception as exc:
+                    self.motion.frames.clear()
+                    runtime_errors.capture(self.store, 'diagnostics', exc)
             if hasattr(self.feed, 'allow_book_standby'):
                 reason = book_savings.standby_reason(state, snap, now, live=self.live_enabled and not self.clock_hold)
                 self.feed.allow_book_standby(market, reason)
@@ -921,6 +931,11 @@ class Engine:
 
             def emit(kind, **details):
                 events.append(kind)
+                motion = None
+                if kind in ('ATTEMPT', 'RESIZE_REJECTED'):
+                    motion = self._motion_at(details.get('side'), now)
+                    if motion and kind == 'RESIZE_REJECTED':
+                        details['entryMotion'] = motion
                 if kind == "ATTEMPT" and account.get("pending"):
                     attempt_ns[0] = self.timings.now()
                     pending = account["pending"]
@@ -930,6 +945,8 @@ class Engine:
                         pass  # An evidence gap must not change strategy or send behavior.
                     pending["comparisonEvidence"] = decision_evidence(
                         inst, bundle, pending, snap, account_before, "live" if live else "observe")
+                    if motion:
+                        pending['comparisonEvidence']['entryMotion'] = motion
                     details.update(decisionId=pending.get("decisionId"),
                                    comparisonEvidence=deepcopy(pending["comparisonEvidence"]))
                 self.store.event(
@@ -973,6 +990,7 @@ class Engine:
                         inst["reason"] = "；".join(issues)
                         account["pending"] = None
                         self.store.event("RISK_REJECTED", at_us=now, instanceId=inst["id"], reasons=issues,
+                                         entryMotion=pending['comparisonEvidence'].get('entryMotion'),
                                          cycleId=account["cycleId"], configHash=inst["configHash"],
                                          riskVersion=capital.VERSION,
                                          **link(pending))
@@ -985,6 +1003,7 @@ class Engine:
                             account["pending"] = None
                             inst["reason"] = str(exc)
                             self.store.event("EXECUTION_RULE_REJECTED", instanceId=inst["id"],
+                                             entryMotion=pending['comparisonEvidence'].get('entryMotion'),
                                              cycleId=account["cycleId"], reason=str(exc), **link(pending))
                 else:
                     account["pending"] = None
@@ -1037,6 +1056,7 @@ class Engine:
             raise Rejected("；".join(v["message"] for v in projection["issues"]))
         order = dict(
             execution=execution,
+            orderType=rules['orderType'],
             attempt=attempt,
             rootOrderId=pending.get("rootOrderId", key),
             retryOf=pending.get("retryOf"),
@@ -1079,6 +1099,7 @@ class Engine:
         order.update(link(pending))
         if pending.get("comparisonEvidence") is not None:
             order["comparisonEvidence"] = deepcopy(pending["comparisonEvidence"])
+            order['comparisonEvidence']['orderType'] = rules['orderType']
             order["comparisonEvidence"]["liveExecutionAmount"] = dict(
                 version=amounts.VERSION, mode=order["amountMode"], nominalAmount=order["nominalAmount"],
                 principal=execution["principal"], feeReserve=order["feeReserve"], totalBudget=order["budget"],
@@ -1260,6 +1281,8 @@ class Engine:
         if not order.get('manualTest'):
             state["instances"][order["instanceId"]]["reason"] = order["reason"]
         self.store.event(phase, orderId=order["id"], reasons=issues, cycleId=order["cycleId"],
+                         orderType=order.get('orderType'),
+                         entryMotion=(order.get('comparisonEvidence') or {}).get('entryMotion'),
                          configHash=order["configHash"], riskVersion=capital.VERSION,
                          localDepth=order.get('localDepth'), metadataReview=order.get('metadataReview'),
                          executionTiming=deepcopy(order["executionTiming"]), **link(order))
@@ -1865,6 +1888,14 @@ class Engine:
             # Missing diagnostic seconds are unknown. Never change an execution decision.
             return
 
+    def _motion_at(self, side, now):
+        try:
+            self.motion.current = self.motion.describe(side, now)
+            return self.motion.current
+        except Exception as exc:
+            runtime_errors.capture(self.store, 'diagnostics', exc)
+            return None
+
     def _record_decision(self, state, inst, snap, now, *, live=None, suspended=False, events=(),
                          retry=False, probe_result=None):
         inst["lastDecision"] = dict(atUs=now, reason=inst["reason"], session=self.session,
@@ -1911,6 +1942,8 @@ class Engine:
                 evidence['decisionTrace'] = trace
             except Exception as exc:
                 runtime_errors.capture(self.store, 'diagnostics', exc)
+        if not self.motion.current and evidence.get('side'):
+            self._motion_at(evidence['side'], now)
         book = (trace or {}).get('book', {})
         # Do not log every price change or WS/REST switch. Keep material changes
         # during an active opportunity and retain exact per-tick detail in observations.
@@ -1982,6 +2015,9 @@ class Engine:
             halted=state["halted"],
             gates=issues,
             readiness=status,
+            entryMotion=(self.motion.current if self.motion.current and self.motion.key and
+                         self.motion.key[:2] == (state['active'], (snap.get('market') or {}).get('marketId'))
+                         and 0 <= now-self.motion.current['atUs'] <= 2_000_000 else None),
             entryStatus=entry_status.build(self.core, state, inst, snap, now, status,
                                            live_enabled=self.live_enabled, session=self.session),
             market=snap["market"],

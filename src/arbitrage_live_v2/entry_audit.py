@@ -4,7 +4,7 @@ from decimal import Decimal, InvalidOperation
 
 from .account_health import EVENTS as ACCOUNT_EVENTS
 from .common import digest
-from . import fok_receipt, recovery
+from . import entry_motion, fok_receipt, recovery
 from .pricing import fresh
 
 VERSION = 1
@@ -132,9 +132,43 @@ def public_number(raw):
     return value if value and 'E' not in value else None
 
 
+def execution_facts(data):
+    order = mapping(data.get('order'))
+    evidence = mapping(data.get('comparisonEvidence') or order.get('comparisonEvidence'))
+    rules = mapping(mapping(order.get('execution')).get('rules'))
+    result = {}
+    if motion := entry_motion.public(data.get('entryMotion') or evidence.get('entryMotion')):
+        result['entryMotion'] = motion
+    order_type = (data.get('orderType') or evidence.get('orderType') or rules.get('orderType')
+                  or mapping(data.get('prepared')).get('orderType'))
+    if order_type in ('FOK', 'FAK'):
+        result['orderType'] = order_type
+    for key in ('decisionUs', 'submittedUs', 'acknowledgedUs'):
+        if type(evidence.get(key)) is int and 0 < evidence[key] < 2**53:
+            result[key] = evidence[key]
+    return result
+
+
+def rejection_facts(kind, data):
+    if kind == 'ORDER_ACK' and data.get('status') == 'REJECTED':
+        value = data.get('rejectionCode')
+        return dict(rejectStage='ORDER_ACK', rejectionCode=value if value in (
+            'market_buy_minimum', 'fok_not_filled', fok_receipt.POST_CODE, 'not_enough_balance') else 'other')
+    if kind not in ('SIGN_GATE_REJECTED', 'SEND_GATE_REJECTED', 'PREPARE_REJECTED',
+                    'EXECUTION_RULE_REJECTED', 'RISK_REJECTED', 'RESIZE_REJECTED'):
+        return {}
+    text = str(data.get('reasons') or data.get('reason') or '')
+    labels = (('信号过期或已换场', '信号过期或已换场'), ('授权已撤销', '授权撤销或策略切换'),
+              ('时间基准已重新校准', '校时基准已变'), ('盘口订阅已更换', '盘口订阅已更换'),
+              ('公共连接已重建', '公共连接已重建'), ('执行规则或盘口占比', '执行配置已变'),
+              ('签名前后费用', '费用、价格步长或最小份额已变'))
+    detail = next((label for key, label in labels if key in text), None)
+    return dict(rejectStage=kind, **({'localReason': detail} if detail else {}))
+
+
 def public_review(data):
     """One allowlist for the time-range report and anonymous diagnostic export."""
-    row = {}
+    row = execution_facts(data)
     local = mapping(data.get('localDepth'))
     if local:
         row['localDepth'] = {k: v for k in ('bestAsk', 'cap', 'quantity', 'availableShares', 'requiredShares',
@@ -280,6 +314,7 @@ def public_report(store):
         key = code(raw.get('reason') or reason)
         item = dict(atUs=event['atUs'], stage=event['type'], code=key, message=LABELS[key])
         item.update(public_review(raw))
+        item.update(rejection_facts(event['type'], raw))
         if event['type'] == 'ORDER_UNKNOWN':
             item.update(code='unknown', message='订单结果未知，冻结中，必须先对账')
             if raw.get('reason') == recovery.PREFIX + fok_receipt.MESSAGE:
@@ -288,7 +323,7 @@ def public_report(store):
             status = raw.get('status')
             item['status'] = status if status in ('REJECTED', 'UNKNOWN', 'ACKNOWLEDGED') else 'UNKNOWN'
             rejection = raw.get('rejectionCode')
-            item['rejectionCode'] = rejection if rejection in ('market_buy_minimum', 'fok_not_filled', fok_receipt.POST_CODE) else 'other'
+            item.setdefault('rejectionCode', 'other')
             proof = mapping(raw.get('rejectionEvidence'))
             if rejection == fok_receipt.POST_CODE and item['status'] == 'REJECTED':
                 item.update(code=rejection, message=fok_receipt.POST_LABEL, httpStatus=503)

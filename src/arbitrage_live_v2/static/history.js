@@ -92,6 +92,12 @@
       if(d.message&&!e.message.includes(d.message))facts.push(d.message);
     }
     facts.push(...reviewFacts(e));
+    if(e.orderType)facts.push('订单类型 '+e.orderType);
+    if(e.rejectStage)facts.push(e.rejectStage==='ORDER_ACK'?'收到拒绝回执':'本地拦截 · 未发送');
+    if(e.entryMotion){
+      const m=e.entryMotion;
+      facts.push('首次入场 '+m.side+' · '+m.group,...Object.entries(m.windows).map(([s,v])=>s+'秒 BTC '+(v.btcDelta??'缺测')));
+    }
     if(e.sendDepth){
       const d=e.sendDepth;
       facts.push(`发送前本地快照 · 限价 ${d.cap??'未知'}`);

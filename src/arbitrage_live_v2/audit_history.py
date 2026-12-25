@@ -218,6 +218,9 @@ def _event(at, kind, data, db):
     row = dict(time=_time(at), type=kind, message=GROUPS[GROUP[kind]][kind])
     if kind.startswith('ORDER_') or kind in ('SIGN_GATE_REJECTED', 'SEND_GATE_REJECTED', 'PREPARE_REJECTED'):
         _order_evidence(row, data)
+    elif kind in ('ATTEMPT', 'RESIZE_REJECTED', 'EXECUTION_RULE_REJECTED', 'RISK_REJECTED'):
+        row.update(audit.execution_facts(data))
+    row.update(audit.rejection_facts(kind, data))
     if data.get('mode') in ('live', 'observe'):
         row['mode'] = data['mode']
     if data.get('side') in ('UP', 'DOWN'):
@@ -294,7 +297,9 @@ def _event(at, kind, data, db):
                     row['httpStatus'] = 400
     elif kind.endswith('_REJECTED'):
         reason = audit.code(data.get('reason') or data.get('reasons'))
-        if reason in ('depth', 'minimum', 'precision', 'fee', 'risk', 'book', 'clock', 'market_buy_minimum',
+        if row.get('localReason'):
+            row['message'] += ' · ' + row['localReason']
+        elif reason in ('depth', 'minimum', 'precision', 'fee', 'risk', 'book', 'clock', 'market_buy_minimum',
                       'metadata', 'price_range'):
             row['code'] = reason
             row['message'] += ' · ' + audit.LABELS[reason]

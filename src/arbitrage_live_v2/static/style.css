@@ -95,3 +95,11 @@ details.ledger-status{border:0;margin:0;padding:0}
 #ledger-attention>.ledger-actions{margin-top:8px}
 @media(max-width:980px){.trade-row{grid-template-columns:1fr 1fr}.trade-head{display:none}.trade-row .ledger-status{grid-column:1/-1}.trade-row .has-position>span:before{content:'开仓 '}.trade-row{border-top:1px solid var(--line)}#ledger-filter label{flex-basis:40%}}
 @media(max-width:570px){#ledger-filter label:has(input){flex-basis:100%}#ledger-filter .button{flex:auto}#ledger-count{width:100%}#ledger-pager .button{padding:8px}#ledger-summary{gap:8px}#ledger-summary>div{padding:10px}.trade-row{font-size:12px}.trade-row>div small{font-size:10px}#ledger-ranges{gap:2px}}
+.motion-panel{min-width:0;font-variant-numeric:tabular-nums}
+.motion-panel .panel-heading{flex-wrap:wrap;gap:8px}
+.motion-panel .table-wrap{max-width:100%;margin:10px 0}
+.motion-panel table{width:100%;min-width:0;white-space:nowrap}
+.motion-panel th,.motion-panel td{padding:9px 10px;text-align:right;font-size:13px}
+.motion-panel :is(th,td):first-child{text-align:left}
+.motion-panel .motion-good{color:var(--accent)}.motion-panel .motion-bad{color:var(--red)}
+#motion-study{scroll-margin:80px}#motion-now p{margin:6px 0}

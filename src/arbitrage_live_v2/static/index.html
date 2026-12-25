@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="zh-CN">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>策略执行台 · V2</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script><script src="/ledger.js" defer></script><script src="/history.js" defer></script></head>
+<title>策略执行台 · V2</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script><script src="/ledger.js" defer></script><script src="/history.js" defer></script><script src="/motion.js" defer></script></head>
 <body>
 <aside class="sidebar"><a href="#overview" class="brand"><span class="brand-mark">∥</span><span>策略执行台<small>ARBITRAGE / LIVE V2</small></span></a>
 <p class="nav-caption">工作空间</p><nav aria-label="主导航">
@@ -30,6 +30,14 @@
 <div id="history-output" hidden><p id="history-path"></p><div class="history-actions"><button class="button quiet" id="history-open">打开本机报告</button><button class="button quiet" id="history-copy">复制脱敏报告</button><a class="button quiet" id="history-download" download="arbitrage-live-v2-history.json">另存 JSON</a></div>
 <details id="history-preview"><summary>预览脱敏文本</summary><textarea id="history-text" readonly rows="7" aria-label="历史脱敏文本"></textarea></details></div>
 </article>
+<article class="panel motion-panel">
+<details id="motion-study"><summary>入场动能统计 · 当前实例累计</summary>
+<div class="panel-heading"><p id="motion-count" role="status" class="muted"></p><button id="motion-reload" type="button" class="button quiet">刷新统计</button></div>
+<p class="muted">按首次入场机会分组，含扩额不足和被拦截的机会。同场同方向重试只算一次，排除手动试单。观察与实盘分开计数。仅含升级后有记录的机会，不跟随上方时间筛选。</p>
+<div class="table-wrap" id="motion-groups"></div>
+<p class="muted">成交率 = 有确认成交的机会 / 实盘机会。方向胜率、扣费损益和组内最长连负只看官方已结算的实盘单；组内连负不代表实际倍投路径。未成交和待结算不算输赢。</p>
+<h3>最近 20 次机会 · 北京时间</h3><div class="table-wrap" id="motion-recent"></div>
+</details></article>
 <article class="panel history-results" id="history-results" hidden><div class="panel-heading"><h2>五分钟场次</h2><span id="history-count" class="muted"></span></div>
 <p id="history-context" class="muted"></p><p class="muted">按事件发生时间分组。仅统计保存的记录，连续相同判断合并展示。跨场回执可能属于之前的订单，候选预检不能证明已触发或已发送。</p>
 <section id="history-signals"></section>
@@ -41,6 +49,11 @@
 <div id="live-control" class="notice" role="status">正在读取实盘启停记录…</div>
 <div class="metrics"><article><span>平台余额/授权扣冻结后</span><strong id="balance">—</strong><small id="wallet-age">尚未连接账户</small></article><article><span>订单冻结</span><strong id="reserved">0.00 <em>U</em></strong><small>未知订单持续占用预算</small></article><article><span>当前风险敞口</span><strong id="exposure">0.00 <em>U</em></strong><small>未决预算 + 未结算持仓成本</small></article><article><span>已实现损益</span><strong id="pnl">0.00 <em>U</em></strong><small>仅计真实成交的官方结算</small></article></div>
 <div class="two-columns overview-columns"><div class="overview-stack"><article class="panel"><div class="panel-heading"><h2>当前策略</h2><a href="#strategy">管理策略 ↗</a></div><div id="active-summary" class="empty">尚未激活策略</div><div class="entry-current"><strong>正在判断什么</strong><p id="entry-current" role="status">等待策略与状态</p><p id="entry-updated" class="muted"></p></div><details id="entry-details"><summary id="entry-summary">展开入场条件与未满足项</summary><p class="muted">按当前快照逐项说明。计数是检查项数量，不是成功概率；基础条件通过仍须明确开启实盘，并等待共享策略的真实机会。UP/DOWN为备选方向，只核验实际信号选中的一侧。</p><div id="entry-groups"></div><div id="entry-facts"></div><div id="entry-candidates"></div></details></article>
+<article class="panel motion-panel"><div class="panel-heading"><h2>入场动能</h2><a href="#history" class="text-button" id="motion-link">查看累计统计 ↗</a></div>
+<div id="motion-now">等待当前策略产生方向</div>
+<details><summary>动能怎么看？仅观察，不影响下单</summary>
+<p class="muted">BTC 涨跌按原始美元差显示。买涨时上涨有利，买跌时下跌有利。按 3 秒顺向变化分组，绝对值低于 0.005% 为横盘，达到 0.03% 为强。最近 1 秒与此前 2 秒方向相反、各自幅度至少 0.005% 时优先标为短期反转。</p>
+<p class="muted">卖一和深度来自所选方向，深度统计合法限价以内全部卖单份额。数值为当前减去历史值；缺测不等于零。分组用于复盘，不预测胜负。</p></details></article>
 <article class="panel"><div class="panel-heading"><h2>当前市场</h2><span id="remaining" class="time">—</span></div><div id="market" class="market-grid"><p class="empty">等待 Polymarket 当前场次</p></div></article>
 <article class="panel"><h2>资金分别核对</h2><div id="money-breakdown" class="rules"></div><p class="muted">实例账面金额用于本地策略核算。待核验赢单应收不作可用现金；平台余额与授权需重新只读核对。所有实例共用账户损失与风险占用。</p></article>
 <article class="panel" id="cycle-panel"><h2>轮次收益与赢后仍净亏记录</h2><div id="cycle-summary" class="rules"></div><div id="negative-cycles" class="table-wrap"></div><p class="muted">列表展示最近100个已结束轮次中的负收益赢轮；完整轮次记录保存在本机账本。旧版无证据的投入或费用标为未知。</p></article>

@@ -100,6 +100,7 @@ function renderReadiness(){
   $('#open-live').textContent=state.liveEnabled?(r.blockingCount?'实盘暂时挂起':'实盘已开启'):r.canEnable?'开启实盘…':'查看实盘检查…';
   $('#live-confirm').disabled=!r.canEnable;
   renderEntryStatus();
+  window.renderMotion?.(state);
   if($('#live-dialog').open)renderLiveReview();
 }
 function renderEntryStatus(){

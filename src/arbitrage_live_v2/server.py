@@ -8,7 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from . import order_ledger, runtime_errors
+from . import entry_motion, order_ledger, runtime_errors
 from .common import Rejected, canonical, safe_error, strict_json
 from .diagnostics import DIAGNOSTIC_FILENAME, DiagnosticDownloads
 from .diagnostic_files import DiagnosticFile
@@ -75,6 +75,11 @@ def make_server(engine, *, host="127.0.0.1", port=8782):
                     return self.send(204, b"", "image/x-icon")
                 if path == "/api/state":
                     return self.send(200, dict(engine.state(), csrf=csrf))
+                if path == '/api/entry-motion':
+                    ids = parse_qs(urlparse(self.path).query, keep_blank_values=True).get('instance', [])
+                    if len(ids) != 1 or not 1 <= len(ids[0]) <= 128:
+                        raise Rejected('请选择一个策略实例')
+                    return self.send(200, entry_motion.report(engine.store.path, ids[0]))
                 if path == '/api/order-ledger':
                     values = parse_qs(urlparse(self.path).query, keep_blank_values=True)
                     if any(len(v) != 1 for v in values.values()):
@@ -107,6 +112,7 @@ def make_server(engine, *, host="127.0.0.1", port=8782):
                 files = {
                     "/": ("index.html", "text/html; charset=utf-8"),
                     "/history.js": ("history.js", "text/javascript; charset=utf-8"),
+                    "/motion.js": ("motion.js", "text/javascript; charset=utf-8"),
                     "/ledger.js": ("ledger.js", "text/javascript; charset=utf-8"),
                     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
                     "/style.css": ("style.css", "text/css; charset=utf-8"),
