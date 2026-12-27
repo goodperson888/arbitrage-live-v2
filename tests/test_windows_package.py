@@ -38,7 +38,8 @@ def test_windows_archive_has_verified_manifest_and_external_checksum(tmp_path):
         builder().archive_release(folder, output)
 
 
-def test_self_check_imports_packaged_dependencies_without_store_or_network(monkeypatch, capsys, tmp_path):
+def test_self_check_imports_packaged_dependencies_without_store_or_network(monkeypatch, capsys, tmp_path, request):
+    import asyncio
     import socket
     from polymarket import SecureClient
 
@@ -48,10 +49,18 @@ def test_self_check_imports_packaged_dependencies_without_store_or_network(monke
     monkeypatch.setattr(
         SecureClient, "_create", lambda *a, **k: pytest.fail("self-check created an account client")
     )
-    monkeypatch.setattr(socket.socket, "connect", lambda *a, **k: pytest.fail("self-check contacted network"))
+    # asyncio.run creates a socketpair for its own wakeups. On Windows this
+    # uses loopback TCP. Prepare just that loop before forbidding ALL connects
+    # during the application self-check, including local and proxy requests.
+    loop = asyncio.new_event_loop()
+    request.addfinalizer(loop.close)
+    monkeypatch.setattr(asyncio.events, 'new_event_loop', lambda: loop)
+    for method in ('connect', 'connect_ex'):
+        monkeypatch.setattr(socket.socket, method, lambda *a, **k: pytest.fail("self-check contacted network"))
     path = tmp_path / "unused-data"
     cli.main(["--self-check", "--data-dir", str(path)])
     result = json.loads(capsys.readouterr().out)
+    assert result['tlsSelfCheck'] and loop.is_closed()
     assert result["offline"] and result["sdk"] == "0.22.0" and result["runtime"]["sourceHash"]
     assert result["clockPolicyVersion"] == 2 and result["automaticClockSelfCheck"] is True
     assert result["readinessPolicyVersion"] == 2
