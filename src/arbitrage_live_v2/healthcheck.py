@@ -36,7 +36,21 @@ def check():
     from polymarket._internal.actions.orders.cache import SyncOrderMetadataCache  # noqa: F401
     from websockets.asyncio.client import connect  # noqa: F401
     from eth_hash.backends.pycryptodome import keccak256
-    import httpx  # noqa: F401
+    import asyncio
+    import ssl
+    import httpx
+    from .network import websocket_tls
+
+    async def verify_tls():
+        # Exercise the actual constructors in the frozen runtime, with no sockets opened.
+        async with httpx.AsyncClient(trust_env=False), httpx.AsyncClient(
+                proxy="http://127.0.0.1:1", trust_env=False):
+            with httpx.Client(trust_env=False):
+                ctx = websocket_tls(None)['ssl']
+                if not ctx.check_hostname or ctx.verify_mode != ssl.CERT_REQUIRED or not ctx.get_ca_certs():
+                    raise RuntimeError("Invalid TLS trust store")
+
+    asyncio.run(verify_tls())
     from .sdk_clock import install  # noqa: F401
     from polymarket._internal.l1_auth import sign_api_key_auth  # noqa: F401
     from polymarket._internal.wallet import try_classify_wallet_type  # noqa: F401
@@ -65,7 +79,7 @@ def check():
         raise RuntimeError("Principal plus fee reserve self-check failed")
     return dict(
         application="arbitrage-live-v2", version=__version__, runtime=core.descriptor,
-        runtimes=core.descriptors, sdk=sdk, offline=True,
+        runtimes=core.descriptors, sdk=sdk, offline=True, tlsSelfCheck=True,
         bookFreshnessPolicyVersion=POLICY_VERSION,
         clockPolicyVersion=CLOCK_POLICY_VERSION, automaticClockSelfCheck=True,
         credentialBootstrapPolicyVersion=1,

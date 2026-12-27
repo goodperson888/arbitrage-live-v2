@@ -56,6 +56,8 @@ def stage_customer(stage, core, public):
             modules.append("arb_research/portable_strategy/" + name)
     (src / "arbitrage_live_v2/edition.py").write_text("PUBLIC_KEYS = " + repr(keys) + "\n", "utf8")
     modules += ["arbitrage_live_v2/" + n + ".py" for n in ("edition", "entitlement", "device_vault")]
+    if sys.platform == 'darwin':
+        modules.append('arbitrage_live_v2/mac_vault.py')
     build = stage / "compile_customer.py"
     build.write_text(
         """from setuptools import setup,Extension

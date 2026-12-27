@@ -16,7 +16,7 @@ MODULES = set('engine server account_health cli transport account_setup marketda
               'manual_test entry_status audit_history sdk_metadata credential_bootstrap store diagnostics '
               'pricing common recovery order_rules network sdk_clock execution_diagnostics'.split())
 TYPES = set('KeyError TypeError AttributeError IndexError RuntimeError ValueError AssertionError ArithmeticError '
-            'TimeoutError ConnectionError OSError OperationalError IntegrityError JSONDecodeError '
+            'TimeoutError ConnectionError FileNotFoundError OSError OperationalError IntegrityError JSONDecodeError '
             'RequestRejectedError RateLimitError TransportError UnexpectedResponseError ReadTimeout '
             'ConnectTimeout ProxyError RemoteProtocolError InvalidOperation'.split())
 

@@ -176,3 +176,6 @@ main{max-width:1460px;padding-top:22px}
 .decision-now #entry-details{margin-top:10px}
 .decision-now #entry-details>summary{padding-bottom:0;min-height:34px}
 @media(max-width:650px){.overview-focus>.decision-now{padding:14px}.decision-now .entry-current{gap:6px}}
+
+#network-form [hidden]{display:none!important}
+#network-form-status{overflow-wrap:anywhere}

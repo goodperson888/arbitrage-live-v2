@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from decimal import Decimal as D
 from uuid import uuid4
 
-from . import runtime_errors, book_savings, decision_trace, entry_motion
+from . import network, runtime_errors, book_savings, decision_trace, entry_motion
 from . import __version__, accounting, capital, risk, order_rules, readiness, liquidity_guard, execution_retry, entry_status, live_control, entry_audit, clock_recovery
 from .audit import ACCOUNT_FIELDS, decision_evidence, decision_id, evidence_copy, link, snapshot_evidence
 from .sdk_metadata import MetadataConflict
@@ -215,7 +215,12 @@ class Engine:
                 target["status"] = "active"
                 # Restoring cannot resurrect more permissive historical hard limits.
                 cfg = dict(target["config"])
-                cfg.update({k: str(min(dec(cfg[k]), dec(state["config"][k]))) for k in capital.LIMITS})
+                # Restoring a previous automatic instance must respect a later manual ceiling.
+                if capital.automatic(cfg) and not capital.automatic(state['config']):
+                    cfg.update(capitalMode='custom', **capital.limits(state['config'], 0))
+                elif not capital.automatic(cfg) and not capital.automatic(state['config']):
+                    cfg.update({k: str(min(dec(cfg[k]), dec(state["config"][k]))) for k in capital.LIMITS})
+                capital.rebase(target, cfg)
                 target["config"] = cfg
                 target["configHash"] = run_config_hash(bundle, cfg)
                 target["reason"] = "已恢复原实例；档位/亏损/未完成轮次保留，观察并核对后才能开启"
@@ -226,18 +231,33 @@ class Engine:
             else:
                 key, cfg = uuid4().hex, deepcopy(state["config"])
                 # A new instance is a new round, not a fresh global allocation.
-                available = max(D(0), dec(cfg["allocation"]) + min(D(0), dec(state["pnl"])) - self.exposure(state))
+                basis = '0' if capital.automatic(cfg) else cfg['allocation']
+                available = max(D(0), dec(basis) + min(D(0), dec(state["pnl"])) - self.exposure(state))
                 target = dict(id=key, contentHash=content_hash, status="active", createdUs=self.clock(),
                               config=cfg, configHash=run_config_hash(bundle, cfg), reason="新实例观察模式，等待行情",
                               account=new_account(key, bundle["sizing"]["mode"], str(available)),
                               observer=new_account(key + ":observe", bundle["sizing"]["mode"], str(available)))
+                for account in (target['account'], target['observer']):
+                    account['fundedAllocation'] = basis
                 state["instances"][key] = target
                 event = "INSTANCE_CREATED" if new_instance else "STRATEGY_ACTIVATED"
             state["active"] = key
+            self._refresh_auto_capital(state, self.clock())
             self.store.event(event, instanceId=key, contentHash=content_hash,
                              configHash=target["configHash"], cycleId=target["account"]["cycleId"],
                              preservedGlobalPnl=state["pnl"], mode="observe")
             return key
+
+    def _refresh_auto_capital(self, state, now):
+        inst = state['instances'].get(state['active'])
+        if not capital.automatic(state['config']):
+            return
+        if self.exposure(state) or any(o['status'] in UNRESOLVED for o in state['orders'].values()):
+            return
+        if capital.refresh_funding(state, inst, now):
+            self.store.event('AUTO_CAPITAL_UPDATED', version=1, ceiling=state['autoCapitalPeak'],
+                             instanceId=state['active'], balance=state['wallet']['balance'],
+                             allowance=state['wallet']['allowance'])
 
     def _capital_report(self, state, inst, now, snap=None):
         bundle = state["bundles"][inst["contentHash"]]
@@ -272,11 +292,14 @@ class Engine:
         changes = self._checked_changes(state, changes)
         inst = deepcopy(self._active(state))
         old = inst["config"]
-        inst["config"] = capital.normalize_config(old, changes)
-        for a in (inst["account"], inst["observer"]):
-            a["cash"] = str(dec(a["cash"]) + dec(inst["config"]["allocation"]) - dec(old["allocation"]))
-        state["config"] = inst["config"]
-        result = self._capital_report(state, inst, self.clock())
+        new = capital.normalize_config(old, changes)
+        now = self.clock()
+        capital.rebase(inst, new)
+        state['config'] = inst['config'] = new
+        if (capital.automatic(new) and not self.exposure(state)
+                and not any(o['status'] in UNRESOLVED for o in state['orders'].values())):
+            capital.refresh_funding(state, inst, now)
+        result = self._capital_report(state, inst, now)
         result["config"] = inst["config"]
         result["configHash"] = run_config_hash(state["bundles"][inst["contentHash"]], inst["config"])
         result["saved"] = False
@@ -308,9 +331,11 @@ class Engine:
                 plan = capital.build_plan(bundle, new, account,
                                           **self._amount_context(bundle, self.feed.snapshot(), self.clock()))
                 if new["capitalMode"] == "full" and not plan["fullCompatible"]:
-                    raise Rejected("完整资金计划限额冲突：" + "；".join(c["message"] for c in plan["conflicts"]))
+                    raise Rejected(f"完整资金计划限额冲突：需覆盖全部{plan['maxLevels']}档，累计 {plan['fullRound']} U。"
+                                   "如只用现有资金，请选择「按可用资金自动分档」或「自定义硬限额」。"
+                                   + plan["conflicts"][0]["message"])
+                capital.rebase(inst, new)
                 for a in (account, inst["observer"]):
-                    a["cash"] = str(dec(a["cash"]) + dec(new["allocation"]) - dec(inst["config"]["allocation"]))
                     if a["stopped"] and not a["failureStopped"]:
                         a["stopped"] = False
                 previous_hash = inst["configHash"]
@@ -327,6 +352,7 @@ class Engine:
                 for field in liquidity_guard.RETRY_FIELDS:
                     defaults[field] = state['config'].get(field, liquidity_guard.DEFAULTS[field])
             state["config"] = defaults
+            self._refresh_auto_capital(state, self.clock())
             self.store.event("CONFIG_CHANGED", overrides=changes, configHash=digest(defaults), riskVersion=capital.VERSION)
         return new
 
@@ -342,13 +368,42 @@ class Engine:
             account.update(cycleId=uuid4().hex, cycleInvested="0", cycleFees="0")
         finish_chain(account, reason)
 
+    def refresh_system_proxy(self, *, preview=False):
+        settings = self.network_settings
+        if not settings:
+            raise Rejected('未配置网络设置接口')
+        generation = settings.generation
+        if not preview and not settings.automatic:
+            return
+        # OS calls are outside the trading lock and never part of order submission.
+        detected, problem = network.detect()
+        with self.lock:
+            if self.closing or generation != settings.generation:
+                if preview:
+                    raise Rejected('线路刚刚变化，请重新检测')
+                return
+            if (settings.automatic and settings.public_enabled and not settings.switch_failed
+                    and getattr(self.feed, 'running', False)):
+                settings.system = detected
+                route, problem = settings.resolve(detected, problem)
+                if route != (settings.pending or settings.active) or problem != settings.problem:
+                    self.pause(problem or '系统代理已变化，暂停新增交易；请核对连接后手动开启实盘')
+                    settings.stage_system(route, problem)
+                    self.apply_pending_network()
+            if preview:
+                return dict(route=detected, problem=problem)
+
     def save_network(self, value):
+        value = network.normalize(value)
+        detected = network.detect() if value['mode'] == 'auto' else None
+        if detected and detected[1]:
+            raise Rejected(detected[1])
         with self.lock:
             settings = self.network_settings
             hot = (settings.public_enabled and settings.source not in ('cli', 'environment')
                    and getattr(self.feed, 'running', False) and hasattr(type(self.transport), 'switch_proxy'))
             self.pause('本地网络配置已保存，回到观察模式')
-            settings.save(value, hot=hot)
+            settings.save(value, hot=hot, detected=detected)
             self.apply_pending_network()
             return settings.snapshot()
 
@@ -360,13 +415,14 @@ class Engine:
                 return False
             if self._binding_remote or any(not work.done() for work in self.jobs.values()):
                 return False
-            resume_reads = self.transport.connected or self.account_health.retry_initial_connection()
+            resume_reads = (self.transport.connected or self.account_health.retry_initial_connection()
+                            or settings.resume_reads)
             value = settings.pending
             with self.store.transaction() as state:
                 self._invalidate_wallet(state)
                 state['wallet']['status'] = '代理已变更，等待新连接只读核对'
             try:
-                self.transport.switch_proxy(value['proxyUrl'])
+                self.transport.switch_proxy(network.route_url(value))
                 self.feed.request_reconnect(profile=value)
                 settings.applied()
             except Exception as exc:
@@ -376,7 +432,8 @@ class Engine:
                 runtime_errors.capture(self.store, 'feed', exc)
                 raise Rejected('代理已保存，连接重建失败，请重启应用。实盘保持关闭') from None
             self.account_health = AccountHealth()
-            if resume_reads:
+            settings.resume_reads = bool(resume_reads and settings.problem)
+            if resume_reads and not settings.problem:
                 self.enqueue('wallet')
             return True
 
@@ -384,6 +441,8 @@ class Engine:
         with self.lock:
             if not self.network_settings or not self.network_settings.public_enabled:
                 raise Rejected("本进程未开启公共行情，请用观察行情或实盘入口重新启动")
+            if self.network_settings.problem:
+                raise Rejected(self.network_settings.problem)
             if self.network_settings.restart_required:
                 raise Rejected("代理配置已变更，请重启应用使新配置同时用于行情和账户")
             self.pause("用户重连公共行情，保持观察模式；未决订单继续核对")
@@ -487,6 +546,7 @@ class Engine:
             state["wallet"] = dict(wallet, externalOrders=external)
             if proof:
                 state["accountIdentity"] = proof.owner
+            self._refresh_auto_capital(state, now)
             data, _, _, recovered = health.finish(now)
             if recovered:
                 self.store.event('ACCOUNT_READ_RECOVERED', at_us=now, **data)
@@ -644,6 +704,7 @@ class Engine:
             credentials=self.transport.credential_status()
             if hasattr(type(self.transport), "credential_status") else {},
             setupRunning=self.account_setup.status["status"] == "running",
+            networkProblem=self.network_settings.problem if self.network_settings else None,
             networkApplying=bool(self.network_settings and self.network_settings.pending),
             restartRequired=bool(self.network_settings and self.network_settings.restart_required),
             worker=self.worker_monitor() if self.worker_monitor else None,
@@ -972,6 +1033,12 @@ class Engine:
                 self._record_decision(state, inst, snap, now, probe_result=probe_result)
                 return
             account = inst["account"] if live else inst["observer"]
+            if not live and capital.automatic(inst['config']):
+                # Observation consumes no money. Keep its hypothetical budget separate
+                # even before the first wallet read, never credit the trading account.
+                virtual = dec(inst['config'].get('baseAmount') or bundle['sizing']['baseAmount'])
+                virtual *= dec(bundle['sizing']['multiplier']) ** account['step']
+                account['cash'] = account['fundedAllocation'] = str(virtual)
             attempted_before = len(account["attempted"])
 
             def runtime_quote(levels, budget, cap):
@@ -1238,6 +1305,8 @@ class Engine:
                 raise Rejected("应用正在退出，不再接受执行或查询任务")
             if self.account_setup.status["status"] == "running":
                 raise Rejected("正在生成／恢复API凭据，请等待完成后再执行账户操作")
+            if self.network_settings and self.network_settings.problem:
+                raise Rejected(self.network_settings.problem)
             if key in self.jobs and not self.jobs[key].done():
                 return
             job = {

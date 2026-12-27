@@ -41,7 +41,8 @@ def test_proxy_normalization_and_startup_precedence_are_local_and_persistent(tmp
     store = Store(tmp_path / "network-ledger")
     try:
         active, source = startup(store, environ={})
-        assert active == profile() and source == "default"
+        assert active == profile('auto') and source == "default"
+        monkeypatch.setattr('arbitrage_live_v2.system_proxy.system_address', lambda: DEFAULT_PROXY)
         assert normalize(dict(mode="proxy", proxyUrl=" HTTP://LOCALHOST:8080/ "))["proxyUrl"] == "http://localhost:8080"
         assert profile(proxy_url="http://[::1]:7890")["proxyUrl"] == "http://[::1]:7890"
         settings = NetworkSettings(store, active, source)

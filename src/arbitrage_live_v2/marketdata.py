@@ -17,7 +17,7 @@ from .book_freshness import (
     REASONS as BOOK_REASONS, decision_book, snapshot_proof,
 )
 from .book_metrics import BookMinute, public_minute
-from .network import connection_error
+from .network import BLOCKED, connection_error, route_url, websocket_tls
 from .feed_health import connectivity, failure_info
 from .feed_recovery import CHECK_SECONDS, NETWORK_FAILURES, PublicRecovery, VERSION as RECOVERY_VERSION, public_view
 from .pricing import fresh, parse_fee
@@ -840,7 +840,7 @@ class Feed:
         url = "wss://stream.binance.com:9443/stream?streams=btcusdt@trade/btcusdt@kline_1m"
         self._phase("binance", "stream_connect")
         async with connect(url, proxy=self.proxy, open_timeout=8, ping_interval=20, close_timeout=3,
-                           create_connection=self.traffic.connection('binance')) as ws:
+                           create_connection=self.traffic.connection('binance'), **websocket_tls(self.proxy)) as ws:
             self._health("binance", "connected", phase="stream_receive")
             connected_boundary = self.now_us() // MINUTE * MINUTE
             await self._catch_up(generation, connected_boundary)
@@ -988,7 +988,7 @@ class Feed:
         url = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
         self._phase("polymarket_book", "stream_connect")
         async with connect(url, proxy=self.proxy, open_timeout=8, ping_interval=None, close_timeout=3,
-                           compression='deflate', create_connection=self.traffic.connection('polymarket')) as ws:
+                           compression='deflate', create_connection=self.traffic.connection('polymarket'), **websocket_tls(self.proxy)) as ws:
             if self.market is not market or self.now_us() >= market['endUs']:
                 return
             self.traffic.book_connected(ws)
@@ -1328,13 +1328,21 @@ class Feed:
                     # once more so late old-generation data cannot be reused.
                     self._reset_public_evidence()
                     if self._pending_profile is not None:
-                        self.proxy = self._pending_profile['proxyUrl']
+                        self.proxy = route_url(self._pending_profile)
                         self._pending_profile = None
                     self.recovery.session_started()
                     for value in self.health.values():
                         value.update(status="pending", consecutiveFailures=0)
                         for key in ("failureCode", "httpStatus", "error", "nextRetryUs"):
                             value.pop(key, None)
+                if self.proxy == BLOCKED:
+                    # No sockets until a supported route is explicitly available.
+                    while not self.stop_event.is_set() and not self.reconnect_event.is_set():
+                        try:
+                            await asyncio.wait_for(self.reconnect_event.wait(), timeout=.5)
+                        except asyncio.TimeoutError:
+                            pass
+                    continue
                 async with httpx.AsyncClient(
                     proxy=self.proxy, timeout=8, follow_redirects=False, trust_env=False,
                     event_hooks={'response': [self.traffic.public_response]}

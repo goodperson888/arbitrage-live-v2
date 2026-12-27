@@ -156,12 +156,16 @@ def report(engine):
         settings = engine.network_settings.snapshot()
         connection = dict(active=normalize(settings["active"]), saved=normalize(settings["saved"]),
                           restartRequired=settings["restartRequired"] is True)
+        if settings['automatic']:
+            connection.update(automatic=True, blocked=bool(settings['problem']))
         diagnostic = settings.get("diagnostic")
         if diagnostic:
             connection_test = dict(integer_fields(diagnostic, ("startedUs", "finishedUs")),
                                    status=diagnostic.get("status") if diagnostic.get("status") in {"running", "passed", "failed"} else "pending",
                                    testedProfile=normalize(diagnostic["profile"]),
                                    sameAsActive=normalize(diagnostic["profile"]) == connection["active"], results=[])
+            if diagnostic.get('failureStage') in ('initialization', 'diagnostic'):
+                connection_test['failureStage'] = diagnostic['failureStage']
             for item in diagnostic.get("results", [])[:5]:
                 if item.get("id") not in {"clob", "binance", "gamma", "clob_ws", "binance_ws"}:
                     continue

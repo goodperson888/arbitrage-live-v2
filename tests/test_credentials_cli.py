@@ -124,6 +124,7 @@ def test_cli_proxy_choice_does_not_change_environment_or_contact_network(
 ):
     import os
 
+    monkeypatch.setattr('arbitrage_live_v2.system_proxy.system_address', lambda: 'http://127.0.0.1:7890')
     monkeypatch.delenv("ARB_V2_PROXY", raising=False)
     monkeypatch.setenv("HTTPS_PROXY", "http://system-proxy.invalid:1234")
     before, observed = dict(os.environ), []

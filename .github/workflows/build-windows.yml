@@ -1,14 +1,24 @@
 name: Build Windows (manual)
-run-name: Windows x64 · ${{ github.ref_name }}
+run-name: Windows x64 · ${{ inputs.edition }} · ${{ github.ref_name }}
 
 # Packaging runs only when a person chooses Run workflow. Pushes and tags do not build.
 on:
   workflow_dispatch:
     inputs:
+      edition:
+        description: '版本（internal 仅供开发者使用）'
+        type: choice
+        options: [customer, internal]
+        default: customer
+        required: true
       customer_public:
         description: '客户版：粘贴签发工具「复制构建公钥」的 JSON，禁止填入任何私钥'
         type: string
-        required: true
+        required: false
+      internal_cert:
+        description: '仅开发版：一次性收件公钥证书（base64 DER），不得填入私钥'
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -26,6 +36,22 @@ jobs:
       PYTHONDONTWRITEBYTECODE: '1'
       PIP_DISABLE_PIP_VERSION_CHECK: '1'
     steps:
+      - name: Validate edition and delivery destination
+        env:
+          EDITION: ${{ inputs.edition }}
+          CERT: ${{ inputs.internal_cert }}
+          PUBLIC_KEYS: ${{ inputs.customer_public }}
+        run: |
+          if ($env:EDITION -eq 'internal' -and $env:CERT -and !$env:PUBLIC_KEYS) {
+            $der = [Convert]::FromBase64String($env:CERT)
+            $pem = '-----BEGIN CERTIFICATE-----' + [Environment]::NewLine + [Convert]::ToBase64String($der, 'InsertLineBreaks') + [Environment]::NewLine + '-----END CERTIFICATE-----'
+            Set-Content -Path "$env:RUNNER_TEMP/recipient.pem" -Value $pem -Encoding ascii
+            openssl x509 -in "$env:RUNNER_TEMP/recipient.pem" -noout -checkend 3600
+            if ($LASTEXITCODE) { throw 'Invalid or expired delivery certificate' }
+          } elseif ($env:EDITION -ne 'customer' -or !$env:PUBLIC_KEYS -or $env:CERT) {
+            throw 'Supply only the public material for the selected edition'
+          }
+
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -53,12 +79,36 @@ jobs:
       - name: Check Python source
         run: ruff check --config pyproject.toml src tests scripts launch.py
 
-      - name: Build and verify Windows application
+      - name: Build and verify internal Windows application
+        if: inputs.edition == 'internal'
+        run: |
+          python scripts/build_windows.py
+          if ($LASTEXITCODE) { throw 'Internal build failed' }
+          $zip = 'dist/arbitrage-live-v2-windows-x64.zip'
+          openssl cms -encrypt -binary -aes-256-cbc -in $zip -out "$zip.p7m" -outform DER "$env:RUNNER_TEMP/recipient.pem"
+          if ($LASTEXITCODE) { throw 'Delivery encryption failed' }
+          Get-Content "$zip.sha256"
+
+      - name: Upload encrypted internal package only
+        if: inputs.edition == 'internal'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ArbitrageLiveV2-Internal-Windows-x64
+          path: |
+            dist/arbitrage-live-v2-windows-x64.zip.p7m
+            dist/arbitrage-live-v2-windows-x64.zip.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+      - name: Build and verify customer Windows application
+        if: inputs.edition == 'customer'
         env:
           AV2_BUILD_PUBLIC: ${{ inputs.customer_public }}
         run: python scripts/build_windows.py --customer
 
       - name: Upload Windows zip and checksum
+        if: inputs.edition == 'customer'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ArbitrageLiveV2-Customer-Windows-x64

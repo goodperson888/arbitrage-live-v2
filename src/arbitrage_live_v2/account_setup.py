@@ -48,6 +48,8 @@ class AccountSetup:
             restoring = engine._credential_guard(engine.store.read(), identity=identity)
             if restoring and mode != "recover":
                 raise Rejected("存在未决订单或未结算持仓，请选择“仅恢复已有API”；只允许恢复原账户，不创建新API")
+            if engine.network_settings and engine.network_settings.problem:
+                raise Rejected(engine.network_settings.problem)
             if engine.network_settings and engine.network_settings.restart_required:
                 raise Rejected("代理配置已变更，请重启应用后再生成API凭据")
             if not hasattr(type(engine.transport), "bootstrap_credentials"):

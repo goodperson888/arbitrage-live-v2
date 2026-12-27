@@ -12,6 +12,36 @@ from urllib.parse import urlsplit, urlunsplit
 
 from .common import Rejected, digest, now_us, safe_error
 from .feed_health import failure_info
+from . import runtime_errors, system_proxy
+
+# Internal sentinel: never pass an unresolved automatic route as None (= direct).
+BLOCKED = 'blocked://system-proxy'
+MISSING = '原系统代理已消失，已暂停连接，不会自动直连。请恢复系统代理，或明确选择直连并保存。'
+
+
+def websocket_tls(proxy):
+    import ssl
+    import certifi
+    # Use the same shipped roots as HTTPX, including when the OS has no default CA file.
+    options = dict(ssl=ssl.create_default_context(cafile=certifi.where()))
+    if proxy and proxy.startswith('https://'):
+        options['proxy_ssl'] = ssl.create_default_context(cafile=certifi.where())
+    return options
+
+
+def route_url(route):
+    return BLOCKED if route['mode'] == 'auto' else route['proxyUrl']
+
+
+def detect():
+    try:
+        address = system_proxy.system_address()
+        return (profile(proxy_url=address) if address is not None else profile('direct')), None
+    except Rejected as exc:
+        return profile('auto'), str(exc)
+    except Exception:
+        return profile('auto'), system_proxy.INVALID
+
 
 DEFAULT_PROXY = "http://127.0.0.1:7890"
 
@@ -26,13 +56,13 @@ def normalize(value):
     if "version" in value and (type(value["version"]) is not int or value["version"] != 1):
         raise Rejected("不支持此网络配置版本")
     mode = value.get("mode")
-    if not isinstance(mode, str) or mode not in {"proxy", "direct"}:
-        raise Rejected("请选择HTTP代理或直连")
+    if not isinstance(mode, str) or mode not in {"auto", "proxy", "direct"}:
+        raise Rejected("请选择跟随系统、HTTP代理或直连")
     raw = value.get("proxyUrl")
-    if mode == "direct":
+    if mode != "proxy":
         if raw not in (None, ""):
-            raise Rejected("直连模式无需填写代理地址")
-        return dict(version=1, mode="direct", proxyUrl=None)
+            raise Rejected("仅手动代理模式可填写地址")
+        return dict(version=1, mode=mode, proxyUrl=None)
     if not isinstance(raw, str) or not 1 <= len(raw) <= 512:
         raise Rejected("请填写HTTP代理地址，例如 http://127.0.0.1:7890")
     raw = raw.strip()
@@ -69,7 +99,7 @@ def startup(store, *, cli_proxy=None, direct=False, environ=None):
     saved = store.read().get("networkConfig")
     if saved is not None:
         return normalize(saved), "saved"
-    return profile(), "default"
+    return profile("auto"), "default"
 
 
 def connection_error(exc, proxy):
@@ -97,7 +127,9 @@ async def check_public_connections(value):
     import httpx
     from websockets.asyncio.client import connect
 
-    proxy = value["proxyUrl"]
+    proxy = route_url(value)
+    if proxy == BLOCKED:
+        raise Rejected(system_proxy.INVALID)
     http_targets = (
         ("clob", "Polymarket时钟", "https://clob.polymarket.com/time", lambda x: int(x) > 0),
         ("binance", "Binance时钟", "https://api.binance.com/api/v3/time", lambda x: int(x["serverTime"]) > 0),
@@ -126,7 +158,7 @@ async def check_public_connections(value):
                 raise Rejected("公开接口响应格式不匹配")
 
         async def websocket(url):
-            async with connect(url, proxy=proxy, open_timeout=4, close_timeout=0.5):
+            async with connect(url, proxy=proxy, open_timeout=4, close_timeout=0.5, **websocket_tls(proxy)):
                 pass
 
         return await asyncio.gather(
@@ -137,59 +169,126 @@ async def check_public_connections(value):
 
 class NetworkSettings:
     def __init__(self, store, active, source, public_enabled=False, *, checker=check_public_connections):
-        self.store, self.active, self.source = store, normalize(active), source
+        self.store, self.preference, self.source = store, normalize(active), source
         self.public_enabled, self.checker = public_enabled, checker
         self.lock = threading.RLock()
-        self.restart_required = False
+        self.active = self.preference
+        self.system = None
+        self.problem = None
+        self.require_proxy = bool(store.read().get('autoProxyRequired'))
+        if self.automatic:
+            self.system, self.problem = detect()
+            self.active, self.problem = self.resolve(self.system, self.problem)
+            if self.active['mode'] == 'proxy' and not self.require_proxy:
+                with store.transaction() as state:
+                    state['autoProxyRequired'] = self.require_proxy = True
+        self.restart_required = bool(self.problem)
         self.pending = None
         self.switch_failed = False
+        self.resume_reads = False
         self.revision = 0
+        self.generation = 0
         self.diagnostic = None
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="v2-network-check")
         self.future = None
+
+    @property
+    def automatic(self):
+        return self.preference['mode'] == 'auto'
+
+    def resolve(self, route, problem):
+        if self.require_proxy and route['mode'] == 'direct':
+            return profile('auto'), MISSING
+        return route, problem
 
     def snapshot(self):
         # Acquire the durable-store lock before the settings lock everywhere.
         saved = self.store.read().get("networkConfig")
         with self.lock:
-            return deepcopy(dict(version=1, active=self.active, saved=saved or self.active,
+            return deepcopy(dict(version=1, active=self.active, saved=saved or self.preference,
+                                 automatic=self.automatic, system=self.system, problem=self.problem,
                                  source=self.source, startupOverride=self.source in {"cli", "environment"},
-                                 publicEnabled=self.public_enabled, restartRequired=self.restart_required and not self.pending,
-                                 applying=bool(self.pending),
-                                 diagnostic=self.diagnostic))
+                                 publicEnabled=self.public_enabled,
+                                 restartRequired=self.restart_required and not self.pending and (not self.problem or self.switch_failed
+                                     or (saved is not None and saved != self.preference)),
+                                 applying=bool(self.pending), diagnostic=self.diagnostic))
 
-    def save(self, value, *, hot=False):
+    def save(self, value, *, hot=False, detected=None):
         value = normalize(value)
+        automatic = value['mode'] == 'auto'
+        route, problem = (detected or detect()) if automatic else (value, None)
+        if problem:
+            raise Rejected(problem)
+        if automatic and self.require_proxy and route['mode'] == 'direct':
+            raise Rejected(MISSING)
         with self.store.transaction() as state:
             with self.lock:
-                state["networkConfig"] = value
-                changed = value != self.active or self.switch_failed
-                self.pending = value if hot and changed else None
-                self.store.event("NETWORK_CONFIG_SAVED", config=value, configHash=digest(value),
+                state['networkConfig'] = value
+                state['autoProxyRequired'] = automatic and route['mode'] == 'proxy'
+                changed = route != self.active or self.switch_failed or value != self.preference
+                self.generation += 1
+                if hot:
+                    self.preference, self.problem = value, None
+                    self.system = route if automatic else None
+                    self.require_proxy = state['autoProxyRequired']
+                    self.source = 'saved'
+                self.pending = route if hot and changed else None
+                self.store.event('NETWORK_CONFIG_SAVED', config=value, configHash=digest(value),
                                  restartRequired=changed and not hot, applying=bool(self.pending))
-                self.restart_required = changed
+                self.restart_required = changed or bool(self.problem)
         return self.snapshot()
+
+    def stage_system(self, route, problem):
+        # Called under the engine lock only after revoking trading permission.
+        with self.store.transaction() as state, self.lock:
+            self.generation += 1
+            self.problem = problem
+            self.pending = route
+            self.restart_required = True
+            if route['mode'] == 'proxy':
+                state['autoProxyRequired'] = self.require_proxy = True
+            self.store.event('SYSTEM_PROXY_CHANGED', mode=route['mode'], blocked=bool(problem),
+                             configHash=digest(route))
 
     def applied(self):
         with self.store.transaction(), self.lock:
             self.store.event('NETWORK_CONFIG_APPLIED', configHash=digest(self.pending))
-            self.active, self.source = self.pending, 'saved'
+            self.active = self.pending
             self.revision += 1
-            self.restart_required, self.pending, self.switch_failed = False, None, False
+            self.restart_required, self.pending, self.switch_failed = bool(self.problem), None, False
 
     def test(self, value):
         value = normalize(value)
         with self.lock:
             if self.future is not None and not self.future.done():
-                raise Rejected("正在测试连接，请等待本次结果")
-            self.diagnostic = dict(status="running", profile=value, startedUs=now_us(), finishedUs=None, results=[])
+                raise Rejected('正在测试连接，请等待本次结果')
+            self.diagnostic = dict(status='running', profile=value, startedUs=now_us(), finishedUs=None, results=[])
 
             def run():
                 try:
-                    results = asyncio.run(asyncio.wait_for(self.checker(value), timeout=8))
-                    result = dict(status="passed" if results and all(r["status"] == "ok" for r in results) else "failed", results=results)
+                    route = value
+                    if value['mode'] == 'auto':
+                        route, problem = detect()
+                        with self.lock:
+                            route, problem = self.resolve(route, problem)
+                            self.diagnostic.update(profile=route, automatic=True)
+                        if problem:
+                            raise Rejected(problem)
+                    results = asyncio.run(asyncio.wait_for(self.checker(route), timeout=8))
+                    result = dict(status='passed' if results and all(r['status'] == 'ok' for r in results)
+                                  else 'failed', results=results)
                 except Exception as exc:
-                    result = dict(status="failed", results=[], error=safe_error(exc) or type(exc).__name__)
+                    runtime_errors.capture(self.store, 'diagnostics', exc)
+                    if isinstance(exc, FileNotFoundError):
+                        error = '本地安全连接初始化失败：缺少运行文件，请重新安装完整客户端。尚未完成网络检测。'
+                    elif isinstance(exc, Rejected):
+                        error = str(exc)
+                    elif isinstance(exc, TimeoutError):
+                        error = '公开连接测试超时，请重试。'
+                    else:
+                        error = '连接检测初始化失败：' + safe_error(exc)
+                    result = dict(status='failed', results=[], error=error,
+                                  failureStage='initialization' if isinstance(exc, FileNotFoundError) else 'diagnostic')
                 with self.lock:
                     self.diagnostic.update(result, finishedUs=now_us())
 

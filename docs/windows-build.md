@@ -2,6 +2,20 @@
 
 仓库使用 GitHub Actions 的 **Build Windows (manual)** 流水线，只接受 `workflow_dispatch` 手动触发。推送代码、推送标签和提交 PR 均不会自动打包，也不会自动创建 Release。工作流文件必须先存在于仓库默认分支，Actions 页面才会显示手动入口。
 
+0.3.3 起，edition 默认 customer，需要 customer_public。开发版选择 internal，只提交一次性收件证书 internal_cert（X.509 DER 的 Base64）。两类输入互斥。工作流对开发版执行原脚本的无参数构建、冻结自检和 SHA-256 校验；仅上传 CMS 加密文件与校验值，保留 3 天。开发版无客户激活要求，不在公开 Release 分发。解封后保持原 ZIP 名称和 ArbitrageLiveV2 目录。先关掉旧进程并备份 data/v2，完整覆盖程序，保留原数据。新安装默认自动分档，原用户升级保留已保存的限额。
+
+管理者本地示例（在临时私有目录执行，勿提交收件私钥，勿使用钱包或签发密钥）：
+
+```sh
+umask 077
+openssl req -x509 -newkey rsa:3072 -nodes -days 2 -subj /CN=Internal-Delivery -keyout recipient.key -outform DER -out recipient.der
+openssl base64 -A -in recipient.der -out public.b64
+gh workflow run build-windows.yml -R goodperson888/arbitrage-live-v2 -f edition=internal -F internal_cert=@public.b64
+# 构建成功后用 gh run download 下载对应的 Internal 产物，在产物目录解封并与工作流记录的摘要比对：
+openssl cms -decrypt -binary -inform DER -in arbitrage-live-v2-windows-x64.zip.p7m -inkey recipient.key -out arbitrage-live-v2-windows-x64.zip
+shasum -a 256 -c arbitrage-live-v2-windows-x64.zip.sha256
+```
+
 2026-12-15 已发布 [v0.2.25](https://github.com/goodperson888/arbitrage-live-v2/releases/tag/v0.2.25)。[手动构建 49560859169](https://github.com/goodperson888/arbitrage-live-v2/actions/runs/49560859169) 使用提交 `37d3e59ce892df7b0bff43081e040a29548ff115`。新增[账户核对自动重连和分步排查](history.md)。本地测试 829 项通过，Windows 828 项通过、1 项跳过（独立仓库不包含纸上适配器）。EXE 离线自检、覆盖升级、配置恢复与退出通过。Edge 诊断下载 4,347 字节，与预览一致。未发送真实订单。
 
 Windows 包共 23,400,846 字节，SHA-256 为 `a7cd4e02289124116bf1c9b45bc2936ad6e121e049422a806689821bab515131`。构建清单中 492 个文件逐一核验通过，GitHub Release 四个附件的 SHA-256 和大小均与本地产物匹配。固定下载链接返回 HTTP 200，校验文件及 ZIP 开头与原包一致，本机完整回下载超时。
@@ -71,7 +85,7 @@ Get-Content .\arbitrage-live-v2-customer-windows-x64.zip.sha256
 
 `Start-Offline.cmd`完全离线观察。`Start-Live.cmd`开放本地实盘申请入口，但仍以观察启动，必须在页面明确确认并通过风控后才允许下单。直接运行EXE同样默认离线观察。
 
-观察入口连接公共行情，默认代理为 `http://127.0.0.1:7890`；可按启动说明通过 `--proxy` 更换，或用 `--no-proxy` 直连。浏览器地址以控制台打印的本机地址为准。端口占用时会自动选择空闲端口。
+观察入口连接公共行情，新安装默认跟随系统静态代理，保留已有手动设置；可按启动说明通过 `--proxy` 更换，或用 `--no-proxy` 直连。浏览器地址以控制台打印的本机地址为准。端口占用时会自动选择空闲端口。
 
 关闭时在该应用控制台按 **Ctrl+C**，等待退出。运行数据保存在所选 V2 数据目录；请继续使用独立目录。凭据在本地页面填写，当前进程中保存，重启后需重新填写。
 

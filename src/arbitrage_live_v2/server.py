@@ -214,6 +214,10 @@ def make_server(engine, *, host="127.0.0.1", port=8782):
                     if data:
                         raise Rejected("重连公共行情不接收配置或账户参数")
                     result = engine.reconnect_public()
+                elif path == '/api/network/detect':
+                    if data:
+                        raise Rejected('检测系统代理无需参数')
+                    result = engine.refresh_system_proxy(preview=True)
                 elif path in {"/api/network", "/api/network/test"}:
                     from .network import normalize
 

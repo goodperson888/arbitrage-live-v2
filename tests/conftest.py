@@ -188,7 +188,8 @@ def activate(env, sizing="fixed", live=False):
     value = bundle(env.core, sizing=sizing)
     env.engine.import_bundle(canonical(value))
     key = env.engine.activate(value["contentHash"])
-    env.engine.configure(dict(baseAmount="2"))
+    # Exercise the original user-saved hard limits in legacy lifecycle tests.
+    env.engine.configure(dict(baseAmount="2", capitalMode="custom"))
     if live:
         env.engine.sync_wallet()
         env.engine.enable("开启真实交易")

@@ -35,7 +35,7 @@ def initial_state():
             maxBookAgeUs=2000000,
             maxWalletAgeUs=15000000,
             baseAmount=None,
-            capitalMode="custom",
+            capitalMode="auto",
             amountMode="total",
             amountPolicyVersion=2,
             riskVersion=2,

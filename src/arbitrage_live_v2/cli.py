@@ -14,7 +14,7 @@ from .common import safe_error
 from .core import PortableCore
 from .engine import Engine, UNRESOLVED
 from .marketdata import Feed
-from .network import NetworkSettings, startup
+from .network import NetworkSettings, route_url, startup
 from .server import make_server
 from .store import Store
 from .transport import VenueTransport
@@ -94,6 +94,8 @@ class Worker:
                         if not self.engine.apply_pending_network():
                             continue
                         warmed_market = None
+                    if self.engine.network_settings and self.engine.network_settings.problem:
+                        continue
                     reconcile = self.engine.transport.connected and now - last_reconcile > 2_000_000
                     state = self.engine.store.maintenance_state(include_orders=reconcile)
                     setup_idle = self.engine.account_setup.status["status"] != "running"
@@ -127,7 +129,17 @@ class Worker:
                         self.engine.error = error
                         self.engine.pause(error)
 
+        def monitor_proxy():
+            while not self.stop.wait(15):
+                try:
+                    self.engine.refresh_system_proxy()
+                except Exception as exc:
+                    self.engine.pause('系统代理检查异常，请核对网络设置')
+                    runtime_errors.capture(self.engine.store, 'feed', exc)
+
         if self.network:
+            if self.engine.network_settings:
+                self.threads.append(threading.Thread(target=monitor_proxy, name='v2-proxy', daemon=True))
             self.network_thread = threading.Thread(target=network, name="v2-feeds", daemon=True)
             self.threads.append(self.network_thread)
         self.decision_thread = threading.Thread(target=decisions, name="v2-decisions", daemon=True)
@@ -143,7 +155,7 @@ class Worker:
             thread.join(timeout=12)
 
 
-def main(argv=None):
+def main(argv=None, *, desktop=None):
     parser = argparse.ArgumentParser(description="Independent V2 strategy execution console")
     parser.add_argument("--port", type=int, default=8782)
     default_home = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path.cwd()
@@ -183,11 +195,14 @@ def main(argv=None):
     from .edition import PUBLIC_KEYS
     license = None
     if PUBLIC_KEYS is not None:
-        from .device_vault import WindowsVault
         from .entitlement import License
         if args.core_dir:
             parser.error('客户版使用随包核心')
-        vault = WindowsVault(PUBLIC_KEYS)
+        if desktop is None:
+            from .device_vault import WindowsVault
+            vault = WindowsVault(PUBLIC_KEYS)
+        else:
+            vault = desktop.vault(PUBLIC_KEYS)
         license = License(PUBLIC_KEYS, vault)
         args.data_dir = vault.home / 'ledger'
     store = Store(args.data_dir)
@@ -196,12 +211,13 @@ def main(argv=None):
     except ValueError as exc:
         store.close()
         parser.error(str(exc))
-    args.proxy = network_profile["proxyUrl"]
+    settings = NetworkSettings(store, network_profile, network_source, args.network)
+    args.proxy = route_url(settings.active)
     core = PortableCore(args.core_dir)
     feed = Feed(core, store, proxy=args.proxy)
     transport = VenueTransport(proxy=args.proxy, clock=feed.now_us, traffic=feed.traffic)
     engine = Engine(store, core, feed, transport=transport, allow_live=args.allow_live, license=license)
-    engine.network_settings = NetworkSettings(store, network_profile, network_source, args.network)
+    engine.network_settings = settings
     server = make_server(engine, port=args.port)
     worker = Worker(engine, feed, network=args.network)
     stop = threading.Event()
@@ -214,6 +230,8 @@ def main(argv=None):
     if hasattr(signal, "SIGBREAK"):
         signal.signal(signal.SIGBREAK, stopping)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
+    if desktop is not None:
+        desktop.attach(engine, stop)
     worker.start()
     thread.start()
     print(
@@ -232,6 +250,8 @@ def main(argv=None):
                 next_save = time.monotonic() + 60
     finally:
         engine.live_enabled = False
+        if desktop is not None:
+            desktop.close()
         server.shutdown()
         server.server_close()
         worker.close()

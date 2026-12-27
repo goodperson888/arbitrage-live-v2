@@ -53,7 +53,8 @@ def _verified_distribution(executable, runtime):
             raise ValueError("runtime")
         manifest = json.loads((home / "manifest.json").read_bytes())
         if (manifest.get("application") != "arbitrage-live-v2" or
-                manifest.get("version") != __version__ or manifest.get("platform") != "windows-x64"):
+                manifest.get("version") != __version__ or manifest.get("platform") != (
+                    "macos-arm64" if sys.platform == "darwin" and exe.name == "AV2Host" else "windows-x64")):
             raise ValueError("manifest")
         entries = manifest["contents"]
         prefix = f"_internal/polymarket_client-{VERSION}.dist-info/"

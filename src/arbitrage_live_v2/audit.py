@@ -98,7 +98,8 @@ def decision_evidence(instance, bundle, pending, snapshot, account_before, mode)
             side=pending["side"], budget=pending["budget"], cap=pending["cap"],
             amountMode=instance.get("config", {}).get("amountMode", "total"), amountPolicyVersion=instance.get("config", {}).get("amountPolicyVersion", 1),
             budgetMeaning="strategy_rung; principal mode adds fee reserve only at live execution",
-            step=account_before.get("step"), initialCapital=instance.get("config", {}).get("allocation"),
+            step=account_before.get("step"), initialCapital=instance.get('account', {}).get(
+                'fundedAllocation', instance.get('config', {}).get('allocation')),
             decisionUs=pending["decisionUs"], dueUs=pending.get("dueUs"),
             submittedUs=None, acknowledgedUs=None, confirmedUs=None, exchangeExecutionUs=None,
             accountBefore=before, accountStateHash=digest({k: v for k, v in before.items() if k != "id"}),

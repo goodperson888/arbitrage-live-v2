@@ -51,7 +51,7 @@ def test_exact_eleven_level_table_and_remaining(env, base):
     assert p["nextBudget"] == "0" and p["currentLevel"] is None
 
 
-def test_default_limits_honestly_stop_at_four_and_never_raise_themselves(env):
+def test_legacy_custom_limits_honestly_stop_at_four_and_never_raise_themselves(env):
     activate(env, "martin11")
     env.engine.configure(dict(baseAmount=None))
     before = env.store.read()

@@ -1,4 +1,5 @@
-# Windows x64 build and offline verification tools (Python 3.12)
+# Windows x64 / macOS arm64 build and offline verification tools (Python 3.12)
+macholib==1.16.4; sys_platform == "darwin"
 Cython==3.3.2
 altgraph==0.17.5
 colorama==0.4.6; sys_platform == "win32"

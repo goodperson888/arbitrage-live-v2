@@ -27,9 +27,10 @@ def checks(state, inst, snap, now, *, budget, context, order_id=None):
         "真实交易入口可由用户明确开启" if context["liveAllowed"] and context["transportReal"]
         else "本进程未启用真实交易入口或缺少真实执行通道", "用实盘启动入口重新打开应用")
     add("network", "本地连接配置", not context["restartRequired"],
-        "本次连接配置已生效" if not context["restartRequired"] else
+        context.get('networkProblem') or ("本次连接配置已生效" if not context["restartRequired"] else
         "已暂停，等待在途请求结束后自动切换代理" if context.get('networkApplying') else
-        "本地代理配置已保存，请关闭当前应用后重新启动，使新配置生效",
+        "本地代理配置已保存，请关闭当前应用后重新启动，使新配置生效"),
+        "请在连接设置中重新检测或手动选择网络" if context.get('networkProblem') else
         "等待自动重连和重新核对" if context.get('networkApplying') else "关闭应用后重新启动")
     add("ledger", "账本与运行异常", not state["halted"] and not context["error"],
         state["halted"] or context["error"] or "账本未被停用，执行循环无已知异常",

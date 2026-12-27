@@ -51,7 +51,7 @@
 
 真实SDK异常只记录异常类型及安全说明，不落完整请求、认证头、私钥或签名。本机凭据表单认证或手工保存成功后清空；校时异常或请求失败时输入仅暂留本页遮罩框，最后编辑 5 分钟后、刷新、离页或手动清空时移除，不写浏览器存储，不自动提交，后端仅保存在当前进程内存，读接口和审计仅返回配置状态；也可从V2专用环境变量初始化。`POST /api/credentials`受Host/Origin/CSRF保护，暂停且无未结敞口和正在执行的账户任务时才可更新或清除；变更后余额快照失效，不自动连接。
 
-SDK 0.22.0 的 `_create` 是已审查但非稳定公共入口。其`validate_credentials=True`在已有凭据无效时会转入派生流程，因此宿主使用`False`且显式传入完整已有凭据及钱包，再调用只读`fetch_api_keys`核验；失败拒绝连接。版本锁定的HTTP适配层在首个认证GET前为全部SDK transport装入显式代理及`trust_env=False`，保留其签名和认证头解析器，不改写系统或进程代理变量。默认7890，支持`--proxy`、`ARB_V2_PROXY`及`--no-proxy`。升级前须重新核验这些私有边界；不能直接改用公共`create/ place_*`。
+SDK 0.22.0 的 `_create` 是已审查但非稳定公共入口。其`validate_credentials=True`在已有凭据无效时会转入派生流程，因此宿主使用`False`且显式传入完整已有凭据及钱包，再调用只读`fetch_api_keys`核验；失败拒绝连接。版本锁定的HTTP适配层在首个认证GET前为全部SDK transport装入显式代理及`trust_env=False`，保留其签名和认证头解析器，不改写系统或进程代理变量。未保存时默认跟随系统静态 HTTP(S) 代理，支持`--proxy`、`ARB_V2_PROXY`及`--no-proxy`。升级前须重新核验这些私有边界；不能直接改用公共`create/ place_*`。
 
 从0.2.7起，独立的`POST /api/credentials/bootstrap`允许用户在页面确认后用私钥和官网交易钱包地址生成／恢复L2凭据。请求字段仅`PRIVATE_KEY/WALLET/mode/confirmation`，两项留空可沿用已在进程中保存的值。`mode=create_or_recover`按固定SDK认证实现仅POST一次`/auth/api-key`，仅HTTP400转为GET`/auth/derive-api-key`；`mode=recover`只有GET。nonce固定0，已有非零nonce凭据仍可手工填写。没有delete/revoke、Builder/Relayer、RPC、部署、approve、赎回或订单调用。新操作不改变常规connect的“认证失败拒绝、不派生”行为。
 

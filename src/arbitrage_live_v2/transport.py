@@ -117,6 +117,9 @@ class VenueTransport:
         self.environ.clear()
 
     def _configure_proxy(self, client):
+        from .network import BLOCKED
+        if self.proxy == BLOCKED:
+            raise Rejected('系统代理尚未就绪，请先检查连接设置')
         # Version-pinned SDK has no proxy argument. Replace only HTTP clients, keeping
         # the SDK's header resolvers and request logic, before its first authenticated GET.
         import httpx

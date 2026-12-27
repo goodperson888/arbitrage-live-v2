@@ -74,7 +74,7 @@ def smoke_test(executable, descriptor, runtimes, *, customer=False):
         check=True,
     )
     health = json.loads(check.stdout)
-    if health["runtime"] != descriptor or health.get('runtimes') != runtimes or not health["offline"]:
+    if not health.get("tlsSelfCheck") or health["runtime"] != descriptor or health.get('runtimes') != runtimes or not health["offline"]:
         raise RuntimeError("Frozen distribution core mismatch")
     if health.get("bookFreshnessPolicyVersion") != POLICY_VERSION:
         raise RuntimeError("Frozen distribution is missing the current book evidence policy")
@@ -142,6 +142,7 @@ def smoke_test(executable, descriptor, runtimes, *, customer=False):
                 if (
                     not state["core"]["ready"]
                     or state["core"]["runtime"] != descriptor
+                    or state["config"]["capitalMode"] != "auto"
                     or state["liveEnabled"]
                     or state["liveAllowed"]
                     or state["orders"]
@@ -203,13 +204,13 @@ def smoke_test(executable, descriptor, runtimes, *, customer=False):
                             or json.loads(body) != diagnostic or not response.headers.get("Content-Disposition", "").startswith("attachment;")):
                         raise RuntimeError("Frozen diagnostic attachment is empty or inconsistent")
                 if attempt == 0:
-                    if network["source"] != "default" or network["active"]["proxyUrl"] != "http://127.0.0.1:7890":
+                    if network["source"] != "default" or not network["automatic"] or network["saved"]["mode"] != "auto":
                         raise RuntimeError("Unexpected first-run proxy")
                     request = Request(address + "/api/network", data=canonical(dict(mode="direct", proxyUrl=None)),
                                       headers={"Content-Type": "application/json", "X-CSRF-Token": state["csrf"]})
                     with opener.open(request, timeout=10) as response:
                         saved = json.load(response)["result"]
-                    if not saved["restartRequired"] or saved["active"]["mode"] != "proxy" or saved["saved"]["mode"] != "direct":
+                    if not saved["restartRequired"] or saved["active"] != network["active"] or saved["saved"]["mode"] != "direct":
                         raise RuntimeError("Frozen proxy save did not preserve the active connection")
                 elif network["source"] != "saved" or network["active"]["mode"] != "direct":
                     raise RuntimeError("Frozen app did not restore the saved direct connection")

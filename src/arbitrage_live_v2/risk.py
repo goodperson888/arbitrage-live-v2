@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal as D
 
-from .capital import LABELS, VERSION, build_plan, suggestion
+from .capital import LABELS, VERSION, automatic, build_plan, limits, suggestion
 from .common import dec
 
 UNRESOLVED = {"INTENT", "PREPARED", "SUBMITTING", "ACKNOWLEDGED", "PARTIAL", "UNKNOWN", "CANCEL_REQUESTED"}
@@ -37,8 +37,10 @@ def position_cost(state, *, instance_id=None, order_id=None):
 
 def effective_config(state, inst):
     cfg = dict(inst["config"])
+    peak = state.get('autoCapitalPeak', '0')
+    instance_limits, global_limits = limits(cfg, peak), limits(state['config'], peak)
     for key in LABELS:
-        cfg[key] = str(min(dec(cfg[key]), dec(state["config"][key])))
+        cfg[key] = str(min(dec(instance_limits[key]), dec(global_limits[key])))
     return cfg
 
 
@@ -94,8 +96,11 @@ def project(state, inst, now, budget, *, order_id=None):
     if platform_available is not None and max(D(0), budget - own_held) > platform_available:
         issues.append(dict(field="wallet", message="已核对可用资金或授权额度不足；待赎回权益不作可用现金"))
     wallet_fresh = (
-        balance is not None and allowance is not None and 0 <= now - wallet["atUs"] <= cfg["maxWalletAgeUs"]
+        balance is not None and allowance is not None and wallet["atUs"] > 0
+        and 0 <= now - wallet["atUs"] <= cfg["maxWalletAgeUs"] and not wallet.get('externalOrders')
     )
+    if automatic(cfg) and not wallet_fresh:
+        issues = [dict(field='wallet', message='自动分档等待重新核对余额、授权及外部挂单')]
     return dict(
         walletFresh=wallet_fresh,
         version=VERSION,
@@ -143,7 +148,18 @@ def report(state, inst, bundle, now, *, fee=None, cap=None):
     base_projection = project(state, inst, now, "0", order_id=pending_id)
     waiting = bool(account.get("pending") or account.get("position"))
     coverage, cumulative, blocked = None, D(0), []
-    if not waiting and not plan["failureStopped"] and plan["amountsReady"]:
+    auto = automatic(inst['config'])
+    platform_level = stop = None
+    covered_budget = D(0)
+    if not waiting and not plan['failureStopped'] and plan['amountsReady'] and projection['walletFresh']:
+        platform_level = plan['currentStep']
+        remaining = dec(projection['platformAvailable'])
+        for row in plan['levels'][plan['currentStep']:]:
+            remaining -= dec(row['budget'])
+            if remaining < 0:
+                break
+            platform_level = row['level']
+    if not waiting and not plan["failureStopped"] and plan["amountsReady"] and (not auto or projection['walletFresh']):
         coverage = plan["currentStep"]
         for row in plan["levels"][plan["currentStep"] :]:
             cumulative += dec(row["budget"])
@@ -159,8 +175,15 @@ def report(state, inst, bundle, now, *, fee=None, cap=None):
                     reasons.append(dict(field=key, message=f"{LABELS[key]}上限不足第{row['level']}档"))
             if reasons:
                 blocked = reasons
+                wallet_gap = (max(D(0), cumulative - dec(projection['platformAvailable']))
+                              if projection['walletFresh'] else None)
+                stop = dict(level=row['level'], budget=row['budget'], required=str(cumulative),
+                            shortfall=str(wallet_gap) if wallet_gap is not None else None,
+                            reason=next((r['message'] for r in reasons if r['field']=='wallet'),
+                                        reasons[0]['message']) if wallet_gap else reasons[0]['message'])
                 break
             coverage = row["level"]
+            covered_budget = cumulative
     suggested = suggestion(plan, inst["config"], base_projection, committed_current=waiting)
     suggestion_available = plan["amountsReady"] and all(dec(suggested[key]) <= 1000000 for key in LABELS)
     return dict(
@@ -171,7 +194,12 @@ def report(state, inst, bundle, now, *, fee=None, cap=None):
               "完整计划所需额度超过本机配置允许范围100万U；请审阅首档或选择自定义提前停止"),
         plan=plan,
         projection=projection,
+        capitalMode=inst['config'].get('capitalMode', 'custom'),
+        effectiveLimits={k: inst['config'][k] for k in LABELS},
+        platformThroughLevel=platform_level,
+        coverageWorst=str(covered_budget) if coverage is not None else None,
         coverageThroughLevel=coverage,
+        coverageStop=stop,
         coverageBlocked=blocked,
         coverageWaiting=waiting,
         coverageMeaning="假设后续全损且仍在当前UTC日；账户余额为当前快照，不保证未来可成交",

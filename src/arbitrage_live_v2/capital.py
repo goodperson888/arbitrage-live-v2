@@ -22,6 +22,12 @@ LABELS = dict(
 def normalize_config(current, changes):
     if not isinstance(changes, dict) or set(changes) - {*LIMITS, "baseAmount", "capitalMode", "amountMode", *CONFIG_FIELDS}:
         raise Rejected("配置包含未知字段")
+    # Older clients send bare numeric limits. Never ignore an explicit hard cap.
+    if set(changes).intersection(LIMITS):
+        if changes.get('capitalMode') == 'auto':
+            raise Rejected('自动分档不接受手填硬限额，请选择自定义硬限额')
+        if current.get('capitalMode') == 'auto' and 'capitalMode' not in changes:
+            changes = dict(changes, capitalMode='custom')
     result = normalize_options(current, changes)
     for key, value in changes.items():
         if key in CONFIG_FIELDS:
@@ -30,8 +36,8 @@ def normalize_config(current, changes):
             amounts.mode(dict(amountMode=value))
             result[key] = value
         elif key == "capitalMode":
-            if value not in {"custom", "full"}:
-                raise Rejected("资金方案必须为完整计划或自定义限额")
+            if not isinstance(value, str) or value not in {"auto", "custom", "full"}:
+                raise Rejected("资金方案必须为自动分档、自定义硬限额或完整计划")
             result[key] = value
         else:
             result[key] = (
@@ -50,6 +56,57 @@ def normalize_config(current, changes):
     if any(dec(result[key]) > dec(result["allocation"]) for key in ("maxOrder", "maxExposure")):
         raise Rejected("单笔和总敞口上限不能超过分配资金上限")
     return result
+
+
+def automatic(config):
+    return config.get('capitalMode') == 'auto'
+
+
+def refresh_funding(state, inst, now):
+    """Use actual verified collateral only. A loss must not shrink a cumulative limit twice."""
+    peak = dec(state.get('autoCapitalPeak', '0'), minimum=0, maximum=1000000)
+    wallet = state['wallet']
+    if (wallet.get('externalOrders') or not wallet.get('atUs')
+            or not 0 <= now - wallet['atUs'] <= state['config']['maxWalletAgeUs']
+            or wallet.get('balance') is None or wallet.get('allowance') is None):
+        return False
+    verified = min(dec(wallet['balance'], minimum=0), dec(wallet['allowance'], minimum=0), D(1000000))
+    verified = verified.quantize(D('.01'), rounding=ROUND_FLOOR)
+    # The wallet is already net of settled losses. Normalize the ceiling to the
+    # same equity high as the drawdown check. A deposit after losses then counts
+    # once, and can never substitute for a fresh wallet at either send boundary.
+    drawdown = max(D(0), dec(state['peakEquity']) - dec(state['pnl']))
+    basis = min(D(1000000), verified + drawdown)
+    ceiling = max(peak, basis.quantize(D('.01'), rounding=ROUND_FLOOR))
+    state['autoCapitalPeak'] = str(ceiling)
+    # Settlement already credits payouts to book cash. Only the part exceeding
+    # that cash is new funding, even when a win takes the wallet to a new high.
+    if inst and automatic(inst['config']):
+        account = inst['account']
+        additional = verified - dec(account['cash'])
+        if additional > 0:
+            account['cash'] = str(verified)
+            account['fundedAllocation'] = str(dec(account['fundedAllocation']) + additional)
+            return True
+    return ceiling > peak
+
+
+def limits(config, peak):
+    # The five saved manual values are dormant in auto mode, available if switching back.
+    if automatic(config):
+        return dict.fromkeys(LIMITS, str(peak))
+    return {k: config[k] for k in LIMITS}
+
+
+def rebase(inst, config):
+    """Change only the allocation component; retain actual debits, payouts and round state."""
+    if automatic(config) and automatic(inst['config']):
+        return
+    allocation = '0' if automatic(config) else config['allocation']
+    for account in (inst['account'], inst['observer']):
+        old = dec(account.get('fundedAllocation', inst['config']['allocation']))
+        account['cash'] = str(dec(account['cash']) + dec(allocation) - old)
+        account['fundedAllocation'] = str(allocation)
 
 
 def build_plan(bundle, config, account=None, *, fee=None, cap=None):

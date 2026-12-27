@@ -55,6 +55,9 @@ def bootstrap(values, *, mode, proxy, clock):
     recover performs GET only and is also the safe manual path after a POST timeout.
     clock is checked anew before every signature/request and after the response.
     """
+    from .network import BLOCKED
+    if proxy == BLOCKED:
+        raise BootstrapError('系统代理尚未就绪，请先检查连接设置')
     require_sdk()
     if mode not in {"create_or_recover", "recover"}:
         raise Rejected("API凭据操作无效")
