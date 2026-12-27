@@ -27,6 +27,9 @@ class DiagnosticFile:
     def save(self, value):
         # A BOM and CRLF make the actual saved file explicit for Windows Notepad.
         body = codecs.BOM_UTF8 + encode_report(value, history=self.history).replace(b"\n", b"\r\n")
+        return self._write(body)
+
+    def _write(self, body):
         checksum = hashlib.sha256(body).hexdigest()
         with self._lock:
             if self.directory.is_symlink():
@@ -72,6 +75,19 @@ class DiagnosticFile:
                 raise Rejected("本机报告文件已变化，请重新生成")
             open_text_file(self.path)
         return dict(openRequested=True)
+
+
+class ComparisonFile(DiagnosticFile):
+    """Fixed local fallback, independent from both text reports and browser downloads."""
+
+    def __init__(self, data_directory):
+        super().__init__(data_directory)
+        self.path = self.directory / 'arbitrage-live-v2.comparison.json'
+
+    def save(self, body):
+        result = self._write(body)
+        result.update(encoding='UTF-8', lineEndings='none')
+        return result
 
 
 def open_text_file(path):

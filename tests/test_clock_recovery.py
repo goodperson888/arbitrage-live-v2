@@ -72,7 +72,9 @@ def test_large_step_requires_human_enable_even_after_repeated_good_samples(env, 
         update(env, time, feed)
         env.engine.tick()
     assert not env.engine.live_enabled and not env.engine.clock_hold
-    assert report(env.engine)['liveControl']['current']['code'] == 'clock_reanchored'
+    stop = report(env.engine)['liveControl']['current']
+    assert stop['code'] == 'clock_reanchored' and stop['clockStopReason'] == 'large_step'
+    assert stop['anchorDeltaUs'] == shift
     assert env.store.read()['instances'][key]['account']['step'] == 1
     assert env.transport.posts == 0
 
@@ -170,3 +172,21 @@ def test_audit_distinguishes_clock_from_missing_candles_and_restored_state(env):
     stages = {e.get('recoveryStage') for slot in report['slots'] for e in slot['events']}
     assert {'clock', 'candles', 'resumed'} <= stages
     assert env.store.read()['instances'][key]['account']['step'] == 1 and not env.transport.posts
+
+
+@pytest.mark.parametrize('cause', ['missing_generation', 'offset_limit'])
+def test_clock_loss_distinguished_from_time_jump(env, cause):
+    from arbitrage_live_v2 import audit_history
+    time, feed, _ = start(env)
+    time.advance(1_000_000)
+    if cause == 'missing_generation':
+        feed.clock['generation'] = 0
+    else:
+        feed.clock.update(reason='offset_limit', status='unreliable')
+    env.engine.tick()
+    stop = report(env.engine)['liveControl']['current']
+    assert stop['clockStopReason'] == cause and 'anchorDeltaUs' not in stop
+    at = stop['atUs']
+    result = audit_history.report(env.store, dict(startUs=at, endUs=at+1, view='control'))
+    assert result['slots'][0]['events'][-1]['message'] == stop['message']
+    assert not env.engine.live_enabled and not env.transport.posts

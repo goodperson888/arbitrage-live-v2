@@ -1,5 +1,7 @@
 """Persisted stop evidence and strictly allowlisted public explanations."""
 
+from .clock_recovery import MAX_STEP_US
+
 VERSION = 2
 MESSAGES = {
     "user_pause": "用户暂停实盘，已有订单和持仓继续核对",
@@ -37,11 +39,58 @@ def pause_code(reason):
     return "user_pause" if reason == "用户暂停" else "runtime_error"
 
 
-def record(store, code, *, at_us=None):
+def clock_stop(details, anchor=None):
+    """Only explain the matching transition, never a later calibration."""
+    cause = details.get('clockStopReason')
+    delta = None
+    if cause == 'offset_limit':
+        reason = '本机时间偏差超出 5 分钟自动补偿范围，请先同步系统时间'
+    elif cause == 'missing_generation':
+        reason = '先前已校准的时间基准丢失'
+    elif anchor and anchor.get('returnedToObserve') is True:
+        previous, current = anchor.get('previousGeneration'), anchor.get('generation')
+        step = anchor.get('anchorDeltaUs')
+        if type(step) is int and abs(step) < 2**53:
+            delta = step
+        if anchor.get('anchorReason') == 'rollback':
+            cause, reason = 'rollback', '单调时钟发生回退'
+        elif type(previous) is int and type(current) is int and current != previous + 1:
+            cause, reason = 'discontinuous', '时间基准版本不连续'
+        elif anchor.get('anchorReason') == 'correction' and delta is not None and abs(delta) >= MAX_STEP_US:
+            cause, reason = 'large_step', '时间调整幅度达到 1 秒停机线'
+        else:
+            cause, reason = 'unverified', '无法确认是连续的小幅校时'
+    else:
+        return {}
+    result = dict(clockStopReason=cause)
+    if delta is not None:
+        result['anchorDeltaUs'] = delta
+        reason += f'（调整 {delta / 1_000_000:+.6f} 秒）'
+    return dict(result, message=f'{reason}，已停止实盘。请核对时间和未决订单后手动开启')
+
+
+def record(store, code, *, at_us=None, clock_reason=None):
     # Call in the same transaction as the existing order/account transition.
     if code not in MESSAGES:
         raise ValueError("Unknown live stop code")
-    store.event("LIVE_STOPPED", at_us=at_us, code=code, policyVersion=VERSION)
+    extra = {'clockStopReason': clock_reason} if clock_reason else {}
+    store.event("LIVE_STOPPED", at_us=at_us, code=code, policyVersion=VERSION, **extra)
+
+
+def _last_resume(store, last_enable, started):
+    # Separate indexed lookup: repeated suspensions must not push stop evidence
+    # out of the bounded control history. Never expose raw event details.
+    rows = store.control_events(('LIVE_CLOCK_RESUMED',), limit=1)
+    if not rows:
+        return None
+    event = rows[0]
+    result = dict(atUs=event['atUs'], currentSession=bool(started and last_enable and
+                  started['seq'] < last_enable['seq'] < event['seq']))
+    for key in ('sinceUs', 'durationUs', 'samples'):
+        value = event['details'].get(key)
+        if type(value) is int and 0 <= value < 2**53:
+            result[key] = value
+    return result
 
 
 def snapshot(store, enabled, hold=None):
@@ -68,6 +117,11 @@ def snapshot(store, enabled, hold=None):
             stop = dict(atUs=event["atUs"], code=code, message=MESSAGES[code],
                         evidence="recorded_transition" if kind == "LIVE_STOPPED" else "legacy_event")
             stop_seq = event["seq"]
+            if code == 'clock_reanchored':
+                anchor = details if kind == 'APPLICATION_CLOCK_ANCHORED' else next((
+                    e['details'] for e in events if e['type'] == 'APPLICATION_CLOCK_ANCHORED'
+                    and e['seq'] == stop_seq + 1 and e['atUs'] == event['atUs']), None)
+                stop.update(clock_stop(details, anchor))
             break
     current = None
     if not enabled:
@@ -79,6 +133,7 @@ def snapshot(store, enabled, hold=None):
         else:
             current = dict(code="unknown", message=MESSAGES["unknown"], evidence="unavailable")
     return dict(version=VERSION, enabled=bool(enabled), current=current, lastStop=stop,
+                lastResume=_last_resume(store, last_enable, started),
                 clockHold=hold.view() if enabled and hold else None,
                 lastEnabledUs=last_enable["atUs"] if last_enable else None,
                 processStartedUs=started["atUs"] if started else None)

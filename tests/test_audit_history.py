@@ -156,3 +156,25 @@ def test_specific_old_atr_cause_and_no_free_text_interpolation(env):
             env.store.event('ENTRY_CHECK', at_us=START+n, code='signal', reason=reason)
     rows = report(env.store, WINDOW)['slots'][0]['events']
     assert rows[0]['message'] == '等待ATR距离阈值' and 'secret' not in rows[1]['message']
+
+
+def test_old_clock_stop_uses_only_next_matching_anchor_and_no_raw_fields(env):
+    from arbitrage_live_v2.live_control import snapshot
+    with env.store.transaction():
+        for i in range(4):
+            at = START + i * 10
+            env.store.event('LIVE_STOPPED', at_us=at, code='clock_reanchored', policyVersion=2)
+            if i == 0:
+                env.store.event('JOB_ERROR', at_us=at)
+            env.store.event('APPLICATION_CLOCK_ANCHORED', at_us=at + int(i == 1), returnedToObserve=i != 2,
+                            previousGeneration=7, generation=8, anchorReason='correction', anchorDeltaUs=-2_123_456,
+                            arbitrary='PRIVATE')
+    window = dict(WINDOW, view='control')
+    events = report(env.store, window)['slots'][0]['events']
+    assert len(events) == 5
+    assert all('anchorDeltaUs' not in e for e in events[:-1])
+    stop = events[-1]
+    assert stop['clockStopReason'] == 'large_step' and '-2.123456 秒' in stop['message']
+    assert stop == report(env.store, dict(window, startUs=START+40))['previousControl']
+    assert snapshot(env.store, False)['current']['message'] == stop['message']
+    assert 'PRIVATE' not in str(events)

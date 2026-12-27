@@ -236,8 +236,18 @@ class Engine:
             return {}
         return dict(fee=fee, cap=self.core.runtime.price_cap(bundle["strategy"]["definition"]))
 
+    @staticmethod
+    def _checked_changes(state, changes):
+        # Browser drafts belong to one instance, including when another tab switches it.
+        if isinstance(changes, dict) and 'expectedInstanceId' in changes:
+            changes = changes.copy()
+            if changes.pop('expectedInstanceId') != state['active']:
+                raise Rejected('当前策略实例已切换，请刷新并重新审阅配置')
+        return changes
+
     def preview_config(self, changes):
         state = self.store.read()
+        changes = self._checked_changes(state, changes)
         inst = deepcopy(self._active(state))
         old = inst["config"]
         inst["config"] = capital.normalize_config(old, changes)
@@ -258,6 +268,7 @@ class Engine:
                 p["status"] == "OPEN" for p in state["positions"].values()
             ):
                 raise Rejected("存在未决订单或未结算持仓，不能更改其运行金额")
+            changes = self._checked_changes(state, changes)
             old = self._active(state)["config"] if state["active"] else state["config"]
             new = capital.normalize_config(old, changes)
             if state["active"]:
@@ -284,8 +295,15 @@ class Engine:
                 self.store.event("INSTANCE_CONFIG_CHANGED", instanceId=inst["id"],
                                  previousConfigHash=previous_hash, configHash=inst["configHash"],
                                  cycleId=account["cycleId"], riskVersion=capital.VERSION)
-            state["config"] = new
-            self.store.event("CONFIG_CHANGED", overrides=changes, configHash=digest(new), riskVersion=capital.VERSION)
+            defaults = new
+            if (state['active'] and bundle['runtime']['family'] == 't121'
+                    and liquidity_guard.RETRY_FIELDS.isdisjoint(changes)):
+                # Saving unrelated T121 limits must not replace the retry defaults for new inventory instances.
+                defaults = dict(new)
+                for field in liquidity_guard.RETRY_FIELDS:
+                    defaults[field] = state['config'].get(field, liquidity_guard.DEFAULTS[field])
+            state["config"] = defaults
+            self.store.event("CONFIG_CHANGED", overrides=changes, configHash=digest(defaults), riskVersion=capital.VERSION)
         return new
 
     def _finish(self, state, inst, account, reason, now):
@@ -380,7 +398,7 @@ class Engine:
                     self._clear_pending(state, order)
             self.store.event("LIVE_PAUSED", reason=reason, wasEnabled=was_enabled)
 
-    def _disable_live(self, code, *, at_us=None):
+    def _disable_live(self, code, *, at_us=None, clock_reason=None):
         # All callers already hold the transition's Store transaction.
         self.manual_ticket = self.manual_authorized = None
         was_enabled = self.live_enabled
@@ -388,7 +406,7 @@ class Engine:
         self._resume_books()
         self.clock_hold = None
         if was_enabled:
-            live_control.record(self.store, code, at_us=at_us)
+            live_control.record(self.store, code, at_us=at_us, clock_reason=clock_reason)
 
     def sync_wallet(self, *, background=False):
         health = self.account_health
@@ -775,7 +793,8 @@ class Engine:
             if self.live_enabled and state['active']:
                 active = self._active(state)
                 if sync.get('reason') == 'offset_limit' or (self._clock_generation and not generation):
-                    self._disable_live('clock_reanchored', at_us=now)
+                    reason = 'offset_limit' if sync.get('reason') == 'offset_limit' else 'missing_generation'
+                    self._disable_live('clock_reanchored', at_us=now, clock_reason=reason)
                 elif not self.clock_hold and not clock_recovery.reliable(sync, now, active['config']):
                     self._suspend_clock(state, sync, now)
             try:

@@ -8,6 +8,7 @@
   let url;
   function clear(){
     if(url)URL.revokeObjectURL(url);
+    $('#comparison-output').hidden=true;$('#comparison-download').removeAttribute('href');
     url=null;download.removeAttribute('href');text.value='';output.hidden=true;results.hidden=true;
     $('#history-slots').replaceChildren();status.textContent='';status.className='muted';
   }
@@ -201,6 +202,27 @@
   form.addEventListener('submit',e=>{e.preventDefault();run(false);});
   for(const button of form.querySelectorAll('[data-range]'))button.addEventListener('click',()=>{range(+button.dataset.range);run(false);});
   $('#history-export').addEventListener('click',()=>run(true));
+  $('#comparison-export').addEventListener('click',async()=>{
+    if(controls.disabled||!form.reportValidity())return;
+    clear();controls.disabled=true;
+    try{
+      status.textContent='正在按原策略实例整理对照包…';
+      const request={startUs:Date.parse(start.value+'+08:00')*1000,endUs:Date.parse(end.value+'+08:00')*1000};
+      const {content,localFile:file}=await api('/api/comparison/export',request,30000);
+      const r=JSON.parse(content);
+      const instances=Object.values(r.instances), strategies=new Set(instances.map(i=>i.strategyId+' · '+(i.sizing==='martin11'?'11 档':'固定金额')));
+      const tag=r.deviceId.slice(0,8), link=$('#comparison-download');
+      const stamp=us=>localInput(us/1000).replace(/[-:]/g,'');
+      const blob=new Blob([content],{type:'application/json'});
+      if(!blob.size||blob.size>16777216||(file.saved&&file.byteLength!==blob.size))throw Error('下载内容大小异常，请检查本机文件或缩短时段。');
+      url=URL.createObjectURL(blob);link.href=url;
+      link.download='V2-'+tag+'-'+stamp(r.startUs)+'-'+stamp(r.endUs)+'.comparison.json';
+      status.textContent='对照包已生成 · 来源 '+tag+' · '+instances.length+' 个实例 · '+Object.keys(r.orders).length+' 笔策略订单 · '+[...strategies].join('、')+'。只需发送 .comparison.json 文件。';
+      $('#comparison-path').textContent=file.saved?'本机副本已校验（下次覆盖） · '+file.byteLength.toLocaleString()+' 字节 · '+file.path:file.error;
+      $('#comparison-output').hidden=false;link.click();
+    }catch(error){status.textContent=error.message;status.className='error-text';}
+    finally{controls.disabled=false;}
+  });
   $('#history-open').addEventListener('click',async()=>{
     try{await api('/api/audit/open',{});}catch(error){status.textContent=error.message;}
   });

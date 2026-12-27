@@ -82,12 +82,20 @@ function renderAccountHealth(){
   if(h.lastError.atUs)kv(detail,'最近一次失败',`${time(h.lastError.atUs)} · ${h.lastError.message}`);
   kv(detail,'释放旧查询连接',h.resetCount?`${h.resetCount} 次 · 最近 ${time(h.lastResetUs)}`:'本次会话未触发');
 }
+function recoveryStatus(hold){
+  if(hold.stage!=='clock')return hold.reason;
+  const link=state.feed.connectivity,clock=state.feed.timeSync;
+  if(link?.code==='public_timeouts')return 'Binance 和 Polymarket 校时均超时，正在自动重连。请检查网络和代理节点。';
+  if(hold.passed>0)return '首次校时通过，等待第二次确认。';
+  return clockFailure(clock)||hold.reason;
+}
 function renderReadiness(){
   renderAccountHealth();
   const r=state.readiness,hero=$('#readiness-hero');hero.dataset.status=r.status;
   const hold=state.liveControl?.clockHold;
-  $('#reason').textContent=hold?'实盘暂时挂起，等待自动恢复':r.title;
-  $('#reason-detail').textContent=hold?`${hold.reason} · 已挂起 ${elapsedText(hold.durationUs)}`:r.detail;
+  const clockStop=!state.liveEnabled&&state.liveControl?.current?.code==='clock_reanchored';
+  $('#reason').textContent=hold?'实盘暂时挂起，等待自动恢复':clockStop?'校时保护已停止实盘，需手动开启':r.title;
+  $('#reason-detail').textContent=hold?`${recoveryStatus(hold)} 已挂起 ${elapsedText(hold.durationUs)}`:clockStop?state.liveControl.current.message:r.detail;
   $('#readiness-count').textContent=r.blockingCount?`${r.blockingCount} 项待处理`:r.entryBlockingCount?'等待入场条件':`${r.checks.length} 项通过`;
   $('#readiness-count').className=`badge ${r.blockingCount?'blocked':''}`;
   $('#readiness-explanation').textContent=r.blockingCount?'以下基础条件阻止开启或新增真实订单。':r.entryBlockingCount?(state.liveEnabled?'实盘已授权，等待入场条件。':'基础条件通过，可明确开启实盘。当前入场条件未通过，尚不能下单。'):'当前执行条件已通过。等待策略机会属于正常状态，不会立即下单。';
@@ -585,9 +593,11 @@ function renderTraffic(t){
   const rate=downloadSize(t.bytesPerSecond)+'/s';
   link.textContent=`今日下载 ${downloadSize(t.todayBytes)} · 近 ${t.seconds} 秒 ${rate} · 查看明细 ›`;
   $('#traffic-day').textContent=t.day+' 北京时间';
+  const uninterrupted=currentBundle()?.strategy.definition.gapReset===true;
+  $('#book-savings').hidden=$('#book-savings-help').hidden=uninterrupted;
   $('#book-savings').textContent=state.bookSavings?'关闭盘口省流':'开启盘口省流';
   const compression=t.bookCompression===true?'已启用压缩':t.bookCompression===false?'未协商到压缩':'待连接';
-  const current=t.standbyReason?standbyText(t.standbyReason):state.bookSavings?'自动省流已开启':'全程推送';
+  const current=uninterrupted?'当前策略断档会重置，保持全程推送':t.standbyReason?standbyText(t.standbyReason):state.bookSavings?'自动省流已开启':'全程推送';
   $('#book-savings-state').textContent=`${current} · 本次累计暂停推送 ${t.standbySeconds} 秒 · 最近一次盘口连接${compression}`;
   const stats=$('#traffic-summary');stats.replaceChildren();
   for(const [label,value] of [['今日累计',downloadSize(t.todayBytes)],['本次启动',downloadSize(t.sessionBytes)],[`近 ${t.seconds} 秒均速`,rate],['按此速度运行 24 小时',t.projectedDayBytes===null?'采样中':downloadSize(t.projectedDayBytes)]]){
@@ -616,7 +626,49 @@ function renderNetwork(){
     for(const r of d.results){const row=el('div',undefined,'network-channel');kv(row,r.label,`${r.status==='ok'?'通过':'失败'} · ${r.latencyMs} ms`,r.status==='ok'?'positive':'warning');row.append(el('p',r.detail,r.status==='ok'?'muted':'network-error'));box.append(row);}if(d.error)box.append(el('p',d.error,'network-error'));
   }
 }
-function renderSettings(){renderCredentialSetup();const form=$('#config-form');if(!configDirty&&!form.contains(document.activeElement)){for(const [k,v]of Object.entries({depthReview:"both",...state.config})){if(form.elements.namedItem(k))form.elements.namedItem(k).value=v??'';}}const c=$('#credentials');c.replaceChildren();const cn={PRIVATE_KEY:'签名私钥',API_KEY:'API Key',API_SECRET:'API Secret',API_PASSPHRASE:'API Passphrase',WALLET:'交易钱包'};Object.entries(state.credentialStatus).forEach(([k,v])=>kv(c,cn[k]||k,v?'已在本机进程配置':'未配置',v?'positive':'warning'));const a=$('#account-status');a.replaceChildren();kv(a,'账户只读核对',accountSummary());kv(a,'上次成功',time(state.accountHealth?.lastSuccessUs));kv(a,'连续失败',`${state.accountHealth?.consecutiveFailures||0} 次`);kv(a,'可用授权额度',walletValid()?`${money(state.wallet.allowance)} U`:'等待有效快照');kv(a,'进程实盘入口',state.liveAllowed?'可申请开启':'未启用（--allow-live）');if(state.wallet.externalOrders?.length)kv(a,'外部订单',`${state.wallet.externalOrders.length} 笔，需先处理`,'warning');$('#runtime-info').textContent=JSON.stringify({core:state.core,transport:state.transport,session:state.session,config:state.config},null,2);}
+let configOwner, draftRevision=0;
+function currentBundle(){
+  const active=state.instances.find(i=>i.id===state.active);
+  return active&&state.bundles.find(b=>b.contentHash===active.contentHash);
+}
+function configOptions(form){
+  const fields=form.elements, once=state.executionPolicy?.firstSubmissionOnly===true;
+  function show(field,enabled){
+    const control=fields.namedItem(field);
+    control.closest('label').hidden=!enabled;
+    control.disabled=!enabled;
+  }
+  show('fokRetryEnabled',!once);
+  const retry=!once&&fields.fokRetryEnabled.value==='true';
+  for(const name of ['fokMaxRetries','fokRetryIntervalMs','fokRetryWindowMs'])show(name,retry);
+  $('#retry-explanation').hidden=!retry;
+  show('maxDepthUsagePct',fields.depthHeadroomEnabled.value==='true');
+}
+function renderConfig(){
+  const form=$('#config-form'),b=currentBundle(),switched=configOwner!==state.active;
+  if(switched){
+    $('#config-preview').replaceChildren();
+    $('#config-draft-status').textContent=configDirty?'策略已切换，未保存的旧草稿未带入。':'';
+    configDirty=false;configOwner=state.active;draftRevision++;
+  }
+  if(switched||(!configDirty&&!form.contains(document.activeElement))){
+    for(const [k,v] of Object.entries({depthReview:'both',...state.config})){
+      const input=form.elements.namedItem(k);if(input)input.value=v??'';
+    }
+  }
+  const fixed=b?.sizing.mode==='fixed',once=state.executionPolicy?.firstSubmissionOnly===true;
+  $('#config-context').textContent=b?b.strategy.id+' · '+(fixed?'固定金额':'11 档倍投'):'未激活策略 · 新实例默认配置';
+  $('#config-rules').textContent=once?'策略固定：价格低于 0.50，最后 60 秒不入场。每场最多尝试一次，零成交不重试、不升档。':
+    b?'金额模式由导入包确定。可设置成交要求和硬限额。':'激活后按策略显示可用选项，才能预检和预填资金计划。';
+  $('#config-base-label').textContent=fixed?'每笔金额 / U':'首档金额 / U';
+  $('#config-probe').textContent=once?'直接检查当前档的完整深度。':b?'原始首个 1U 理论信号保持不变。':'';
+  $('#preview-config').disabled=$('#suggest-config').disabled=!b;
+  configOptions(form);
+}
+function configPayload(){
+  return {...Object.fromEntries(new FormData($('#config-form'))),expectedInstanceId:configOwner};
+}
+function renderSettings(){renderCredentialSetup();renderConfig();const c=$('#credentials');c.replaceChildren();const cn={PRIVATE_KEY:'签名私钥',API_KEY:'API Key',API_SECRET:'API Secret',API_PASSPHRASE:'API Passphrase',WALLET:'交易钱包'};Object.entries(state.credentialStatus).forEach(([k,v])=>kv(c,cn[k]||k,v?'已在本机进程配置':'未配置',v?'positive':'warning'));const a=$('#account-status');a.replaceChildren();kv(a,'账户只读核对',accountSummary());kv(a,'上次成功',time(state.accountHealth?.lastSuccessUs));kv(a,'连续失败',`${state.accountHealth?.consecutiveFailures||0} 次`);kv(a,'可用授权额度',walletValid()?`${money(state.wallet.allowance)} U`:'等待有效快照');kv(a,'进程实盘入口',state.liveAllowed?'可申请开启':'未启用（--allow-live）');if(state.wallet.externalOrders?.length)kv(a,'外部订单',`${state.wallet.externalOrders.length} 笔，需先处理`,'warning');$('#runtime-info').textContent=JSON.stringify({core:state.core,transport:state.transport,session:state.session,config:state.config},null,2);}
 function eventExplanation(event, parent){
   const d=event.details||{};
   if(['ACCOUNT_READ_FAILED','ACCOUNT_READER_RESET','ACCOUNT_READ_RECOVERED'].includes(event.type)){
@@ -659,12 +711,21 @@ async function loadEvents({older=false}={}){
 }
 function renderLiveControl(){
   const c=state.liveControl,p=$('#live-control');p.replaceChildren();if(!c){p.textContent='当前版本尚无独立启停说明，请查看重要审计事件';return;}
-  if(c.clockHold){const h=c.clockHold;p.append(el('strong',`从 ${time(h.sinceUs)} 起连续挂起 ${elapsedText(h.durationUs)} · 校时 ${h.passed}/${h.required}`),el('p',h.reason),el('p','复核通过后自动继续。点击暂停可撤销授权。'));}
-  else if(c.enabled&&state.readiness.blockingCount)p.append(el('strong','新增订单已挂起，请查看下方未通过的条件。'));
+  if(c.clockHold){const h=c.clockHold;p.append(el('strong',`从 ${time(h.sinceUs)} 起连续挂起 ${elapsedText(h.durationUs)} · 校时 ${h.passed}/${h.required}`),el('p',h.stage==='clock'?'校时通过后仍需复核行情、账户和风险。':h.reason),el('p','授权仍有效，复核通过后自动继续。手动暂停、重连公共行情或保存代理会回到观察。'));}
+  else if(c.enabled&&state.readiness.blockingCount){
+    const labels=state.readiness.blockers.map(v=>v.label).join('、');
+    p.append(el('strong','实盘授权仍有效，暂不下单。'),el('p','等待通过：'+labels+'。通过后自动继续监控，无需重复开启。'));
+  }
   else if(c.enabled)p.append(el('strong','实盘运行中，等待有效入场机会。'));
-  else p.append(el('strong',c.current?.message||'当前为观察模式'),el('span',c.current?.atUs?` · ${time(c.current.atUs)}`:''));
-  if(c.lastStop){const last=c.lastStop;p.append(el('p',`最近回到观察的记录：${time(last.atUs)} · ${last.message} · 代码 ${last.code}${last.evidence==='legacy_event'?'（旧版事件证据）':''}`,'muted'));}
-  p.append(el('p','普通校时调整后须连续两次校时通过，并重新核对行情、账户和风控。应用时间单次调整达到 1 秒或无法核实调整幅度时停止实盘。手动暂停、停机或重启后须手动开启。','muted'));
+  else p.append(el('strong',c.current?.code==='clock_reanchored'?'校时保护触发时间':c.current?.message||'当前为观察模式'),el('span',c.current?.atUs?` · ${time(c.current.atUs)}`:''));
+  const resumed=c.lastResume;
+  if(c.enabled&&resumed?.currentSession){
+    const duration=resumed.durationUs==null?'':' · 挂起 '+elapsedText(resumed.durationUs);
+    p.append(el('p','本次授权最近自动恢复：'+time(resumed.atUs)+duration+'。只等新机会，不补发旧单。','muted'));
+  }
+  if(!c.enabled&&c.current?.code&&c.current.code!=='unknown')p.append(el('p','当前未授权，联网后也不会自动开启。请按提示核对，再手动开启实盘。'));
+  if(c.lastStop&&c.lastStop.atUs!==c.current?.atUs){const last=c.lastStop;p.append(el('p',`最近回到观察的记录：${time(last.atUs)} · ${last.message} · 代码 ${last.code}${last.evidence==='legacy_event'?'（旧版事件证据）':''}`,'muted'));}
+  p.append(el('p','断网导致校时挂起时，连续两次校时通过后还要复核行情、账户和风控。时间调整达到 1 秒、幅度无法核实、订单结果未知或进程重启时须手动开启。','muted'));
 }
 
 function render(){$('#app-version').textContent=state.version;const active=state.instances.find(i=>i.id===state.active);const held=state.liveEnabled&&Boolean(state.liveControl?.clockHold||state.readiness.blockingCount),stopped=!state.liveEnabled&&state.liveControl?.current?.evidence==='recorded_transition';
@@ -708,18 +769,46 @@ $('#sync-orders').addEventListener('click',async()=>{if(!state)return;for(const 
 $('#refresh-events').addEventListener('click',()=>loadEvents());
 $('#event-view').addEventListener('change',()=>loadEvents());
 $('#older-events').addEventListener('click',()=>loadEvents({older:true}));
-$('#config-form').addEventListener('input',()=>{configDirty=true;$('#config-draft-status').textContent='草稿未保存；自动刷新不会覆盖。请预检并审阅后保存。';$('#config-preview').replaceChildren();});
+$('#config-form').addEventListener('input',()=>{configDirty=true;draftRevision++;$('#config-draft-status').textContent='草稿未保存；自动刷新不会覆盖。请预检并审阅后保存。';$('#config-preview').replaceChildren();});
 $('#config-form').addEventListener('change',e=>{
   configDirty=true;
+  configOptions(e.currentTarget);
   const fields=e.currentTarget.elements;
   if(['depthHeadroomEnabled','depthReview'].includes(e.target.name)&&fields.depthHeadroomEnabled.value==='true'&&fields.depthReview.value!=='both'){
     fields.depthReview.value='both';
     $('#config-draft-status').textContent='额外盘口余量已开启，草稿使用两次复查。只查入场需先关闭额外余量，再选择复查方式。';
   }
 });
-$('#preview-config').addEventListener('click',async()=>{try{const c=(await api('/api/config/preview',Object.fromEntries(new FormData($('#config-form'))))).result;renderCapital($('#config-preview'),c,'草稿预检（未保存）');}catch(e){notify(e.message,true);}});
-$('#suggest-config').addEventListener('click',async()=>{try{const c=(await api('/api/config/preview',Object.fromEntries(new FormData($('#config-form'))))).result;if(!c.suggestionAvailable)throw Error(c.suggestionUnavailableReason);for(const [k,v]of Object.entries(c.suggestedConfig)){const input=$('#config-form').elements.namedItem(k);if(input)input.value=v??'';}configDirty=true;$('#config-draft-status').textContent='已预填建议，尚未保存。请核对提高的每项金额；保存不会开启实盘。';const draft=(await api('/api/config/preview',Object.fromEntries(new FormData($('#config-form'))))).result;renderCapital($('#config-preview'),draft,'完整计划建议草稿（未保存）');}catch(e){notify(e.message,true);}});
-$('#config-form').addEventListener('submit',async e=>{e.preventDefault();try{await api('/api/config',Object.fromEntries(new FormData(e.target)));configDirty=false;$('#config-draft-status').textContent='配置已保存；真实交易仍需明确开启。';$('#config-preview').replaceChildren();notify('配置已保存，版本、哈希与轮次已记入审计。');await refresh();await loadEvents();}catch(err){notify(err.message,true);}});
+async function previewDraft(suggest){
+  const revision=++draftRevision;
+  try{
+    const preview=async()=> (await api('/api/config/preview',configPayload())).result;
+    let c=await preview();if(revision!==draftRevision)return;
+    if(suggest){
+      if(!c.suggestionAvailable)throw Error(c.suggestionUnavailableReason);
+      for(const [k,v]of Object.entries(c.suggestedConfig)){
+        const input=$('#config-form').elements.namedItem(k);if(input&&!input.disabled)input.value=v??'';
+      }
+      configDirty=true;
+      $('#config-draft-status').textContent='已预填建议，尚未保存。请核对提高的每项金额；保存不会开启实盘。';
+      c=await preview();if(revision!==draftRevision)return;
+    }
+    renderCapital($('#config-preview'),c,suggest?'完整计划建议草稿（未保存）':'草稿预检（未保存）');
+  }catch(e){if(revision===draftRevision)notify(e.message,true);}
+}
+$('#preview-config').addEventListener('click',()=>previewDraft(false));
+$('#suggest-config').addEventListener('click',()=>previewDraft(true));
+$('#config-form').addEventListener('submit',async e=>{
+  e.preventDefault();const revision=++draftRevision;
+  try{
+    await api('/api/config',configPayload());
+    if(revision===draftRevision){
+      configDirty=false;$('#config-draft-status').textContent='配置已保存；真实交易仍需明确开启。';
+      $('#config-preview').replaceChildren();notify('配置已保存，版本、哈希与轮次已记入审计。');
+    }
+    await refresh();await loadEvents();
+  }catch(err){notify(err.message,true);}
+});
 function networkDraft(){const form=$('#network-form');return {mode:form.elements.mode.value,proxyUrl:form.elements.mode.value==='direct'?null:form.elements.proxyUrl.value};}
 $('#network-shortcut').addEventListener('click',()=>requestAnimationFrame(()=>$('#network-panel').scrollIntoView({block:'start'})));
 $('#network-form').addEventListener('input',()=>{networkDirty=true;$('#network-form-status').textContent='所填连接尚未保存。可先测试，再保存切换。';});

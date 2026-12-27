@@ -19,7 +19,7 @@ from .book_freshness import (
 from .book_metrics import BookMinute, public_minute
 from .network import connection_error
 from .feed_health import connectivity, failure_info
-from .feed_recovery import CHECK_SECONDS, PublicRecovery, VERSION as RECOVERY_VERSION, public_view
+from .feed_recovery import CHECK_SECONDS, NETWORK_FAILURES, PublicRecovery, VERSION as RECOVERY_VERSION, public_view
 from .pricing import fresh, parse_fee
 from .time_sync import evaluate, sample
 from .traffic import Traffic
@@ -218,6 +218,10 @@ def official_resolution(raw, market, received):
     )
 
 
+class _WaitingForClock(Rejected):
+    """The candle seed can retry as soon as the application clock is trusted."""
+
+
 class Feed:
     def __init__(self, core, store, *, proxy=None, time_basis=None):
         self.core, self.store, self.proxy = core, store, proxy
@@ -235,6 +239,7 @@ class Feed:
         self.clock_http = None
         self._clock_failures = self._clock_due_ns = self._fee_after_us = 0
         self._clock_wake = asyncio.Event()
+        self._retry_wake = asyncio.Event()  # One-shot pulse for already sleeping public tasks.
         self.clock = dict(status="unsynced", atUs=0, uncertaintyUs=1000000)
         saved = {} if core.error else store.read().get('features') or {}
         # A legacy checkpoint may already contain an ATR restarted across a hole.
@@ -339,6 +344,7 @@ class Feed:
         with self.lock:
             value = dict(self.health.get(name, {}), status=status, atUs=self.now_us(), **fields)
             if attempt:
+                value.pop('nextRetryUs', None)
                 value.update(attempts=value.get("attempts", 0) + 1, lastAttemptUs=value["atUs"])
             if success:
                 value.update(lastSuccessUs=value["atUs"], consecutiveFailures=0)
@@ -554,6 +560,22 @@ class Feed:
         response.raise_for_status()
         return response.json()
 
+    async def _wait_retry(self, delay, *, wake=None, market=None):
+        # Only failed connections can shorten their backoff. An event captured
+        # here cannot wake a later failure, cancel a request, or authorize a send.
+        deadline = time.monotonic() + delay
+        while not self.stop_event.is_set() and (market is None or self.market is market):
+            left = deadline - time.monotonic()
+            if market is not None:
+                left = min(left, (market['endUs'] - self.now_us()) / 1e6)
+            if left <= 0 or (wake and wake.is_set()):
+                break
+            try:
+                timeout = min(left, .5) if market is not None or wake else left
+                await asyncio.wait_for(self.stop_event.wait(), timeout=timeout)
+            except asyncio.TimeoutError:
+                pass
+
     async def _retry(self, name, job):
         delay = 1
         while not self.stop_event.is_set():
@@ -565,15 +587,15 @@ class Feed:
                 raise
             except Exception as exc:
                 runtime_errors.capture(self.store, 'market', exc)
-                self._health(name, "reconnecting", failure=failure_info(exc),
+                failure = failure_info(exc)
+                self._health(name, "reconnecting", failure=failure,
                              error=connection_error(exc, self.proxy), nextRetryUs=self.now_us() + delay * 1_000_000)
                 with self.lock:
                     if name == "polymarket_book":
                         self._clear_books()
-                try:
-                    await asyncio.wait_for(self.stop_event.wait(), timeout=delay)
-                except asyncio.TimeoutError:
-                    pass
+                eligible = name != 'clock_sync' and (
+                    failure['failureCode'] in NETWORK_FAILURES or isinstance(exc, _WaitingForClock))
+                await self._wait_retry(delay, wake=self._retry_wake if eligible else None)
                 delay = min(30, delay * 2)
 
     def expedite_recovery(self, first_at=0):
@@ -608,8 +630,11 @@ class Feed:
                 self._repair_started = None
                 self.candle_repair = {}
             synced = clock['status'] == 'synced'
-            recovering = self._clock_failures or (previous and previous != clock['generation']) or (
-                previous and self.clock.get('status') != 'synced')
+            back_online = self._clock_failures or (previous and self.clock.get('status') != 'synced')
+            recovering = back_online or (previous and previous != clock['generation'])
+            if synced and back_online:
+                self._retry_wake.set()
+                self._retry_wake = asyncio.Event()
             self._clock_failures = 0 if synced else self._clock_failures + 1
             delay = (1.5 if recovering else 15) if synced else min(15, 2 ** min(4, self._clock_failures - 1))
             if synced and recovering:
@@ -665,7 +690,7 @@ class Feed:
             if wait >= 0:
                 await asyncio.sleep(wait / 1e6 + .001)
         elif self.time_basis.generation:
-            raise Rejected('等待可靠校时后核对已收盘K线')
+            raise _WaitingForClock('等待可靠校时后核对已收盘K线')
 
     async def _candle_watch(self):
         """Independent of WS traffic, reconnect sleeps and the decision loop."""
@@ -956,15 +981,8 @@ class Feed:
             await asyncio.gather(*workers, return_exceptions=True)
 
     async def _wait_stream_retry(self, market, wait):
-        deadline = time.monotonic() + wait
-        while self.market is market and not self.stop_event.is_set():
-            left = min(deadline - time.monotonic(), (market['endUs'] - self.now_us()) / 1e6)
-            if left <= 0:
-                break
-            try:
-                await asyncio.wait_for(self.stop_event.wait(), timeout=min(left, .5))
-            except asyncio.TimeoutError:
-                pass
+        code = self.health.get('polymarket_book', {}).get('failureCode')
+        await self._wait_retry(wait, market=market, wake=self._retry_wake if code in NETWORK_FAILURES else None)
 
     async def _market_stream(self, market, generation, connect):
         url = "wss://ws-subscriptions-clob.polymarket.com/ws/market"

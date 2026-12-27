@@ -103,3 +103,8 @@ details.ledger-status{border:0;margin:0;padding:0}
 .motion-panel :is(th,td):first-child{text-align:left}
 .motion-panel .motion-good{color:var(--accent)}.motion-panel .motion-bad{color:var(--red)}
 #motion-study{scroll-margin:80px}#motion-now p{margin:6px 0}
+
+#config-form{grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr))}
+#config-form>label{min-width:0}#config-form select{min-width:0;max-width:100%}
+#execution-policy-summary,#config-form>.config-actions{grid-column:1/-1}
+#config-scope{margin:12px 0;overflow-wrap:anywhere}#config-rules{margin-top:5px;line-height:1.55}

@@ -214,7 +214,7 @@ def _manual_preview(row, data):
                message=reason if outcome == 'ready' else '预检未通过，未发送 · ' + reason)
 
 
-def _event(at, kind, data, db):
+def _event(at, kind, data, db, seq=None):
     row = dict(time=_time(at), type=kind, message=GROUPS[GROUP[kind]][kind])
     if kind.startswith('ORDER_') or kind in ('SIGN_GATE_REJECTED', 'SEND_GATE_REJECTED', 'PREPARE_REJECTED'):
         _order_evidence(row, data)
@@ -272,6 +272,16 @@ def _event(at, kind, data, db):
         key = data.get('code')
         if isinstance(key, str) and key in live_control.MESSAGES:
             row.update(code=key, message=live_control.MESSAGES[key])
+            if key == 'clock_reanchored':
+                # Older engines wrote the anchor immediately after LIVE_STOPPED
+                # in the same transaction. Never borrow a nearby unrelated sample.
+                anchor = None
+                if seq is not None:
+                    match = db.execute("SELECT body FROM events WHERE seq=? AND at_us=? "
+                                       "AND kind='APPLICATION_CLOCK_ANCHORED'", (seq + 1, at)).fetchone()
+                    if match:
+                        anchor = audit.mapping(json.loads(match[0]))
+                row.update(live_control.clock_stop(data, anchor))
     elif kind == 'DATA_GAP':
         cause = data.get('cause')
         row['message'] = audit.GAP_LABELS.get(cause, audit.GAP_LABELS['legacy']) if isinstance(cause, str) else audit.GAP_LABELS['legacy']
@@ -345,8 +355,8 @@ def _prior(db, start):
         if row:
             candidates.append(row)
     if candidates:
-        at, _, kind, body = max(candidates)
-        return _event(at, kind, audit.mapping(json.loads(body)), db)
+        at, seq, kind, body = max(candidates)
+        return _event(at, kind, audit.mapping(json.loads(body)), db, seq)
 
 
 def _signal(groups, slot, event, data):
@@ -377,7 +387,7 @@ def report(store, data):
         kinds += ('LIVE_CLOCK_SUSPENDED', 'LIVE_CLOCK_RESUMED')
     slots = {at: dict(start=_time(at), end=_time(at + SLOT), count=0, checks=0, events=[])
              for at in range(start - start % SLOT, end, SLOT)}
-    sql = ('SELECT at_us,kind,body FROM events INDEXED BY event_time WHERE at_us>=? AND at_us<? '
+    sql = ('SELECT at_us,kind,body,seq FROM events INDEXED BY event_time WHERE at_us>=? AND at_us<? '
            f'AND kind IN ({",".join("?" for _ in kinds)}) ORDER BY at_us,seq')
     total = 0
     groups = {}
@@ -389,9 +399,9 @@ def report(store, data):
         hours = availability.hourly(db, start, end)
         stream = db.execute(sql, (start, end, *kinds))
         if view in ('all', 'errors'):
-            errors = ((row['firstUs'], 'RUNTIME_ERROR', row) for row in runtime_errors.rows(db, start, end))
+            errors = ((row['firstUs'], 'RUNTIME_ERROR', row, None) for row in runtime_errors.rows(db, start, end))
             stream = heapq.merge(stream, errors, key=lambda row: row[0])
-        for at, kind, body in stream:
+        for at, kind, body, seq in stream:
             total += 1
             if total > 50000:
                 raise Rejected('匹配超过 5 万条记录，请缩短查询时段或按类别筛选')
@@ -405,7 +415,7 @@ def report(store, data):
                 previous_review = None
                 continue
             details = audit.mapping(json.loads(body))
-            event = _event(at, kind, details, db)
+            event = _event(at, kind, details, db, seq)
             # Group repeat checks only for the same local order, outcome and five-minute slot.
             # Keep order IDs entirely outside the report, including intermediate event objects.
             review_key = None

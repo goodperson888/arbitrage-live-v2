@@ -12,6 +12,7 @@ ORDER_TYPE = "FOK"
 DEFAULT_USAGE_PCT = "80"
 DEFAULTS = dict(depthReview="both", depthHeadroomEnabled=False, minOrderPolicy="venue", fokRetryEnabled=False,
                 fokMaxRetries=2, fokRetryIntervalMs=1000, fokRetryWindowMs=5000)
+RETRY_FIELDS = frozenset(field for field in DEFAULTS if field.startswith('fok'))
 CONFIG_FIELDS = {*DEFAULTS, "maxDepthUsagePct"}
 
 

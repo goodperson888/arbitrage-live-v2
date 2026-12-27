@@ -284,3 +284,30 @@ def test_timeout_and_gap_keep_original_order_until_reconciled(env):
         assert not a['pending'] and not a['gapPending'] and not a['losses'] and a['step']==0
     finally:
         other.close()
+
+
+def test_configuration_stays_with_instance_and_inactive_retry_defaults_survive(env):
+    from conftest import bundle
+
+    e = env.engine
+    candle = activate_t121(env)
+    other = bundle(env.core, sizing='fixed')
+    e.import_bundle(canonical(other))
+    inventory = e.activate(other['contentHash'])
+    e.configure(dict(expectedInstanceId=inventory, fokRetryEnabled=True, fokMaxRetries=4))
+    e.activate(env.store.read()['instances'][candle]['contentHash'])
+    before = env.store.read()['instances'][candle]['config']
+    for apply in (e.preview_config, e.configure):
+        with pytest.raises(Rejected, match='策略实例已切换'):
+            apply(dict(expectedInstanceId=inventory, maxOrder='50'))
+    assert env.store.read()['instances'][candle]['config'] == before
+    draft = dict(expectedInstanceId=candle, maxOrder='9')
+    policy = e.preview_config(draft)['executionPolicy']
+    assert policy['firstSubmissionOnly'] and not policy['fokRetryEnabled']
+    e.configure(draft)
+    assert env.store.read()['instances'][candle]['config']['maxOrder'] == '9'
+    for new in (False, True):
+        e.activate(other['contentHash'], new_instance=new)
+        policy = e.state()['executionPolicy']
+        assert policy['fokRetryEnabled'] and policy['fokMaxRetries'] == 4
+    assert not e.live_enabled and not env.transport.posts

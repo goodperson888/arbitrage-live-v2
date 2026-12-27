@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlparse
 from . import entry_motion, order_ledger, runtime_errors
 from .common import Rejected, canonical, safe_error, strict_json
 from .diagnostics import DIAGNOSTIC_FILENAME, DiagnosticDownloads
-from .diagnostic_files import DiagnosticFile
+from .diagnostic_files import ComparisonFile, DiagnosticFile
 
 
 class LocalHTTPServer(ThreadingHTTPServer):
@@ -32,6 +32,7 @@ def make_server(engine, *, host="127.0.0.1", port=8782):
     diagnostic_downloads = DiagnosticDownloads()
     diagnostic_file = DiagnosticFile(engine.store.directory)
     history_file = DiagnosticFile(engine.store.directory, history=True)
+    comparison_file = ComparisonFile(engine.store.directory)
     static = Path(__file__).with_name("static")
 
     class Handler(BaseHTTPRequestHandler):
@@ -155,6 +156,16 @@ def make_server(engine, *, host="127.0.0.1", port=8782):
                     raise Rejected("请求必须是JSON对象")
                 if path == "/api/import":
                     result = engine.import_bundle(raw)
+                elif path == "/api/comparison/export":
+                    from .client_comparison import report
+
+                    result = report(engine.store, data)
+                    body = canonical(result)
+                    try:
+                        saved = comparison_file.save(body)
+                    except (OSError, Rejected):
+                        saved = dict(saved=False, error="无法写入本机目录，请使用下方下载链接")
+                    return self.send(200, dict(ok=True, content=body.decode("utf-8"), localFile=saved))
                 elif path in ("/api/audit/query", "/api/audit/export"):
                     from .audit_history import report
                     from .diagnostics import encode_report
