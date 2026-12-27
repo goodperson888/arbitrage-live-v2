@@ -22,25 +22,32 @@ function idCell(value,detail){const p=el('div'),c=el('code',short(value));c.titl
 function route(){const page=location.hash.slice(1)||'overview';document.querySelectorAll('[data-page]').forEach(x=>x.hidden=x.dataset.page!==(names[page]?page:'overview'));document.querySelectorAll('[data-nav]').forEach(x=>{x.classList.toggle('active',x.dataset.nav===page);if(x.dataset.nav===page)x.setAttribute('aria-current','page');else x.removeAttribute('aria-current');});$('#page-name').textContent=names[page]||names.overview;}
 addEventListener('hashchange',route);route();
 const labels={id:'策略ID',name:'策略名称',mode:'模式',minRemaining:'入场最少剩余秒',maxRemaining:'入场最多剩余秒',askMin:'卖一下限',askMax:'卖一上限',strictCap:'严格净价上限',lagMs:'已收盘发布延迟 / ms',timeframe:'指标周期 / 分钟',period:'ATR周期',factor:'Supertrend系数',emaMinutes:'EMA过滤周期',gapReset:'断档重置',threshold:'连续局数',horizon:'跟随窗口 / 场',reverse:'反向信号',signal:'信号编号',group:'规则组',params:'量价条件',action:'跟随方向'};
-function renderBundles(){const list=$('#bundle-list');list.replaceChildren();if(!state.bundles.length){empty(list,'尚无策略包。导入后将在这里展示完整规则与兼容性。');return;}state.bundles.forEach(bundle=>{const card=el('article',undefined,'panel'),head=el('div',undefined,'bundle-heading'),info=el('div');info.append(el('p',`${bundle.strategy.id} · ${bundle.sizing.mode==='martin11'?'11档倍投':'固定金额'}`,'eyebrow'),el('h2',bundle.strategy.name),el('p',`定义版本 ${bundle.strategy.definitionVersion} · 来源 ${bundle.provenance.source}`,'muted'));const controls=el('div',undefined,'config-actions');controls.append(button('继续原实例 / 首次激活',()=>action('/api/activate',{contentHash:bundle.contentHash},'已进入观察模式；已有实例的档位与轮次保留。')),button('明确另建首档实例',()=>{if(confirm('另建实例将从首档开始。旧亏损、失败、未决与持仓仍纳入全局风控。仅创建观察实例，确认继续？'))action('/api/activate',{contentHash:bundle.contentHash,newInstance:true},'已另建观察实例；全局损失与冻结保留。');}));head.append(info,controls);card.append(head);
+function renderBundles(){const list=$('#bundle-list');list.replaceChildren();if(!state.bundles.length){empty(list,'尚无策略包，请先选择文件。');return;}state.bundles.forEach(bundle=>{const card=el('article',undefined,'panel'),head=el('div',undefined,'bundle-heading'),info=el('div');info.append(el('p',`${bundle.strategy.id} · ${bundle.sizing.mode==='martin11'?'11档倍投':'固定金额'}`,'eyebrow'),el('h2',bundle.strategy.name),el('p',`定义版本 ${bundle.strategy.definitionVersion} · 来源 ${bundle.provenance.source}`,'muted'));const controls=el('div',undefined,'config-actions');controls.append(button('继续原实例 / 首次激活',()=>action('/api/activate',{contentHash:bundle.contentHash},'已进入观察模式；已有实例的档位与轮次保留。')),button('明确另建首档实例',()=>{if(confirm('另建实例将从首档开始。旧亏损、失败、未决与持仓仍纳入全局风控。仅创建观察实例，确认继续？'))action('/api/activate',{contentHash:bundle.contentHash,newInstance:true},'已另建观察实例；全局损失与冻结保留。');}));head.append(info,controls);card.append(head);
+  if(bundle.protected){kv(card,'定义指纹',bundle.definitionHash);kv(card,'策略内容','已验证签名及兼容性 · 规则保密');list.append(card);return;}
   if(bundle.runtime.family==='t121'){
     const d=bundle.strategy.definition;
     card.append(el('p',`T121 · ${d.action}向 · ${d.horizon?d.horizon+' 场':'不限场数'}。按上根已收盘五分钟线判断；方向锁定后，每场最多一次。窗口到期保留档位，赢后回首档。`,'muted'));
   }
   const rules=el('div',undefined,'rules');Object.entries(bundle.strategy.definition).forEach(([k,v])=>kv(rules,labels[k]||k,k==='params'?v.join(' / '):k==='horizon'&&v===0?'不限场数':v===null?'无':typeof v==='boolean'?(v?'是':'否'):String(v)));card.append(rules);const details=el('details'),summary=el('summary','版本、哈希与完整原始包');details.append(summary);kv(details,'运行核心',`${bundle.runtime.family} / ${bundle.runtime.version}`);kv(details,'运行核心源码哈希',bundle.runtime.sourceHash);kv(details,'定义哈希',bundle.definitionHash);kv(details,'内容哈希',bundle.contentHash);kv(details,'原注册表指纹',bundle.provenance.registryFingerprint);kv(details,'行情依赖',bundle.requiredData.feeds.join(' / '));kv(details,'纸上执行参考',JSON.stringify(bundle.executionReference));const raw=el('pre',JSON.stringify(bundle,null,2));details.append(raw);card.append(details);list.append(card);});}
 function renderStrategy(active){
-  const p=$('#active-summary');p.replaceChildren();if(!active){empty(p,'尚未激活策略');return;}
-  const b=state.bundles.find(v=>v.contentHash===active.contentHash),a=active.account,c=state.capital;
-  p.append(el('h2',b.strategy.name),el('p',`${b.strategy.id} · ${b.sizing.mode==='martin11'?'11档倍投':'固定金额'}`,'muted'));
-  if(b.runtime.family==='t121')kv(p,'T121 跟随规则',`${b.strategy.definition.action}向 · ${b.strategy.definition.horizon?b.strategy.definition.horizon+' 场':'不限场数'} · 每场至多一次`);
-  kv(p,'当前资金档位',c.plan.failureStopped?'第11档失败，实例停止':`第 ${c.plan.currentLevel} 档 / ${c.plan.maxLevels} 档`);
-  kv(p,'订单金额口径',c.plan.amountMode==='principal'?'本金固定，所有档位手续费另计':'含费总预算');
-  if(c.plan.amountMode==='principal')kv(p,'下一笔本金 / 手续费预留',`${money(c.plan.nextPrincipal??c.plan.nextAmount)} / ${c.plan.amountsReady?money(c.plan.nextFeeReserve):'待核验'} U`);
-  kv(p,'下一笔含费总风险上限',`${money(c.plan.nextBudget)} U${c.plan.amountsReady?'':'（仅本金下界）'}`);kv(p,'剩余最坏需求（含下一单）',`${money(c.plan.remainingWorst)} U`);
-  kv(p,'当前快照可覆盖',coverageText(c));kv(p,'实例ID',short(active.id));kv(p,'配置哈希 / 风控版本',`${short(active.configHash)} / v${c.plan.version}`);
-  kv(p,'实际成交结果',`${a.wins} 胜 / ${a.losses} 负`);if(a.stopped)p.append(el('p',a.stopReason||'实例停止，原轮次保留','negative'));
-  if(active.executionRetry)kv(p,'明确零成交后等待重试',`第${active.executionRetry.attempt-1}次重试 · 到期 ${time(active.executionRetry.expiresUs)} · 金额与档位不变`);
-  kv(p,state.liveEnabled?'实盘策略判断':'观察策略判断（非真实订单）',active.reason||'等待共享核心判断');
+  const p=$('#active-summary'),extra=$('#strategy-detail');p.replaceChildren();extra.replaceChildren();
+  $('#strategy-more').hidden=!active;$('#entry-details').hidden=Boolean(state.license||!active);
+  if(!active){empty(p,'还没有运行中的策略。选择策略包后，先观察信号。');return;}
+  const b=currentBundle(),a=active.account,c=state.capital,plan=c.plan;
+  p.append(el('strong',b.strategy.name),el('span',b.sizing.mode==='martin11'?'11 档倍投':'固定金额','tag'));
+  kv(p,'当前档位',plan.failureStopped?'第 11 档失败，已停止':'第 '+plan.currentLevel+' / '+plan.maxLevels+' 档');
+  kv(p,'下一笔含费上限',plan.failureStopped?'已停止':plan.amountsReady?money(plan.nextBudget)+' U':'费用待核验 · 本金 '+money(plan.nextAmount)+' U');
+  kv(p,'本轮已实现损益',money(a.cyclePnl)+' U',Number(a.cyclePnl)<0?'negative':'');
+  kv(extra,'策略 ID',b.strategy.id);
+  if(!b.protected&&b.runtime.family==='t121')kv(extra,'T121 跟随规则',b.strategy.definition.action+'向 · 每场至多一次');
+  kv(extra,'金额口径',plan.amountMode==='principal'?'本金固定，手续费另计':'含费总预算');
+  if(plan.amountMode==='principal')kv(extra,'本金 / 手续费预留',money(plan.nextPrincipal??plan.nextAmount)+' / '+(plan.amountsReady?money(plan.nextFeeReserve):'待核验')+' U');
+  kv(extra,'剩余最坏需求（含下一单）',money(plan.remainingWorst)+' U');
+  kv(extra,'当前快照可覆盖',coverageText(c));kv(extra,'实例 ID',short(active.id));kv(extra,'配置哈希 / 风控版本',short(active.configHash)+' / v'+plan.version);
+  kv(extra,'已结算',a.wins+' 胜 / '+a.losses+' 负');
+  if(a.stopped)p.append(el('p',a.stopReason||'实例停止，原轮次保留','negative'));
+  if(active.executionRetry)kv(p,'等待重试','第 '+(active.executionRetry.attempt-1)+' 次 · '+time(active.executionRetry.expiresUs)+' 到期');
+  kv(extra,state.liveEnabled?'实盘判断':'观察判断',active.reason||'等待策略判断');
 }
 const accountStages={identity:'身份',connect:'连接检查',balance:'余额与授权',orders:'外部挂单',commit:'结果校验'};
 function elapsedText(us){
@@ -100,19 +107,35 @@ function renderReadiness(){
   $('#readiness-count').className=`badge ${r.blockingCount?'blocked':''}`;
   $('#readiness-explanation').textContent=r.blockingCount?'以下基础条件阻止开启或新增真实订单。':r.entryBlockingCount?(state.liveEnabled?'实盘已授权，等待入场条件。':'基础条件通过，可明确开启实盘。当前入场条件未通过，尚不能下单。'):'当前执行条件已通过。等待策略机会属于正常状态，不会立即下单。';
   const blockers=$('#readiness-blockers'),blockerDigest=JSON.stringify(r.blockers);
-  if(blockers.dataset.digest!==blockerDigest){blockers.replaceChildren();for(const c of r.blockers){const row=el('div',undefined,'readiness-issue'),head=el('div',undefined,'readiness-issue-head'),a=el('a',c.action,'readiness-action');a.href=`#${c.target}`;head.append(el('strong',c.label),el('span','未通过','warning'));row.append(head,el('p',c.message),a);blockers.append(row);}blockers.dataset.digest=blockerDigest;}
+  if(blockers.dataset.digest!==blockerDigest){blockers.replaceChildren();for(const c of r.blockers){const row=el('div',undefined,'readiness-issue'),head=el('div',undefined,'readiness-issue-head'),a=el('a',c.action,'readiness-action');a.href=`#${c.target}`;a.dataset.settingsTarget=['risk','capital','allocation'].includes(c.id)?'risk':['clock','public','fee','network','market','book_UP','book_DOWN','spot','data'].includes(c.id)?'network':'account';head.append(el('strong',c.label),el('span','未通过','warning'));row.append(head,el('p',c.message),a);blockers.append(row);}blockers.dataset.digest=blockerDigest;}
   const waits=$('#readiness-waits');waits.replaceChildren();for(const message of r.waits)waits.append(el('p',message,'muted'));
   const passed=$('#readiness-passed'),good=r.checks.filter(c=>c.passed),passedDigest=JSON.stringify(good);if(passed.dataset.digest!==passedDigest){passed.replaceChildren();for(const c of good)passed.append(el('li',`${c.label}：${c.message}`));passed.dataset.digest=passedDigest;}$('#passed-checks-title').textContent=`查看已通过的 ${good.length} 项检查`;
   const feedKeys=new Set(['public','market','clock','book_UP','book_DOWN','fee','spot','data','settlement']),feedChecks=r.checks.filter(c=>feedKeys.has(c.id)),feedBlocked=feedChecks.filter(c=>!c.passed);
   $('#feed-overall').textContent=feedBlocked.length?`行情待处理 ${feedBlocked.length} 项`:state.health?.polymarket_book?.status==='standby'?'本场盘口省流中':'行情输入已就绪';$('#feed-overall').className=`badge ${feedBlocked.length?'blocked':''}`;
   $('#open-live').textContent=state.liveEnabled?(r.blockingCount?'实盘暂时挂起':'实盘已开启'):r.canEnable?'开启实盘…':'查看实盘检查…';
   $('#live-confirm').disabled=!r.canEnable;
+  $('#check-count').textContent=$('#readiness-count').textContent;$('#feed-count').textContent=$('#feed-overall').textContent;
+  const stop=state.liveControl?.current;
+  $('#stop-count').textContent=!state.liveEnabled&&stop?.evidence==='recorded_transition'?stop.message:'';
+  const next=$('#next-action');next.hidden=true;
+  if(!state.liveEnabled&&!hold&&!clockStop){
+    const inactive=state.license&&!state.license.active&&!state.license.finishing;
+    if(inactive||!state.active){
+      $('#reason').textContent=inactive?(state.license.expires?'授权已到期':'先激活这台设备'):'选择一个策略开始观察';
+      $('#reason-detail').textContent=inactive?'激活后仍需手动开启实盘。旧订单与持仓继续核对。':'导入策略，核对账户与资金设置，再决定是否开启实盘。';
+      next.hidden=false;next.href=inactive?'#overview':'#strategy';next.textContent=inactive?'办理激活或续期 →':'前往策略管理 →';
+      next.onclick=inactive?()=>{$('#license-panel').open=true;$('#license-device').focus();}:null;
+    }else if(stop?.evidence==='recorded_transition'&&stop.code!=='user_pause'){
+      $('#reason').textContent='实盘已停止';$('#reason-detail').textContent=stop.message;
+    }
+  }
   renderEntryStatus();
   window.renderMotion?.(state);
   if($('#live-dialog').open)renderLiveReview();
 }
 function renderEntryStatus(){
   const view=state.entryStatus,summary=$('#entry-summary'),current=$('#entry-current'),updated=$('#entry-updated');
+  if(state.license&&state.active){current.textContent=state.instances.find(i=>i.id===state.active)?.reason||'等待策略信号';updated.textContent='';return;}
   if(!view){current.textContent='当前版本尚无逐项判断详情';summary.textContent='等待入场条件详情';return;}
   const last=view.lastDecision,mode=view.mode==='live'?'实盘':'观察（非真实订单）',counts=view.counts;
   current.textContent=last?`${last.fresh?'最近实际判断':'上次判断（已过期或模式已变）'}：${last.reason}`:view.message||'等待执行循环产生实际判断';
@@ -593,7 +616,7 @@ function renderTraffic(t){
   const rate=downloadSize(t.bytesPerSecond)+'/s';
   link.textContent=`今日下载 ${downloadSize(t.todayBytes)} · 近 ${t.seconds} 秒 ${rate} · 查看明细 ›`;
   $('#traffic-day').textContent=t.day+' 北京时间';
-  const uninterrupted=currentBundle()?.strategy.definition.gapReset===true;
+  const uninterrupted=currentBundle()?.continuousBooks===true||currentBundle()?.strategy.definition?.gapReset===true;
   $('#book-savings').hidden=$('#book-savings-help').hidden=uninterrupted;
   $('#book-savings').textContent=state.bookSavings?'关闭盘口省流':'开启盘口省流';
   const compression=t.bookCompression===true?'已启用压缩':t.bookCompression===false?'未协商到压缩':'待连接';
@@ -658,7 +681,7 @@ function renderConfig(){
   }
   const fixed=b?.sizing.mode==='fixed',once=state.executionPolicy?.firstSubmissionOnly===true;
   $('#config-context').textContent=b?b.strategy.id+' · '+(fixed?'固定金额':'11 档倍投'):'未激活策略 · 新实例默认配置';
-  $('#config-rules').textContent=once?'策略固定：价格低于 0.50，最后 60 秒不入场。每场最多尝试一次，零成交不重试、不升档。':
+  $('#config-rules').textContent=once?'每场最多尝试一次，零成交不重试、不升档。':
     b?'金额模式由导入包确定。可设置成交要求和硬限额。':'激活后按策略显示可用选项，才能预检和预填资金计划。';
   $('#config-base-label').textContent=fixed?'每笔金额 / U':'首档金额 / U';
   $('#config-probe').textContent=once?'直接检查当前档的完整深度。':b?'原始首个 1U 理论信号保持不变。':'';
@@ -728,7 +751,28 @@ function renderLiveControl(){
   p.append(el('p','断网导致校时挂起时，连续两次校时通过后还要复核行情、账户和风控。时间调整达到 1 秒、幅度无法核实、订单结果未知或进程重启时须手动开启。','muted'));
 }
 
-function render(){$('#app-version').textContent=state.version;const active=state.instances.find(i=>i.id===state.active);const held=state.liveEnabled&&Boolean(state.liveControl?.clockHold||state.readiness.blockingCount),stopped=!state.liveEnabled&&state.liveControl?.current?.evidence==='recorded_transition';
+function selectSettings(key){
+  document.querySelectorAll('[data-settings]').forEach(p=>p.hidden=p.dataset.settings!==key);
+  document.querySelectorAll('[data-tab]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.tab===key)));
+}
+document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>selectSettings(b.dataset.tab));
+document.addEventListener('click',e=>{
+  const a=e.target.closest('a[href="#settings"]');if(!a)return;
+  const network=['traffic-shortcut','network-shortcut'].includes(a.id);
+  selectSettings(network?'network':a.dataset.settingsTarget||'account');
+});
+function renderLicense(){
+  const l=state.license,p=$('#license-panel');if(!l)return;
+  if(p.hidden){p.hidden=false;p.open=l.expires==null;$('#license-device').value=l.device;
+    $('#bundle-file').accept='.enc,.strategy.enc';$('.import-panel p').textContent='仅支持签名加密的 .strategy.enc 文件（最大 256 KiB）。保留真实策略 ID 和指纹，便于对照。';}
+  const due=l.expires?new Date(l.expires*1000).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false})+' 北京时间':'';
+  const status=l.active?(l.expires?'有效至 '+due:'永久有效'):l.finishing?'已到期 · 仅限原轮次收尾':l.expires?'已到期 · 停止新单':'等待激活';
+  $('#license-summary').textContent='设备授权 · '+status+(l.reminder?' · '+l.days+' 天内到期':'')+'　激活 / 续期';
+  $('#finish-notice').hidden=l.consent;$('#finish-consent').required=!l.consent;
+}
+$('#license-copy').onclick=async()=>{try{await navigator.clipboard.writeText($('#license-device').value);notify('设备码已复制');}catch{$('#license-device').select();notify('请手动复制选中的设备码。');}};
+$('#license-form').onsubmit=async e=>{e.preventDefault();const field=$('#license-code'),msg=$('#license-result');try{await api('/api/license',{code:field.value});field.value='';msg.textContent='授权已更新，原账本与实盘开关保持不变。';await refresh();}catch(err){msg.textContent=err.message;}};
+function render(){renderLicense();$('#app-version').textContent=state.version;const active=state.instances.find(i=>i.id===state.active);const held=state.liveEnabled&&Boolean(state.liveControl?.clockHold||state.readiness.blockingCount),stopped=!state.liveEnabled&&state.liveControl?.current?.evidence==='recorded_transition';
   const mode=held?'实盘暂时挂起':state.liveEnabled?'实盘运行中':stopped?'实盘已停止':'观察模式';
   $('#mode').textContent=mode;$('#mode').dataset.phase=held?'hold':state.liveEnabled?'running':stopped?'stopped':'observe';$('#mode').classList.toggle('live',state.liveEnabled&&!held);$('#hero-label').textContent=mode;$('#balance').textContent=state.capital?.projection.platformAvailable==null?'—':`${money(state.capital.projection.platformAvailable)} U`;$('#wallet-age').textContent=walletValid()?`核对于 ${time(state.wallet.atUs)}`:accountSummary();$('#reserved').textContent=`${money(state.reserve)} U`;$('#exposure').textContent=`${money(state.exposure)} U`;$('#pnl').textContent=`${money(state.pnl)} U`;$('#pnl').className=Number(state.pnl)<0?'negative':Number(state.pnl)>0?'positive':'';$('#clock').textContent=time(state.atUs);$('#last-update').textContent=`状态更新 ${time(state.atUs)}`;$('#core-short').textContent=state.core.ready?'共享核心已连接':'共享核心未就绪';$('#open-live').disabled=state.liveEnabled||Boolean(state.network?.restartRequired||state.network?.applying);renderStrategy(active);renderLiveControl();renderReadiness();renderFeed();renderExecution();renderMarket();renderOrders();renderInstances();renderSettings();renderNetwork();renderCapital($('#capital-plan'),state.capital,'已保存资金计划');renderAccounting();const libraryDigest=state.bundles.map(b=>b.contentHash).join(',');if($('#bundle-list').dataset.digest!==libraryDigest){renderBundles();$('#bundle-list').dataset.digest=libraryDigest;}}
 
@@ -762,7 +806,7 @@ function renderAccounting(){
 }
 
 async function refresh(){if(refreshBusy)return;refreshBusy=true;try{state=await api('/api/state');csrf=state.csrf;lastStateReceivedAt=performance.now();stateStale=false;$('#connection-error').hidden=true;render();if(!eventsLoaded)await loadEvents();}catch(e){markStateStale();}finally{refreshBusy=false;}}
-$('#bundle-file').addEventListener('change',async e=>{const file=e.target.files[0];if(!file)return;if(file.size>262144){notify('文件超过256KiB上限。',true);e.target.value='';return;}try{const text=await file.text();const r=await fetch('/api/import',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:text});const value=await r.json();if(!r.ok)throw Error(value.error);notify('策略包校验通过。完整规则已列出，请选择激活。');await refresh();await loadEvents();}catch(err){notify(err.message,true);}e.target.value='';});
+$('#bundle-file').addEventListener('change',async e=>{const file=e.target.files[0];if(!file)return;if(file.size>262144){notify('文件超过256KiB上限。',true);e.target.value='';return;}try{const text=await file.text();const r=await fetch('/api/import',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:text});const value=await r.json();if(!r.ok)throw Error(value.error);notify('策略包校验通过，请选择激活。');await refresh();await loadEvents();}catch(err){notify(err.message,true);}e.target.value='';});
 $('#pause').addEventListener('click',()=>action('/api/live/pause',{},'新增真实下单已暂停；已有订单和持仓继续核对。'));
 $('#sync-wallet').addEventListener('click',()=>action('/api/wallet/sync',{},'已安排只读余额核对，请查看审计事件及账户状态。'));
 $('#sync-orders').addEventListener('click',async()=>{if(!state)return;for(const o of state.orders.filter(o=>openStates.has(o.status)))await action('/api/orders/reconcile',{orderId:o.id},'已提交核对；请查看各笔订单的核对进度。');});
@@ -907,9 +951,9 @@ $('#credential-form').addEventListener('submit',async e=>{
 });
 $('#clear-credentials').addEventListener('click',async()=>{if(await action('/api/credentials',{clear:true},'本次进程的凭据已清除。')){discardDraft();$('#credential-result').textContent='本次凭据已清除。';}});
 $('#bind-form').addEventListener('submit',async e=>{e.preventDefault();await action('/api/orders/reconcile',Object.fromEntries(new FormData(e.target)),'已核对并提交关联。');});
-$('#open-live').addEventListener('click',()=>{if(!state||stateStale)return;renderLiveReview();$('#live-form').reset();$('#live-error').textContent='';$('#live-dialog').showModal();});
+$('#open-live').addEventListener('click',()=>{if(!state||stateStale)return;if(!state.readiness?.canEnable){const panel=$('#inspect-checks');panel.open=true;panel.scrollIntoView({block:'start'});return;}renderLiveReview();$('#live-form').reset();$('#live-error').textContent='';$('#live-dialog').showModal();});
 $('#close-live').addEventListener('click',()=>$('#live-dialog').close());
-$('#live-form').addEventListener('submit',async e=>{e.preventDefault();try{if(stateStale||!state?.readiness?.canEnable)throw Error('当前状态未通过实盘检查，请核对最新阻断原因。');await api('/api/live/enable',Object.fromEntries(new FormData(e.target)));$('#live-dialog').close();notify('真实交易已明确开启。');await refresh();await loadEvents();}catch(err){$('#live-error').textContent=err.message;}});
+$('#live-form').addEventListener('submit',async e=>{e.preventDefault();try{if(stateStale||!state?.readiness?.canEnable)throw Error('当前状态未通过实盘检查，请核对最新阻断原因。');await api('/api/live/enable',{...Object.fromEntries(new FormData(e.target)),consent:$('#finish-consent').checked});$('#live-dialog').close();notify('真实交易已明确开启。');await refresh();await loadEvents();}catch(err){$('#live-error').textContent=err.message;}});
 refresh();setInterval(refresh,2000);setInterval(()=>{if(!document.hidden&&!eventLoading&&!eventPaged&&!$('#events details[open]'))loadEvents();},15000);
 
 async function exportDiagnostics(){

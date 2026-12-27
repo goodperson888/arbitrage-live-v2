@@ -4,6 +4,7 @@ from .clock_recovery import MAX_STEP_US
 
 VERSION = 2
 MESSAGES = {
+    'license_expired': '授权到期，已停止新增交易；旧单核对和持仓结算继续。续期后请手动开启',
     "user_pause": "用户暂停实盘，已有订单和持仓继续核对",
     "public_reconnect": "用户重连公共行情，程序回到观察模式",
     "network_saved": "代理配置已保存；程序回到观察模式",

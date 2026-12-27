@@ -22,7 +22,7 @@ def group(key, label, checks):
                 counts={s: sum(c["status"] == s for c in checks) for s in ("passed", "unmet", "waiting")})
 
 
-def build(core, state, inst, snap, now, ready, *, live_enabled, session):
+def build(core, state, inst, snap, now, ready, *, live_enabled, session, protected=False):
     baseline = [item(c["id"], c["label"], "passed" if c["passed"] else "unmet", c["message"])
                 for c in ready["checks"] if not c.get("entryOnly")]
     result = dict(version=VERSION, atUs=now, mode="live" if live_enabled else "observe", side=None,
@@ -30,6 +30,9 @@ def build(core, state, inst, snap, now, ready, *, live_enabled, session):
                   lastDecision=None, available=False)
     if not inst:
         result["message"] = "尚未激活策略，等待导入并激活"
+        return result
+    if protected:
+        result['message'] = '策略规则已加密，请核对当前状态与订单记录'
         return result
     last = inst.get("lastDecision")
     if last:

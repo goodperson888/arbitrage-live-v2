@@ -69,6 +69,7 @@ class Store:
 
     def __init__(self, directory: Path):
         self.clock = now_us
+        self.bundle_codec = None
         self.directory = Path(directory).resolve()
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.lock = threading.RLock()
@@ -154,6 +155,8 @@ class Store:
         return json.loads(zlib.decompress(body[1:]) if isinstance(body, bytes) and body[:1] == b"Z" else body)
 
     def _write_entity(self, kind, key, value):
+        if kind == "bundles" and self.bundle_codec:
+            value = self.bundle_codec.seal(value)
         at = value.get("updatedUs", value.get("createdUs", value.get("resolvedUs", 0)))
         owner = value.get("orderId", value.get("instanceId", ""))
         self.db.execute(
@@ -189,6 +192,9 @@ class Store:
                 value = json.loads(raw)
             else:
                 value = json.loads(body)
+                raw = canonical(value) if _original is not None else None
+            if kind == "bundles" and self.bundle_codec:
+                value = self.bundle_codec.restore(value, key, self.bundle_core)
                 raw = canonical(value) if _original is not None else None
             if _original is not None:
                 _original[kind][key] = raw

@@ -29,7 +29,10 @@ class PortableCore:
             Path(__file__).parent.parent / "arb_research/portable_strategy",
             root.parent / "arbitrage-research/src/arb_research/portable_strategy",
         ]
-        if requested:
+        from .edition import PUBLIC_KEYS
+        if PUBLIC_KEYS is not None:
+            candidates = [Path(__file__).parent.parent / 'arb_research/portable_strategy']
+        elif requested:
             candidates = [requested]
         self.directory = next((Path(p).resolve() for p in candidates if p and Path(p).is_dir()), None)
         self.error = None

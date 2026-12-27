@@ -180,6 +180,16 @@ def main(argv=None):
         return
     if args.allow_live and not args.network:
         parser.error("--allow-live requires --network")
+    from .edition import PUBLIC_KEYS
+    license = None
+    if PUBLIC_KEYS is not None:
+        from .device_vault import WindowsVault
+        from .entitlement import License
+        if args.core_dir:
+            parser.error('客户版使用随包核心')
+        vault = WindowsVault(PUBLIC_KEYS)
+        license = License(PUBLIC_KEYS, vault)
+        args.data_dir = vault.home / 'ledger'
     store = Store(args.data_dir)
     try:
         network_profile, network_source = startup(store, cli_proxy=args.proxy, direct=args.no_proxy, environ=os.environ)
@@ -190,7 +200,7 @@ def main(argv=None):
     core = PortableCore(args.core_dir)
     feed = Feed(core, store, proxy=args.proxy)
     transport = VenueTransport(proxy=args.proxy, clock=feed.now_us, traffic=feed.traffic)
-    engine = Engine(store, core, feed, transport=transport, allow_live=args.allow_live)
+    engine = Engine(store, core, feed, transport=transport, allow_live=args.allow_live, license=license)
     engine.network_settings = NetworkSettings(store, network_profile, network_source, args.network)
     server = make_server(engine, port=args.port)
     worker = Worker(engine, feed, network=args.network)

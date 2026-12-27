@@ -46,23 +46,23 @@ Edge 诊断下载 3,971 字节，与页面预览一致。固定链接返回的�
 
 2026-12-09当前正式版 **v0.2.6** 已发布，增加应用内部自动时间补偿，正常无需反复手动同步Windows；保留500ms补偿后误差、盘口新鲜度和交易门控。Windows EXE自检与Edge实际诊断下载通过，固定ZIP及匿名latest下载已核对。见[本次验收与校验值](automatic-clock-acceptance-2026-12-09.md)。
 
-## 在 GitHub 打包和下载
+## 在 GitHub 手动构建客户版（0.3.0 起）
 
 1. 打开仓库的 **Actions**，选择 **Build Windows (manual)**。
-2. 点击 **Run workflow**，选择需要构建的分支，再点击绿色 **Run workflow**。
+2. 点击 **Run workflow**，选择需要构建的分支，在 customer_public 仅粘贴管理员复制的 AV2Public1 构建公钥 JSON，禁止填写任何私钥。再点击绿色 **Run workflow**。
 3. 等待该次运行成功。流水线会安装锁定依赖、运行离线测试和 Ruff，再构建 Windows x64 应用，并对生成的 EXE 做离线自检。
-4. 在该次运行页面底部 **Artifacts** 下载 **ArbitrageLiveV2-Windows-x64**。产物保存30天，过期后可再次手动构建。
+4. 在该次运行页面底部 **Artifacts** 下载 **ArbitrageLiveV2-Customer-Windows-x64**。产物保存30天，过期后可再次手动构建。
 
 Actions 下载文件是外层归档，解压后得到：
 
-- `arbitrage-live-v2-windows-x64.zip`：Windows 应用发行包。
-- `arbitrage-live-v2-windows-x64.zip.sha256`：发行包 SHA-256。
+- `arbitrage-live-v2-customer-windows-x64.zip`：Windows 应用发行包。
+- `arbitrage-live-v2-customer-windows-x64.zip.sha256`：发行包 SHA-256。
 
 在 PowerShell 中可核对发行包：
 
 ```powershell
-Get-FileHash .\arbitrage-live-v2-windows-x64.zip -Algorithm SHA256
-Get-Content .\arbitrage-live-v2-windows-x64.zip.sha256
+Get-FileHash .\arbitrage-live-v2-customer-windows-x64.zip -Algorithm SHA256
+Get-Content .\arbitrage-live-v2-customer-windows-x64.zip.sha256
 ```
 
 ## 在 Windows 运行
@@ -76,7 +76,9 @@ Get-Content .\arbitrage-live-v2-windows-x64.zip.sha256
 关闭时在该应用控制台按 **Ctrl+C**，等待退出。运行数据保存在所选 V2 数据目录；请继续使用独立目录。凭据在本地页面填写，当前进程中保存，重启后需重新填写。
 
 
-## 固定下载与覆盖升级（0.2.2起）
+客户包使用独立的 %LOCALAPPDATA%\ArbitrageLiveV2Customer 目录。详见[设备授权与升级](customer-edition.md)。
+
+## 历史内部包与覆盖升级（不用于客户分发）
 
 - Windows包名固定为 `arbitrage-live-v2-windows-x64.zip`，内部目录固定为 `ArbitrageLiveV2/`。源码包固定为 `arbitrage-live-v2-source.zip`。
 - [最新版Windows包（固定下载链接）](https://github.com/goodperson888/arbitrage-live-v2/releases/latest/download/arbitrage-live-v2-windows-x64.zip)。每次正式发布会更新这个入口；旧版本仍保留各自的Release标签、manifest版本与校验值。
@@ -92,7 +94,7 @@ Get-Content .\arbitrage-live-v2-windows-x64.zip.sha256
 
 构建与自检不连接真实账户、不发送订单。打包成功只代表 Windows 发行包通过软件检查；真实账户联通、费用账单和撮合仍需另行验收。应用默认观察模式，实盘入口仍受进程配置、页面明确确认与风控检查约束。
 
-## 本地 Windows 手动构建
+## 本地 Windows 手动构建内部版（不公开上传）
 
 在仓库根目录安装 Python 3.12 x64 后执行：
 

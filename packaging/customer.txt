@@ -1,0 +1,6 @@
+实盘 V2 · 客户版
+解压后先运行 Start-Offline.cmd，复制设备码给提供方，粘贴返回的激活码。仅导入 .strategy.enc。
+关闭旧进程再运行 Start-Observe.cmd 联网观察；Start-Live.cmd 只开放入口，需手动核对并明确开启。
+账本和授权在 %LOCALAPPDATA%\ArbitrageLiveV2Customer，升级时保留该目录并使用原 Windows 用户。
+到期后不再开新轮次或手动试单。已开始的真实 11 档轮次可能继续交易，收尾无时间上限，可能继续亏损。
+可随时暂停；未决订单、持仓仍需核对和结算。重启后保持观察，续期不改变档位。不要向他人发送钱包密钥或账本。

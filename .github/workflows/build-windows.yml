@@ -4,6 +4,11 @@ run-name: Windows x64 · ${{ github.ref_name }}
 # Packaging runs only when a person chooses Run workflow. Pushes and tags do not build.
 on:
   workflow_dispatch:
+    inputs:
+      customer_public:
+        description: '客户版：粘贴签发工具「复制构建公钥」的 JSON，禁止填入任何私钥'
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -49,15 +54,17 @@ jobs:
         run: ruff check --config pyproject.toml src tests scripts launch.py
 
       - name: Build and verify Windows application
-        run: python scripts/build_windows.py
+        env:
+          AV2_BUILD_PUBLIC: ${{ inputs.customer_public }}
+        run: python scripts/build_windows.py --customer
 
       - name: Upload Windows zip and checksum
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ArbitrageLiveV2-Windows-x64
+          name: ArbitrageLiveV2-Customer-Windows-x64
           path: |
-            dist/arbitrage-live-v2-windows-x64.zip
-            dist/arbitrage-live-v2-windows-x64.zip.sha256
+            dist/arbitrage-live-v2-customer-windows-x64.zip
+            dist/arbitrage-live-v2-customer-windows-x64.zip.sha256
           if-no-files-found: error
           compression-level: 0
           retention-days: 30

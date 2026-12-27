@@ -59,7 +59,7 @@ def archive_release(folder, output):
     return checksum
 
 
-def smoke_test(executable, descriptor, runtimes):
+def smoke_test(executable, descriptor, runtimes, *, customer=False):
     # No account material is passed to the build check, even on a developer machine.
     environ = {k: v for k, v in os.environ.items() if not k.startswith("ARB_V2_")}
     environ["PYTHONUTF8"] = "1"
@@ -99,6 +99,8 @@ def smoke_test(executable, descriptor, runtimes):
     if health.get("publicRecoveryPolicyVersion") != RECOVERY_VERSION:
         raise RuntimeError("Frozen distribution is missing public connection recovery")
     with tempfile.TemporaryDirectory(prefix="arb-v2-exe-smoke-") as temp:
+        if customer:
+            environ['LOCALAPPDATA'] = temp
         for attempt in range(2):
             process = subprocess.Popen(
                 [str(executable), "--port", "0", "--data-dir", temp],
@@ -157,6 +159,8 @@ def smoke_test(executable, descriptor, runtimes):
                     or state["liveControl"]["version"] != LIVE_CONTROL_VERSION
                 ):
                     raise RuntimeError("Frozen app is not in the expected empty offline state")
+                if bool(state.get('license')) != customer or (customer and state['license']['active']):
+                    raise RuntimeError('Frozen package has incorrect edition or authorization')
                 network = state["network"]
                 if network["publicEnabled"] or network["restartRequired"]:
                     raise RuntimeError("Unexpected frozen network mode")
@@ -283,7 +287,7 @@ def smoke_sdk_overlay(app):
     return dict(sdkMetadataPolicyVersion=1, sdkOverlayUpgrade=True, sdkMixedFilesRejected=True)
 
 
-def build():
+def build(*, customer_public=None):
     if os.name != "nt" or struct.calcsize("P") != 8 or platform.machine().lower() not in {"amd64", "x86_64"}:
         raise RuntimeError("Build this distribution on Windows x64 (use the manual GitHub workflow)")
     core = PortableCore()
@@ -294,6 +298,12 @@ def build():
     output_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="stage-", dir=build_dir) as temp:
         stage = Path(temp)
+        source = ROOT / 'src'
+        launch = ROOT / 'launch.py'
+        if customer_public is not None:
+            from customer_build import stage_customer
+            source = stage_customer(stage, core, customer_public)
+            launch = stage / 'launch.py'
         command = [
             sys.executable,
             "-m",
@@ -311,7 +321,7 @@ def build():
             "--specpath",
             str(stage / "spec"),
             "--paths",
-            str(ROOT / "src"),
+            str(source),
             "--collect-all",
             "polymarket",
             "--collect-submodules",
@@ -324,19 +334,29 @@ def build():
             "polymarket-client",
             "--add-data",
             str(ROOT / "src/arbitrage_live_v2/static") + os.pathsep + "arbitrage_live_v2/static",
-            "--add-data",
-            str(core.directory) + os.pathsep + "arb_research/portable_strategy",
-            str(ROOT / "launch.py"),
         ]
-        subprocess.run(command, cwd=ROOT, check=True, timeout=900)
+        if customer_public is not None:
+            command.extend(['--collect-submodules','arb_research.portable_strategy',
+                            '--collect-submodules','cryptography','--hidden-import','statistics',
+                            '--hidden-import','winreg','--hidden-import','ctypes'])
+        else:
+            command.extend(['--add-data',str(core.directory)+os.pathsep+'arb_research/portable_strategy'])
+        command.append(str(launch))
+        subprocess.run(command, cwd=source.parent, check=True, timeout=900,
+                       env=dict(os.environ,PYTHONPATH=str(source)))
         app = stage / "dist/ArbitrageLiveV2"
         for path in (ROOT / "packaging/windows").glob("*.cmd"):
             shutil.copyfile(path, app / path.name)
-        for name in ("README.md", "requirements-live.lock", "core-snapshot.json"):
-            shutil.copyfile(ROOT / name, app / name)
-        shutil.copytree(ROOT / "docs", app / "docs")
+        if customer_public is None:
+            for name in ("README.md", "requirements-live.lock", "core-snapshot.json"):
+                shutil.copyfile(ROOT / name, app / name)
+            shutil.copytree(ROOT / "docs", app / "docs")
+        else:
+            if any(p.suffix in ('.py','.pyc','.c') for p in app.rglob('*') if 'portable_strategy' in p.parts):
+                raise RuntimeError('Customer package includes uncompiled strategy sources')
+            shutil.copyfile(ROOT/'packaging/customer.txt',app/'使用说明.txt')
         manifest = dict(
-            application="arbitrage-live-v2",
+            application="arbitrage-live-v2", edition='customer' if customer_public is not None else 'internal',
             version=version,
             platform="windows-x64",
             commit=os.environ.get("GITHUB_SHA"),
@@ -350,15 +370,23 @@ def build():
             },
         )
         (app / "manifest.json").write_bytes(canonical(manifest))
-        verification = smoke_test(app / "ArbitrageLiveV2.exe", core.descriptor, core.descriptors)
+        verification = smoke_test(app / "ArbitrageLiveV2.exe", core.descriptor, core.descriptors,
+                                  customer=customer_public is not None)
         verification.update(smoke_sdk_overlay(app))
         core.require()
         manifest["verification"] = verification
         (app / "manifest.json").write_bytes(canonical(manifest))
-        output = output_dir / WINDOWS_ARCHIVE_NAME
+        output = output_dir / (WINDOWS_ARCHIVE_NAME if customer_public is None else
+                               'arbitrage-live-v2-customer-windows-x64.zip')
+        if customer_public is not None:
+            app = app.rename(app.with_name('ArbitrageLiveV2Customer'))
         checksum = archive_release(app, output)
     return dict(output=str(output), sha256=checksum, runtime=core.descriptor, verification=verification)
 
 
 if __name__ == "__main__":
-    print(json.dumps(build(), sort_keys=True))
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--customer',action='store_true',help='Use AV2_BUILD_PUBLIC verification keys only')
+    args = parser.parse_args()
+    print(json.dumps(build(customer_public=os.environ['AV2_BUILD_PUBLIC'] if args.customer else None), sort_keys=True))

@@ -13,3 +13,9 @@ output/
 secrets.json
 
 .playwright-cli/
+private-tools/
+*.strategy.enc
+paper-issuer.json
+issuer-*.json
+*.activation
+customer-public.json

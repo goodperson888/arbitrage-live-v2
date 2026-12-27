@@ -151,11 +151,13 @@ def make_server(engine, *, host="127.0.0.1", port=8782):
                 if len(raw) != size:
                     raise Rejected("请求体不完整")
                 path = urlparse(self.path).path
-                data = strict_json(raw)
+                data = {} if path == '/api/import' and raw.startswith(b'AV2E1.') else strict_json(raw)
                 if not isinstance(data, dict):
                     raise Rejected("请求必须是JSON对象")
                 if path == "/api/import":
                     result = engine.import_bundle(raw)
+                elif path == '/api/license':
+                    result = engine.install_license(data.get('code'))
                 elif path == "/api/comparison/export":
                     from .client_comparison import report
 
@@ -223,7 +225,7 @@ def make_server(engine, *, host="127.0.0.1", port=8782):
                     else:
                         result = engine.save_network(value)
                 elif path == "/api/live/enable":
-                    engine.enable(data.get("confirmation"))
+                    engine.enable(data.get('confirmation'), consent=data.get('consent') is True)
                     result = dict(enabled=True)
                 elif path == "/api/live/pause":
                     engine.pause()
@@ -232,6 +234,8 @@ def make_server(engine, *, host="127.0.0.1", port=8782):
                     engine.enqueue("wallet")
                     result = dict(queued=True)
                 elif path in ('/api/orders/test-depth', '/api/orders/test-preview', '/api/orders/test-submit'):
+                    if engine.license:
+                        engine.license.require(engine.clock())
                     from . import manual_test
                     handler = {'test-depth': manual_test.depth, 'test-preview': manual_test.preview,
                                'test-submit': manual_test.submit}[path.rsplit('/', 1)[1]]

@@ -83,7 +83,9 @@ def finish_chain(account, reason):
 
 
 class Engine:
-    def __init__(self, store, core, feed, *, transport=None, allow_live=False, clock=None):
+    def __init__(self, store, core, feed, *, transport=None, allow_live=False, clock=None, license=None):
+        self.license = license
+        store.bundle_codec, store.bundle_core = license, core
         self.store, self.core, self.feed = store, core, feed
         self.transport = transport or DisabledTransport()
         self.allow_live, self.clock = allow_live, clock or getattr(feed, "now_us", now_us)
@@ -158,9 +160,27 @@ class Engine:
             raise Rejected("请先导入并激活策略")
         return state["instances"][state["active"]]
 
+    def install_license(self, code):
+        if not self.license:
+            raise Rejected('内部版无需激活码')
+        with self.lock, self.store.transaction() as state:
+            self.license.install(code, self.clock())
+            self.store.event('LICENSE_INSTALLED', expires=self.license.until)
+            return self.license.view(state, state['instances'].get(state['active']), self.clock())
+
     def import_bundle(self, raw):
-        bundle = self.core.validate(raw)
-        with self.store.transaction() as state:
+        if self.license or raw.startswith(b'AV2E1.'):
+            from .entitlement import internal_package, summary
+        with self.lock, self.store.transaction() as state:
+            if self.license:
+                self.license.require(self.clock())
+                if not raw.startswith(b'AV2E1.'):
+                    raise Rejected('客户版仅支持签名加密的 .strategy.enc 文件')
+                bundle = self.license.unpack_bundle(raw.decode('ascii', 'replace').strip(), self.core)
+            else:
+                if raw.startswith(b'AV2E1.'):
+                    raw = internal_package(raw.decode('ascii', 'replace').strip())
+                bundle = self.core.validate(raw)
             key = bundle["contentHash"]
             if key not in state["bundles"]:
                 state["bundles"][key] = bundle
@@ -171,10 +191,12 @@ class Engine:
                     strategyId=bundle["strategy"]["id"],
                     runtime=bundle["runtime"],
                 )
-        return bundle
+        return summary(bundle) if self.license else bundle
 
     def activate(self, content_hash, *, new_instance=False, instance_id=None):
         with self.lock, self.store.transaction() as state:
+            if self.license:
+                self.license.require(self.clock())
             if content_hash not in state["bundles"]:
                 raise Rejected("找不到已验证的策略包")
             bundle = self.core.validate(canonical(state["bundles"][content_hash]))
@@ -268,6 +290,8 @@ class Engine:
                 p["status"] == "OPEN" for p in state["positions"].values()
             ):
                 raise Rejected("存在未决订单或未结算持仓，不能更改其运行金额")
+            if self.license:
+                self.license.require(self.clock())
             changes = self._checked_changes(state, changes)
             old = self._active(state)["config"] if state["active"] else state["config"]
             new = capital.normalize_config(old, changes)
@@ -312,6 +336,8 @@ class Engine:
             return
         if account is inst["account"]:
             accounting.close_cycle(state, inst, account, reason, now)
+            if self.license and inst['id'] == state['active'] and not self.license.valid(now):
+                self._disable_live('license_expired', at_us=now)
         else:
             account.update(cycleId=uuid4().hex, cycleInvested="0", cycleFees="0")
         finish_chain(account, reason)
@@ -499,6 +525,10 @@ class Engine:
             raise Rejected("账户任务正在进行，请稍后修改凭据")
         if not hasattr(type(self.transport), "configure_credentials"):
             raise Rejected("当前执行通道不支持本地凭据配置")
+        if self.license and not self.license.valid(self.clock()):
+            inst = state['instances'].get(state['active'])
+            if self.license.finishing(state, inst) and state['licensedCycle'].get('owner') != getattr(identity, 'owner', None):
+                raise Rejected('到期收尾仅允许恢复原交易账户')
         return recovery.require_same_account(state, identity)
 
     def _credentials_changed(self, state, event, identity=None):
@@ -534,7 +564,7 @@ class Engine:
             self.account_setup.status = dict(status="idle", message="本地凭据已更新；可单独核对余额或生成／恢复交易API")
             return self.transport.credential_status()
 
-    def enable(self, confirmation):
+    def enable(self, confirmation, *, consent=False):
         if confirmation != "开启真实交易":
             raise Rejected("请完整输入“开启真实交易”")
         if not self.allow_live:
@@ -558,6 +588,11 @@ class Engine:
             if self._clock_generation is None:
                 self._clock_generation = snap['feed']['timeSync'].get('generation') or None
             self.manual_ticket = None
+            if self.license and not state.get('finishConsentV1'):
+                if consent is not True:
+                    raise Rejected('请先确认到期后仅限原轮次继续真实交易，收尾无时间上限')
+                state['finishConsentV1'] = True
+                self.store.event('LICENSE_FINISH_CONSENT', version=1, instanceId=inst['id'])
             self.live_enabled = True
             self.store.event(
                 "LIVE_ENABLED", instanceId=inst["id"], configHash=inst["configHash"], session=self.session
@@ -616,6 +651,10 @@ class Engine:
             data=data_status, preview=preview,
         )
         checks = readiness.checks(state, inst, snap, now, budget=risk_budget, context=context, order_id=order_id)
+        if self.license and not self.license.allowed(state, inst, now, manual_cap is not None):
+            checks.insert(0, dict(id='license', label='设备授权', passed=False,
+                                  message='授权未生效、已到期或不属于原收尾轮次与账户',
+                                  action='请核对设备授权、原账户及续期状态', target='strategy'))
         if wait := self._post_only_wait(state, now):
             checks.insert(0, dict(id='post_only', label='平台暂限挂单', passed=False, entryOnly=True,
                                   message=wait, action='等待限制结束，不补发旧单', target='orders'))
@@ -754,6 +793,9 @@ class Engine:
         self._last_grid = now // 1000000
         self.scheduling.add('decision', now % 1_000_000)
         self._tick(snapshot, now)
+        if self.license:
+            with self.lock:
+                self.license.checkpoint(now)
         return True
 
     def _tick(self, snapshot, now):
@@ -761,6 +803,12 @@ class Engine:
         dispatch = []
         with self.lock, self.store.transaction() as state:
             self._settle(state, snap.get("labels", {}), now)
+            if self.license:
+                active = state['instances'].get(state['active'])
+                if (self.live_enabled and not self.license.allowed(state, active, now)
+                        and not self.license.awaiting_first_fill(state, active)):
+                    self._disable_live('license_expired', at_us=now)
+                    self._cancel_retries(state, '授权到期，取消尚未发送的新轮次')
             sync = snap['feed'].get('timeSync', {})
             generation = sync.get('generation', 0)
             if generation and generation != self._clock_generation:
@@ -1377,6 +1425,11 @@ class Engine:
                     self.transport.discard(key)
                 return
             issues, quote = self._send_review(state, order, snap, now, final=True)
+            if self.license and not issues:
+                current = state['instances'][order['instanceId']]
+                if (not self.license.allowed(state, current, self.clock(), bool(order.get('manualTest')))
+                        or (not order.get('manualTest') and current['account']['cycleId'] != order['cycleId'])):
+                    issues.append('设备授权已到期或原轮次已结束，取消发送')
             if issues:
                 self._reject_send(state, order, "SEND_GATE_REJECTED", issues, snap, now)
                 if hasattr(type(self.transport), "discard"):
@@ -1399,6 +1452,8 @@ class Engine:
                 order["comparisonEvidence"].update(
                     submittedUs=now, submissionSnapshot=snapshot_evidence(snap, now, quote=quote),
                     submittedTimeKind="local_durable_dispatch_boundary_not_exchange_receipt")
+            if self.license:
+                self.license.bind(state, state['instances'][order['instanceId']], order, now)
             self.store.event("ORDER_SUBMITTING", orderId=key, prepared=prepared,
                              metadataReview=order.get('metadataReview'),
                              executionPolicy=order["executionPolicy"], liquidity=order["sendLiquidity"],
@@ -1958,6 +2013,9 @@ class Engine:
                                                evidence, view, events, suspended, retry)
                 if probe_result is not None:
                     trace['probeQuotePassed'] = probe_result
+                if self.license:
+                    for field in ('askMin', 'strategyCap', 'score'):
+                        trace.pop(field, None)
                 evidence['decisionTrace'] = trace
             except Exception as exc:
                 runtime_errors.capture(self.store, 'diagnostics', exc)
@@ -1977,6 +2035,9 @@ class Engine:
                 evidence['networkEvidence'] = incident.capture(snap, now, inst['config'])
             except Exception as exc:
                 runtime_errors.capture(self.store, 'diagnostics', exc)
+        if self.license:
+            evidence.pop('metrics', None)
+            evidence.pop('strategyChecks', None)
         self.store.event("ENTRY_CHECK", at_us=now, instanceId=inst["id"],
                          configHash=inst.get("configHash"), **evidence, **repeat)
         return trace
@@ -2006,7 +2067,10 @@ class Engine:
             order["legacyReview"] = recovery.legacy_candidate(state, order)
             order.pop('rejectionReference', None)
         credentials = self.transport.credential_status() if hasattr(type(self.transport), "credential_status") else {}
+        if self.license:
+            from .entitlement import summary
         return dict(
+            license=self.license.view(state, inst, now) if self.license else None,
             version=__version__,
             network=self.network_settings.snapshot() if self.network_settings else None,
             traffic=self.feed.traffic.snapshot() if getattr(self.feed, 'traffic', None) else None,
@@ -2019,7 +2083,7 @@ class Engine:
             transport="official" if self.transport.real else "disabled",
             core=self.core.status,
             active=state["active"],
-            bundles=list(state["bundles"].values()),
+            bundles=[summary(b) if self.license else b for b in state['bundles'].values()],
             instances=list(state["instances"].values()),
             orders=list(state["orders"].values()),
             positions=list(state["positions"].values()),
@@ -2038,7 +2102,8 @@ class Engine:
                          self.motion.key[:2] == (state['active'], (snap.get('market') or {}).get('marketId'))
                          and 0 <= now-self.motion.current['atUs'] <= 2_000_000 else None),
             entryStatus=entry_status.build(self.core, state, inst, snap, now, status,
-                                           live_enabled=self.live_enabled, session=self.session),
+                                           live_enabled=self.live_enabled, session=self.session,
+                                           protected=bool(self.license)),
             market=snap["market"],
             books=snap["books"],
             fee=snap.get("fee"),
