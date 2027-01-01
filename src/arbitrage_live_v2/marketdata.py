@@ -21,7 +21,7 @@ from .network import BLOCKED, connection_error, route_url, websocket_tls
 from .feed_health import connectivity, failure_info
 from .feed_recovery import CHECK_SECONDS, NETWORK_FAILURES, PublicRecovery, VERSION as RECOVERY_VERSION, public_view
 from .pricing import fresh, parse_fee
-from .time_sync import evaluate, sample
+from .time_sync import evaluate, sample, transient_delay
 from .traffic import Traffic
 from .stream_health import StreamHealth, StreamRetry
 
@@ -612,10 +612,24 @@ class Feed:
         lag = max(0, (started - self._clock_due_ns) // 1000) if self._clock_due_ns else 0
         client = self.clock_http or self.http
         self._phase("clock_sync", "clock_request")
-        samples = await asyncio.gather(
-            sample(client, "binance", BINANCE + "/api/v3/time", wall=self.time_basis.wall, monotonic_ns=self.time_basis.monotonic_ns),
-            sample(client, "clob", CLOB + "/time", wall=self.time_basis.wall, monotonic_ns=self.time_basis.monotonic_ns),
-        )
+        async def measure():
+            return await asyncio.gather(
+                sample(client, 'binance', BINANCE + '/api/v3/time', wall=self.time_basis.wall,
+                       monotonic_ns=self.time_basis.monotonic_ns),
+                sample(client, 'clob', CLOB + '/time', wall=self.time_basis.wall,
+                       monotonic_ns=self.time_basis.monotonic_ns),
+            )
+
+        samples = await measure()
+        recheck = None
+        if self.clock.get('status') == 'synced' and any(v['status'] != 'ok' for v in samples):
+            with self.lock:
+                current = self.time_basis.view(self.clock)
+                recheck = transient_delay(current, samples, self.now_us())
+        if recheck:
+            # Keep the original sample id, age and drift checks throughout this
+            # bounded extra request. The second result is final, even on failure.
+            samples = await measure()
         request_us = (time.monotonic_ns() - started) // 1000
         if self.scheduling:
             self.scheduling.add('clock', lag, request_us)
@@ -623,6 +637,8 @@ class Feed:
         with self.lock:
             previous = self.time_basis.generation
             clock = self.time_basis.calibrate(measurement)
+            if recheck:
+                clock['rapidRecheck'] = recheck
             if clock["generation"] != previous:
                 self.market, self.books, self.spot, self.opens, self.fee = None, {}, None, {}, None
                 self._clear_books()

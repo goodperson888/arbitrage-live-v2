@@ -72,10 +72,20 @@ def test_scoped_projection_observation_and_exclusion(env):
     packet = client.report(env.store, dict(startUs=NOW, endUs=NOW + 1))
     assert env.store.db.total_changes == before
     assert len(packet["orders"]) == 1 and len(packet["observations"]) == 1
+    assert packet["comparisonPolicy"]["allowDifferentRuntimeConfig"] is True
+    assert packet["comparisonPolicy"]["evidence"]["fullSecondBySecondSnapshots"] is False
     assert not any(e["type"] == "SEND_GATE_REJECTED" for e in packet["events"])
     assert packet["events"][-1]["details"]["reasons"] == ["校时挂起"]
+    assert packet["events"][-1]["details"]["reasonEvidence"] == {
+        "available": True, "matched": True, "inputCount": 1
+    }
     order = first(packet["orders"])
     ev = order["comparisonEvidence"]
+    context = order["comparisonContext"]
+    assert context["allowDifferentRuntimeConfig"] is True
+    assert context["runtime"]["amountMode"] in ("principal", "total")
+    assert context["evidence"]["mode"] == "candidate_window"
+    assert context["evidence"]["networkRequestsAdded"] is False
     assert order["orderType"] == "FOK" and ev["decisionSnapshot"]["books"]["UP"]["asks"] == [[".40", "10000"]]
     assert order["decisionId"] == ev["decisionId"] != decision
     assert packet["observations"][0]["decisionTrace"]["instanceId"] == order["instanceId"]

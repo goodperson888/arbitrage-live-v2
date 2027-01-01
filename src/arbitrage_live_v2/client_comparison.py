@@ -9,7 +9,7 @@ import threading
 import time
 import zlib
 
-from . import __version__
+from . import __version__, follow_evidence
 from .audit_history import _window
 from .common import Rejected, canonical
 from .comparison_projection import CONTROL, KINDS, LOCAL, Projection, bundle, enums, hashes, numbers, obj
@@ -45,11 +45,26 @@ class Snapshot:
         self.remaining = 192 * 1024**2
         self.size = 0
         self.instances, self.centers, self.orders = set(), set(), {}
+        self.updates = {}
         self.data = dict(
             application="arbitrage-live-v2",
             reportType="clientComparison",
             schemaVersion=1,
             version=__version__,
+            comparisonPolicy=dict(
+                version=2,
+                allowDifferentRuntimeConfig=True,
+                strictDimensions=[
+                    "strategyBundle", "market", "mode", "sizing", "amountMode", "feePolicy"
+                ],
+                evidence=dict(
+                    mode="candidate_window",
+                    windowBeforeUs=3_000_000,
+                    windowAfterUs=3_000_001,
+                    fullSecondBySecondSnapshots=False,
+                    networkRequestsAdded=False,
+                ),
+            ),
             deviceId=self.proj.alias("device", "source"),
             exportedAtUs=now,
             startUs=start,
@@ -129,6 +144,7 @@ class Snapshot:
             self.orders[oid] = iid
             self.centers.add(at)
             alias = self.proj.alias("orderId", oid)
+            self.updates[alias] = raw.get('updatedUs')
             item = dict(self.proj.trade(raw), id=alias)
             self.data["orders"][alias] = item
             self.size += len(canonical(item))
@@ -152,6 +168,8 @@ class Snapshot:
                         **enums(child, status=("OPEN", "RESOLVED", "CONFIRMED")),
                         **numbers(child, fields),
                     )
+                    if kind == 'positions':
+                        self.data[kind][cid].update(follow_evidence.settlement(child, item['market']))
                     if len(self.data[kind]) > 20000:
                         raise Rejected(TOO_BIG)
 
@@ -220,7 +238,8 @@ class Snapshot:
             self.profile(iid)
         if sum(len(self.data[k]) for k in ("instances", "bundles", "orders", "fills", "positions")) > 20000:
             raise Rejected(TOO_BIG)
-        if len(canonical(self.data)) > LIMIT:
+        follow_evidence.annotate(self.data, self.updates)
+        if len(canonical(self.data)) > LIMIT or time.monotonic() > self.deadline:
             raise Rejected(TOO_BIG)
         return self.data
 

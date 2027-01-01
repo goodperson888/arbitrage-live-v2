@@ -14,6 +14,11 @@ VERSION = 2
 UNRESOLVED = {"INTENT", "PREPARED", "SUBMITTING", "ACKNOWLEDGED", "PARTIAL", "UNKNOWN", "CANCEL_REQUESTED"}
 
 
+def wallet_ready(wallet, cfg, now):
+    return (wallet['balance'] is not None and wallet['allowance'] is not None
+            and wallet['atUs'] > 0 and 0 <= now - wallet['atUs'] <= cfg['maxWalletAgeUs'])
+
+
 def checks(state, inst, snap, now, *, budget, context, order_id=None):
     result = []
 
@@ -83,8 +88,7 @@ def checks(state, inst, snap, now, *, budget, context, order_id=None):
         "真实费用参数新鲜" if fee and 0 <= now - fee["atUs"] <= 30_000_000 else
         "缺少新鲜真实费率", "等待官方费用核验或检查连接诊断")
     wallet = state["wallet"]
-    wallet_ok = (wallet["balance"] is not None and wallet["allowance"] is not None
-                 and 0 <= now - wallet["atUs"] <= cfg["maxWalletAgeUs"])
+    wallet_ok = wallet_ready(wallet, cfg, now)
     add("wallet", "平台余额与授权", wallet_ok,
         "平台余额与授权快照有效" if wallet_ok else "可用余额尚未核对或已过期",
         "首次请点击只读核对余额，已连接后自动复核。待赎回金额不作可用现金")

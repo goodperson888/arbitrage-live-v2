@@ -74,6 +74,7 @@ class Worker:
 
         def decisions():
             last_wallet = last_reconcile = last_prewarm = last_housekeeping = 0
+            refreshed_epoch = None
             wait = 0
             warmed_market = None
             while not self.stop.wait(wait):
@@ -112,10 +113,14 @@ class Worker:
                     after = hold.first_at if hold and hold.count else 0
                     wallet_due = wallet_sync_due(state, self.engine.clock(), live=self.engine.live_enabled, after=after)
                     retry = 1_000_000 if after and not self.engine.account_health.snapshot()['consecutiveFailures'] else 5_000_000
-                    if (setup_idle and wallet_due and now - last_wallet >= retry and
+                    # One expedited read per settlement. A pre-settlement read in
+                    # flight cannot satisfy this request (walletEpoch protection).
+                    epoch = state.get('settlementRefreshEpoch')
+                    urgent = epoch is not None and epoch != refreshed_epoch
+                    if (setup_idle and wallet_due and (urgent or now - last_wallet >= retry) and
                             (self.engine.transport.connected or self.engine.account_health.retry_initial_connection())):
-                        self.engine.enqueue("wallet")
-                        last_wallet = now
+                        if self.engine.enqueue("wallet"):
+                            last_wallet, refreshed_epoch = now, epoch
                     if reconcile:
                         for order in state["orders"].values():
                             if order["status"] in UNRESOLVED - {"INTENT", "PREPARED", "SUBMITTING"}:
@@ -218,6 +223,14 @@ def main(argv=None, *, desktop=None):
     transport = VenueTransport(proxy=args.proxy, clock=feed.now_us, traffic=feed.traffic)
     engine = Engine(store, core, feed, transport=transport, allow_live=args.allow_live, license=license)
     engine.network_settings = settings
+    if args.network and sys.platform in ('darwin', 'win32'):
+        from .account_memory import AccountMemory, ProtectedFile
+        # Customer storage follows the issuer, not the versioned app/executable.
+        # Internal ledgers never share credentials with each other or customer builds.
+        directory = vault.home if license else args.data_dir
+        scope = 'customer-' + vault.home.name if license else 'internal'
+        engine.account_memory = AccountMemory(engine, ProtectedFile(directory, scope))
+        engine.account_memory.restore()
     server = make_server(engine, port=args.port)
     worker = Worker(engine, feed, network=args.network)
     stop = threading.Event()

@@ -79,6 +79,10 @@ class VenueTransport:
     def credential_status(self):
         return {key: bool(self.environ.get("ARB_V2_" + key)) for key in self.CREDENTIALS}
 
+    def account_values(self):
+        """For the OS-protected local store only; never return these from a route."""
+        return {key: self.environ.get('ARB_V2_' + key, '') for key in self.CREDENTIALS}
+
     def configure_credentials(self, values):
         updates = {"ARB_V2_" + key: value for key, value in validate_values(values).items()}
         self.close()

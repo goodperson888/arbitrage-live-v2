@@ -120,8 +120,10 @@ def _strategy(result, runtime, state, inst, snap, now, ready):
     used = bool(side and market and f"{market['marketId']}|{side}" in account["attempted"])
     if t121:
         used = bool(market and account.get('lastAttempt') == market['marketId'])
-    retry = inst.get("executionRetry") if result["mode"] == "live" else None
-    checks.append(item("dedupe", "本场仅一次机会" if t121 else "本场同方向机会", "waiting" if retry else "unmet" if used else "passed" if side else "waiting",
+    local = bool(used and within and inst.get('unsentRecheck') and result['mode'] == 'live')
+    retry = (inst.get("executionRetry") or local) if result["mode"] == "live" else None
+    checks.append(item("dedupe", "本场最多发送一次" if t121 else "本场同方向机会", "waiting" if retry else "unmet" if used else "passed" if side else "waiting",
+                       "上次因盘口变化未发送，本场保留一次重新判断机会" if local else
                        "已产生本场意图，零成交也不补单、不升档" if used and t121 else
                        "已安排有限重试，仍受原机会截止、次数和发送校验约束" if retry else
                        f"当前{result['mode']}记录已使用本场{side}机会；不重新寻找首次信号" if used else

@@ -4,7 +4,7 @@ import hashlib
 import math
 import re
 
-from . import decision_trace, entry_motion
+from . import decision_trace, entry_motion, follow_evidence
 from .common import Rejected
 from .store import OPEN_ORDERS
 
@@ -40,10 +40,41 @@ REASONS = (
     "实盘授权已撤销或策略已切换",
     "校时挂起",
     "风控拒绝",
+    "可用余额尚未核对或已过期",
+    "自动分档等待重新核对",
+    "超过实例可分配资金",
+    "全局分配资金投影",
+    "单笔预算投影",
+    "总风险敞口投影",
+    "UTC当日净亏损投影",
+    "已实现高点回撤投影",
     "等待新鲜盘口",
     "已核对可用资金或授权额度不足",
     "缺少新鲜真实费率",
     "校时未就绪、已过期或不确定度过大",
+    "UP缺少有效的新推送或完整盘口核验", "DOWN缺少有效的新推送或完整盘口核验",
+    "存在未决订单，先对账", "账户存在未纳入V2的外部订单", "官方结算查询失败",
+    "最新卖一为空或超出策略允许价格区间", "卖一超出上限", "卖一低于下限",
+    "签名前后费用、tick或最小订单份额改变", "预热市场参数冲突", "公开参数重查失败",
+    "应用时间基准已重新校准", "盘口订阅已更换", "公共连接已重建", "执行规则或盘口占比配置已改变",
+    "本金/含费口径已改变", "应用时间基准已更新", "两路公开校时请求同时超时",
+    "等待CLOB实时最小订单份额", "原策略限价低于最小tick", "FOK取整后金额/份额无法保持价格保护",
+    "SDK实际签名金额/份额与本地FOK精度预检不一致", "手续费预留不足以保留签名本金",
+)
+
+# Comparison is intentionally tolerant of different live/paper capital plans.
+# The receiving paper-side report can use this metadata to separate strategy,
+# sizing and execution differences instead of treating every mismatch as a bug.
+COMPARISON_POLICY_VERSION = 2
+EVIDENCE_WINDOW_BEFORE_US = 3_000_000
+EVIDENCE_WINDOW_AFTER_US = 3_000_001
+STRICT_COMPARISON_DIMENSIONS = (
+    "strategyBundle",
+    "market",
+    "mode",
+    "sizing",
+    "amountMode",
+    "feePolicy",
 )
 
 
@@ -76,6 +107,57 @@ def hashes(raw, fields):
     return {
         k: v for k in fields.split() if isinstance(v := raw.get(k), str) and re.fullmatch("[a-f0-9]{64}", v)
     }
+
+
+def evidence_coverage(raw, order=None):
+    """Return a small, stable description of what this side actually recorded."""
+    raw = obj(raw)
+    present = {
+        "decisionSnapshot": bool(obj(raw.get("decisionSnapshot"))),
+        "submissionSnapshot": bool(obj(raw.get("submissionSnapshot"))),
+        "entryMotion": bool(entry_motion.public(raw.get("entryMotion"))),
+        "accountState": bool(obj(raw.get("accountBefore"))),
+        "executionTiming": bool(obj(obj(order).get("executionTiming")) or obj(raw.get("executionTiming"))),
+    }
+    missing = [key for key, value in present.items() if not value]
+    return dict(
+        policyVersion=COMPARISON_POLICY_VERSION,
+        mode="candidate_window",
+        windowBeforeUs=EVIDENCE_WINDOW_BEFORE_US,
+        windowAfterUs=EVIDENCE_WINDOW_AFTER_US,
+        coverage=raw.get("coverage") if raw.get("coverage") in ("bounded_snapshot", "unavailable") else "partial",
+        present=present,
+        missing=missing,
+        networkRequestsAdded=False,
+    )
+
+
+def comparison_context(raw, evidence):
+    """Expose dimensions needed to compare different configurations safely."""
+    evidence = obj(evidence)
+    context = dict(
+        policyVersion=COMPARISON_POLICY_VERSION,
+        allowDifferentRuntimeConfig=True,
+        dimensions=list(STRICT_COMPARISON_DIMENSIONS),
+        runtime=dict(
+            **enums(evidence, mode=("live", "observe"), sizing=("fixed", "martin11"),
+                    amountMode=("principal", "total")),
+            **numbers(evidence, "initialCapital budget cap"),
+        ),
+        strategyBundle=hashes(raw, "contentHash") | hashes(evidence, "contentHash definitionHash sourceHash configHash"),
+    )
+    if type(step := evidence.get("step")) is int and 0 <= step <= 10:
+        context["runtime"]["step"] = step
+    context["evidence"] = evidence_coverage(evidence, raw)
+    features = obj(obj(evidence.get("decisionSnapshot")).get("signalFeatures"))
+    active = obj(raw.get("features")).get("window") or features.get("window")
+    info = follow_evidence.window(active, obj(raw.get("market")).get("startUs"), raw.get("side"))
+    available = obj(evidence.get("accountBefore")).get("availableUs")
+    if type(available) is int and 0 < available < 2**53:
+        info["availableUs"] = available
+    if info:
+        context["follow"] = dict(version=1, **info)
+    return context
 
 
 def bundle(raw):
@@ -198,6 +280,8 @@ class Projection:
         )
         if isinstance(sid := raw.get("strategyId"), str) and re.fullmatch("[A-Za-z0-9_-]{1,64}", sid):
             trace["strategyId"] = sid
+        if info := follow_evidence.public(raw.get("follow"), start, at):
+            trace["follow"] = info
         return trace
 
     def trade(self, raw):
@@ -234,6 +318,14 @@ class Projection:
                 if snap := book_snapshot(obj(evidence.get(key)), out.get("side")):
                     detail[key] = snap
             out["comparisonEvidence"] = detail
+            out["comparisonContext"] = comparison_context(raw, evidence)
+        else:
+            out["comparisonContext"] = dict(
+                policyVersion=COMPARISON_POLICY_VERSION,
+                allowDifferentRuntimeConfig=True,
+                dimensions=list(STRICT_COMPARISON_DIMENSIONS),
+                evidence=evidence_coverage({"coverage": "unavailable"}),
+            )
         diagnostics(raw, out)
         return out
 
@@ -254,8 +346,18 @@ class Projection:
             if m := market(obj(raw.get("market"))):
                 details["market"] = m
             reasons = raw.get("reasons") or []
-            values = [raw.get("reason"), *(reasons[:16] if isinstance(reasons, list) else [])]
+            values = [raw.get("reason"), *(reasons[:32] if isinstance(reasons, list) else [])]
+            values = [v[:1024] for v in values if isinstance(v, str) and v]
             details["reasons"] = [
-                r for r in REASONS if any(isinstance(v, str) and r in v[:1024] for v in values)
-            ]
+                r for r in REASONS if any(r in v for v in values)
+            ][:32]
+            if len(details["reasons"]) < 32 and any("FOK编码份额" in v and "小于CLOB最小" in v for v in values):
+                details["reasons"].append("FOK编码份额低于CLOB最小份额")
+            details["reasonEvidence"] = dict(
+                available=bool(values),
+                matched=bool(details["reasons"]),
+                inputCount=len(values),
+            )
+            if kind == "RISK_REJECTED":
+                details["riskStatus"] = "blocked"
         return details

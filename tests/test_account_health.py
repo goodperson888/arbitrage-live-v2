@@ -187,3 +187,26 @@ def test_repeat_adjustment_keeps_elapsed_time_requires_fresh_read_no_replay(env,
         assert resumed[0]['durationUs'] == 77_000_000 and resumed[0]['sinceUs'] == first
     assert env.transport.prepares == env.transport.posts == 0
     assert env.store.read()['instances'][key]['account']['step'] == 1
+
+
+def test_direct_review_and_background_wallet_do_not_overwrite_measurements(env):
+    from concurrent.futures import ThreadPoolExecutor
+    entered, finish = Event(), Event()
+    wallet = env.transport.wallet
+    def slow():
+        entered.set()
+        assert finish.wait(3)
+        return wallet()
+    env.transport.wallet = slow
+    env.engine.enqueue('wallet')
+    assert entered.wait(2)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        direct = pool.submit(env.engine.sync_wallet)
+        try:
+            assert env.engine.account_health.snapshot()['current']['stage'] == 'balance'
+            assert not direct.done()
+        finally:
+            finish.set()
+        assert direct.result(timeout=3)['atUs'] == NOW
+    drain(env.engine)
+    assert len([e for e in env.store.events() if e['type']=='WALLET_RECONCILED']) == 2

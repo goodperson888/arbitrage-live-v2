@@ -13,7 +13,8 @@ CLOCK_CAUSES = dict(time_sync.REASONS, ok='本次校时测量通过', uncertain=
                     future='校时记录晚于当前时间', unsynced='尚无可靠校时', rebuilding='公共连接重建中，等待新校时')
 RESULTS = {'rebuilding': '开始重建', 'verifying': '等待验证', 'recovered': '恢复通过', 'failed': '恢复失败',
            'interrupted': '恢复中断', 'stopped': '恢复终止'}
-BLOCKS = {'book_UP': 'UP 盘口缺失或过期', 'book_DOWN': 'DOWN 盘口缺失或过期',
+BLOCKS = {'settlement_wait': '结算后复核余额，保留机会', 'wallet_wait': '等待核对余额，保留机会',
+          'book_UP': 'UP 盘口缺失或过期', 'book_DOWN': 'DOWN 盘口缺失或过期',
           'clock': '校时不可用', 'clock_hold': '校时挂起或恢复复核中', 'fee': '费率不可用',
           'public': '公共行情恢复中'}
 
@@ -26,6 +27,8 @@ def eligible(data):
 
 
 def blockers(data, checks, suspended):
+    if eligible(data) and data.get('code') in ('settlement_wait', 'wallet_wait'):
+        return [data['code']]
     if not eligible(data) or not suspended and data.get('code') not in ('probe', 'book', 'clock', 'fee'):
         return []
     failed = {c['id'] for c in checks if not c['passed']}

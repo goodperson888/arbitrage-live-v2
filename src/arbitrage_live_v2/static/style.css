@@ -179,3 +179,8 @@ main{max-width:1460px;padding-top:22px}
 
 #network-form [hidden]{display:none!important}
 #network-form-status{overflow-wrap:anywhere}
+
+.account-memory,.preset-row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:12px 0;padding:14px 16px;border:1px solid var(--line,#d7e1e6);border-radius:12px}
+.account-memory>div:first-child,.preset-row>div:first-child{flex:1 1 270px;min-width:0}
+.account-memory p,.preset-row p{margin:5px 0 0;line-height:1.55}.account-memory .config-actions{margin:0}
+.account-memory[hidden]{display:none}

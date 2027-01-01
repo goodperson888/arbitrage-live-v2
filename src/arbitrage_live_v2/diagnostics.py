@@ -84,6 +84,8 @@ def clock_view(value):
                                     "estimatedOffsetUs", "measurementUncertaintyUs", "policyVersion", "generation",
                                     "localAtUs", "localErrorBoundUs", "compensationUs", "sampleId",
                                     "anchorDeltaUs", "previousBoundUs", "scheduleLagUs", "requestUs"))
+    if value.get('rapidRecheck') in ('binance', 'clob'):
+        result['rapidRecheck'] = value['rapidRecheck']
     if value.get('anchorReason') in {'initial', 'rollback', 'correction'}:
         result['anchorReason'] = value['anchorReason']
     result["status"] = value.get("status") if value.get("status") in {"synced", "skewed", "unreliable", "unsynced", "expired"} else "unsynced"

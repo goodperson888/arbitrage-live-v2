@@ -20,11 +20,11 @@ from conftest import NOW, START, drain, fill, snapshot
 UID = 'T121_S147_H4'
 
 
-def history(core, count=105, burst=2, received=START):
+def history(core, count=105, burst=2, received=START, close=101.):
     f = Features(core)
     for i in reversed(range(1, count+1)):
         t = START-i*MINUTE
-        f.minute(dict(openUs=t, endUs=t+MINUTE, open=100., high=102., low=99., close=101.,
+        f.minute(dict(openUs=t, endUs=t+MINUTE, open=100., high=max(102., close), low=99., close=close,
                       volume=burst if i <= 5 else 1.), received)
     return f
 
@@ -311,3 +311,28 @@ def test_configuration_stays_with_instance_and_inactive_retry_defaults_survive(e
         policy = e.state()['executionPolicy']
         assert policy['fokRetryEnabled'] and policy['fokMaxRetries'] == 4
     assert not e.live_enabled and not env.transport.posts
+
+
+def test_common_execution_preset_preserves_old_instances_and_legacy_absence(env):
+    from conftest import bundle
+    e = env.engine
+    with env.store.transaction() as s:
+        s['config'].pop('localBookRecheck', None)  # ledger created before opt-in was available
+    old = activate_t121(env)
+    assert e.state()['executionDefaults']['localBookRecheck'] is False
+    item = bundle(env.core, sizing='fixed')
+    e.import_bundle(canonical(item))
+    e.activate(item['contentHash'])
+    e.configure(dict(localBookRecheck=True, depthReview='final', fokRetryEnabled=True))
+    e.activate(env.store.read()['instances'][old]['contentHash'])
+    assert not e.state()['executionPolicy'].get('localBookRecheck')
+    e.configure(dict(baseAmount='3'))
+    defaults = e.state()['executionDefaults']
+    assert defaults['localBookRecheck'] and defaults['depthReview']=='final' and defaults['fokRetryEnabled']
+    draft = {k:v for k,v in defaults.items() if not k.startswith('fok')}
+    assert e.preview_config(draft)['executionPolicy']['localBookRecheck']
+    assert not e.state()['executionPolicy'].get('localBookRecheck')
+    e.configure(draft)
+    assert e.state()['config']['baseAmount']=='3' and not e.state()['executionPolicy']['fokRetryEnabled']
+    e.activate(item['contentHash'], new_instance=True)
+    assert e.state()['executionPolicy']['localBookRecheck'] and e.state()['executionPolicy']['fokRetryEnabled']

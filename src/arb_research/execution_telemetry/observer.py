@@ -21,7 +21,28 @@ FIELDS = {
     'shadowCost', 'shadowFee', 'shadowBasis', 'integrityIssue', 'attemptNo',
     'checkRejected', 'move1', 'move3', 'move5', 'venueRate', 'venueExponent', 'venueFeeEstimate',
     'resizeRejected', 'executionShallow',
+    # Optional v0.3.6 comparison evidence. These are bounded JSON fields;
+    # absence remains a valid legacy state and never gets backfilled.
+    'contentHash', 'sourceHash', 'configHash', 'amountMode', 'initialCapital',
+    'comparisonContext', 'reasonEvidence', 'decisionTrace', 'bookSummary',
+    'riskReasons', 'wouldSend', 'blockReason',
 }
+NESTED_FIELDS = {'comparisonContext', 'reasonEvidence', 'decisionTrace', 'bookSummary', 'riskReasons'}
+
+
+def _bounded(value, depth=0):
+    """Keep optional evidence small and JSON-shaped before it enters the queue."""
+    if depth > 4:
+        return None
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return value[:1024]
+    if isinstance(value, list):
+        return [_bounded(item, depth + 1) for item in value[:64]]
+    if isinstance(value, dict):
+        return {str(key)[:80]: _bounded(item, depth + 1) for key, item in list(value.items())[:64]}
+    return None
 
 
 class ExecutionTelemetry:
@@ -53,8 +74,9 @@ class ExecutionTelemetry:
 
     def record(self, value):
         try:
-            row = {k: v for k, v in value.items() if k in FIELDS and (
-                v is None or isinstance(v, (bool, int, float)) or isinstance(v, str) and len(v) <= 1024)}
+            row = {k: (_bounded(v) if k in NESTED_FIELDS else v) for k, v in value.items() if k in FIELDS and (
+                k in NESTED_FIELDS or v is None or isinstance(v, (bool, int, float)) or
+                isinstance(v, str) and len(v) <= 1024)}
             if any(isinstance(v, float) and not math.isfinite(v) for v in row.values()):
                 raise ValueError('nonfinite evidence')
             if (row.get('mode') not in ('paper', 'live', 'observe') or row.get('side') not in ('UP', 'DOWN')

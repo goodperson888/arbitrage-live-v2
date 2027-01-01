@@ -206,6 +206,10 @@ def make_server(engine, *, host="127.0.0.1", port=8782):
                     result = engine.configure(data)
                 elif path == "/api/credentials":
                     result = engine.configure_credentials(data)
+                elif path == '/api/credentials/memory':
+                    if not engine.account_memory:
+                        raise Rejected('请使用支持本机加密的联网入口')
+                    result = engine.account_memory.manage(data)
                 elif path == "/api/credentials/bootstrap":
                     result = engine.account_setup.start(data)
                 elif path == '/api/network/book-savings':

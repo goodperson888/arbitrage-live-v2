@@ -153,11 +153,17 @@ def _status(kind, data):
 def summarize(events, instance):
     """One observation per first opportunity. Retries reuse decisionId; fills can be split."""
     rows, seen = [], set()
+    rechecks = {}
     filled, settlements, stages = set(), {}, {}
     for kind, data in events:
         did = data.get('decisionId')
         if data.get('manualTest'):
             continue
+        # Preserve the first motion sample but attribute the outcome of the
+        # one optional local re-evaluation to that same opportunity.
+        if kind == 'ATTEMPT' and did and data.get('recheckOfDecisionId'):
+            rechecks[did] = data['recheckOfDecisionId']
+        did = rechecks.get(did, did)
         if kind == 'FILL_CONFIRMED' and did:
             filled.add(did)
         elif kind == 'OFFICIAL_SETTLEMENT' and did and data.get('winner') in ('UP', 'DOWN'):

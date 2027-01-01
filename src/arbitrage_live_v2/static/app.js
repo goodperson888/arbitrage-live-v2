@@ -26,7 +26,7 @@ function renderBundles(){const list=$('#bundle-list');list.replaceChildren();if(
   if(bundle.protected){kv(card,'定义指纹',bundle.definitionHash);kv(card,'策略内容','已验证签名及兼容性 · 规则保密');list.append(card);return;}
   if(bundle.runtime.family==='t121'){
     const d=bundle.strategy.definition;
-    card.append(el('p',`T121 · ${d.action}向 · ${d.horizon?d.horizon+' 场':'不限场数'}。按上根已收盘五分钟线判断；方向锁定后，每场最多一次。窗口到期保留档位，赢后回首档。`,'muted'));
+    card.append(el('p',`T121 · ${d.action}向 · ${d.horizon?d.horizon+' 场':'不限场数'}。按上根已收盘五分钟线判断；方向锁定后，每场最多发送一次。窗口到期保留档位，赢后回首档。`,'muted'));
   }
   const rules=el('div',undefined,'rules');Object.entries(bundle.strategy.definition).forEach(([k,v])=>kv(rules,labels[k]||k,k==='params'?v.join(' / '):k==='horizon'&&v===0?'不限场数':v===null?'无':typeof v==='boolean'?(v?'是':'否'):String(v)));card.append(rules);const details=el('details'),summary=el('summary','版本、哈希与完整原始包');details.append(summary);kv(details,'运行核心',`${bundle.runtime.family} / ${bundle.runtime.version}`);kv(details,'运行核心源码哈希',bundle.runtime.sourceHash);kv(details,'定义哈希',bundle.definitionHash);kv(details,'内容哈希',bundle.contentHash);kv(details,'原注册表指纹',bundle.provenance.registryFingerprint);kv(details,'行情依赖',bundle.requiredData.feeds.join(' / '));kv(details,'纸上执行参考',JSON.stringify(bundle.executionReference));const raw=el('pre',JSON.stringify(bundle,null,2));details.append(raw);card.append(details);list.append(card);});}
 function renderStrategy(active){
@@ -39,7 +39,7 @@ function renderStrategy(active){
   kv(p,'下一笔含费上限',plan.failureStopped?'已停止':plan.amountsReady?money(plan.nextBudget)+' U':'费用待核验 · 本金 '+money(plan.nextAmount)+' U');
   kv(p,'本轮已实现损益',money(a.cyclePnl)+' U',Number(a.cyclePnl)<0?'negative':'');
   kv(extra,'策略 ID',b.strategy.id);
-  if(!b.protected&&b.runtime.family==='t121')kv(extra,'T121 跟随规则',b.strategy.definition.action+'向 · 每场至多一次');
+  if(!b.protected&&b.runtime.family==='t121')kv(extra,'T121 跟随规则',b.strategy.definition.action+'向 · 每场最多发送一次');
   kv(extra,'金额口径',plan.amountMode==='principal'?'本金固定，手续费另计':'含费总预算');
   if(plan.amountMode==='principal')kv(extra,'本金 / 手续费预留',money(plan.nextPrincipal??plan.nextAmount)+' / '+(plan.amountsReady?money(plan.nextFeeReserve):'待核验')+' U');
   kv(extra,'剩余最坏需求（含下一单）',money(plan.remainingWorst)+' U');
@@ -48,7 +48,8 @@ function renderStrategy(active){
   kv(extra,'仅按平台可用资金',coverageText(c,true));kv(extra,'实例 ID',short(active.id));kv(extra,'配置哈希 / 风控版本',short(active.configHash)+' / v'+plan.version);
   kv(extra,'已结算',a.wins+' 胜 / '+a.losses+' 负');
   if(a.stopped)p.append(el('p',a.stopReason||'实例停止，原轮次保留','negative'));
-  if(active.executionRetry)kv(p,'等待重试','第 '+(active.executionRetry.attempt-1)+' 次 · '+time(active.executionRetry.expiresUs)+' 到期');
+  if(active.unsentRecheck)kv(p,'本地未发送','等待原方向盘口恢复，最多再尝试一次');
+  if(active.executionRetry)kv(p,'等待 FOK 重试','第 '+(active.executionRetry.attempt-1-(active.executionRetry.localRecheckUsed?1:0))+' 次 · '+time(active.executionRetry.expiresUs)+' 到期');
   kv(extra,state.liveEnabled?'实盘判断':'观察判断',active.reason||'等待策略判断');
 }
 const accountStages={identity:'身份',connect:'连接检查',balance:'余额与授权',orders:'外部挂单',commit:'结果校验'};
@@ -159,7 +160,8 @@ function renderLiveReview(){
   kv(p,'最低份额校验',policy.minOrderPolicy==='venue'?'仅提示，允许尝试；平台/SDK仍可拒绝':'本地严格拦截');
   kv(p,'自动单深度复查',reviewLabel(policy));
   kv(p,'额外盘口余量',policy.depthHeadroomEnabled?`开启，占用上限${policy.maxDepthUsagePct}%`:'关闭');
-  kv(p,'明确零成交后重试',policy.firstSubmissionOnly?'T121 每场仅尝试一次，零成交不重试':policy.fokRetryEnabled?`最多${policy.fokMaxRetries}次（不含首次），间隔${policy.fokRetryIntervalMs}ms，有效期${policy.fokRetryWindowMs}ms；与原纸上执行不同`:'关闭，本场同方向只试一次');
+  kv(p,'未发送时复判',policy.localBookRecheck?'开启，确认未发送时本场可再尝试一次':'关闭');
+  kv(p,'明确零成交后重试',policy.firstSubmissionOnly?'T121 每场最多发送一次，零成交不重试':policy.fokRetryEnabled?`最多${policy.fokMaxRetries}次（不含首次），间隔${policy.fokRetryIntervalMs}ms，有效期${policy.fokRetryWindowMs}ms；与原纸上执行不同`:'关闭，本场同方向只试一次');
   kv(p,'最新检查',time(state.readiness.atUs));
   if(state.gates.length){const list=el('ul');state.gates.forEach(v=>list.append(el('li',v)));p.append(list);}
   p.append(el('p',state.readiness.canEnable?'基础条件通过，可明确开启。仍需等待原策略信号及实际方向的入场条件；签名前和发送前会再次核对。':'基础条件尚未通过，暂不能开启。','muted'));
@@ -298,6 +300,7 @@ function renderFeed(){
     kv(p,`${side} 最近采纳 / 完整核验`,received<0?`本机时间跳变 ${Math.ceil(-received)} ms`:`${Math.round(received)} ms前${verified&&Number.isFinite(b.verification?.rttUs)?` · 核验往返 ${Math.round(b.verification.rttUs/1000)} ms`:''}`,valid?'positive':'warning');
   });
   const samples=$('#clock-samples');samples.replaceChildren();if(!sync.samples?.length)empty(samples,'尚无校时样本，请开启公共行情后等待。');
+  if(sync.rapidRecheck)kv(samples,'单源延迟后快速复测',(sync.rapidRecheck==='binance'?'Binance':'Polymarket')+' · '+(sync.status==='synced'?'通过':'未通过或已过期'));
   for(const sample of sync.samples||[]){const box=el('div',undefined,'network-channel'),label=sample.source==='binance'?'Binance':'Polymarket';kv(box,label,({ok:'通过',skewed:'测得原始偏差，等待合并校准',cached:'疑似缓存',slow:'请求过慢',clock_changed:'本机时间跳变',unavailable:'请求失败',invalid:'响应无效'})[sample.status]||'等待采样',sample.status==='ok'?'positive':'warning');if(sample.offsetUs!==undefined){const offset=sample.offsetUs/1000;kv(box,'服务端 − 本机',`${offset>=0?'+':''}${Math.round(offset)} ms（误差范围 ±${Math.ceil(sample.uncertaintyUs/1000)} ms）`);kv(box,'往返耗时 / 服务端精度',`${Math.round(sample.rttUs/1000)} ms / ${sample.precisionUs===1000000?'1秒':'1毫秒'}`);}if(sample.failureCode)kv(box,'请求失败类别',({timeout:'超时',proxy:'代理连接失败',connect:'无法连接',http:`HTTP ${sample.httpStatus||'错误'}`,format:'响应格式错误',unknown:'未分类网络错误'})[sample.failureCode]);if(sample.afterUs)kv(box,'本机采样时间',time(sample.afterUs));if(sample.cache?.ageSeconds!==undefined||sample.cache?.cacheStatus)kv(box,'响应缓存证据',`Age=${sample.cache.ageSeconds??'未提供'} / ${sample.cache.cacheStatus||'未提供'}`);samples.append(box);}
 
   const feeFresh=state.fee&&state.atUs-state.fee.atUs>=0&&state.atUs-state.fee.atUs<=30000000;kv(p,'真实费用参数',feeFresh?`${state.fee.rate} × [p(1−p)]^${state.fee.exponent}`:state.fee?'上次费用已过期，等待当前市场核验':'等待平台数据');
@@ -680,6 +683,9 @@ function configOptions(form){
   for(const name of ['allocation','maxOrder','maxExposure','maxDailyLoss','maxDrawdown'])show(name,!auto);
   $('#suggest-config').hidden=auto;
   $('#capital-help').textContent=auto?'按平台余额和授权中较小的一项计算，可使用全部可用资金。追加资金或提高授权后，风险额度也可能增加。资金不足时不缩单、不跳档。需限制日亏等金额，请选自定义。':fields.capitalMode.value==='full'?'保存时要求限额覆盖完整计划，实际仍受余额、深度和网络限制。':'自行指定五项上限。下一笔全损会超过任一上限时，不再下单。';
+  $('#execution-brief').textContent=once?'每场最多发送一次，平台拒单后不重发':'本地未发与平台零成交分开处理';
+  $('#apply-execution').hidden=!state.active||!state.executionDefaults;
+  show('localBookRecheck',true);
   show('fokRetryEnabled',!once);
   const retry=!once&&fields.fokRetryEnabled.value==='true';
   for(const name of ['fokMaxRetries','fokRetryIntervalMs','fokRetryWindowMs'])show(name,retry);
@@ -694,13 +700,13 @@ function renderConfig(){
     configDirty=false;configOwner=state.active;draftRevision++;
   }
   if(switched||(!configDirty&&!form.contains(document.activeElement))){
-    for(const [k,v] of Object.entries({depthReview:'both',...state.config})){
+    for(const [k,v] of Object.entries({depthReview:'both',localBookRecheck:false,...state.config})){
       const input=form.elements.namedItem(k);if(input)input.value=v??'';
     }
   }
   const fixed=b?.sizing.mode==='fixed',once=state.executionPolicy?.firstSubmissionOnly===true;
   $('#config-context').textContent=b?b.strategy.id+' · '+(fixed?'固定金额':'11 档倍投'):'未激活策略 · 新实例默认配置';
-  $('#config-rules').textContent=once?'每场最多尝试一次，零成交不重试、不升档。':
+  $('#config-rules').textContent=once?'每场最多向平台发送一次。等待结算后的余额复核不消耗机会，零成交不重试、不升档。':
     b?'金额模式由导入包确定。可设置成交要求和硬限额。':'激活后按策略显示可用选项，才能预检和预填资金计划。';
   $('#config-base-label').textContent=fixed?'每笔金额 / U':'首档金额 / U';
   $('#config-probe').textContent=once?'直接检查当前档的完整深度。':b?'原始首个 1U 理论信号保持不变。':'';
@@ -708,7 +714,13 @@ function renderConfig(){
   configOptions(form);
 }
 function configPayload(){
-  return {...Object.fromEntries(new FormData($('#config-form'))),expectedInstanceId:configOwner};
+  const payload=Object.fromEntries(new FormData($('#config-form')));
+  // Don't overwrite common defaults when only the capital of a restored instance changes.
+  const saved={depthReview:'both',localBookRecheck:false,...state.config};
+  for(const key of Object.keys(state.executionDefaults||{})){
+    if(payload[key]===String(saved[key]))delete payload[key];
+  }
+  return {...payload,expectedInstanceId:configOwner};
 }
 function renderSettings(){renderCredentialSetup();renderConfig();const c=$('#credentials');c.replaceChildren();const cn={PRIVATE_KEY:'签名私钥',API_KEY:'API Key',API_SECRET:'API Secret',API_PASSPHRASE:'API Passphrase',WALLET:'交易钱包'};Object.entries(state.credentialStatus).forEach(([k,v])=>kv(c,cn[k]||k,v?'已在本机进程配置':'未配置',v?'positive':'warning'));const a=$('#account-status');a.replaceChildren();kv(a,'账户只读核对',accountSummary());kv(a,'上次成功',time(state.accountHealth?.lastSuccessUs));kv(a,'连续失败',`${state.accountHealth?.consecutiveFailures||0} 次`);kv(a,'可用授权额度',walletValid()?`${money(state.wallet.allowance)} U`:'等待有效快照');kv(a,'进程实盘入口',state.liveAllowed?'可申请开启':'未启用（--allow-live）');if(state.wallet.externalOrders?.length)kv(a,'外部订单',`${state.wallet.externalOrders.length} 笔，需先处理`,'warning');$('#runtime-info').textContent=JSON.stringify({core:state.core,transport:state.transport,session:state.session,config:state.config},null,2);}
 function eventExplanation(event, parent){
@@ -823,7 +835,7 @@ function renderCapital(parent,c,title){
   kv(summary,'仅按平台可用资金',coverageText(c,true));
   kv(summary,'计入风控后（假设后续全损）',coverageText(c));
   kv(summary,'金额口径',c.plan.amountMode==='principal'?'各档本金固定，手续费另外预留':'本档金额为含费总上限');
-  if(c.executionPolicy){const p=c.executionPolicy;kv(summary,'订单成交要求','FOK整单成交或零成交，允许限价内跨档');kv(summary,'自动单深度复查',reviewLabel(p));kv(summary,'额外盘口余量',p.depthHeadroomEnabled?`开启，占用上限${p.maxDepthUsagePct}%（含费）`:'关闭，仅检查限价内完整深度');kv(summary,'最低份额',p.minOrderPolicy==='venue'?'仅提示，允许尝试，由平台最终判断':'本地严格校验');kv(summary,'明确零成交后重试',p.firstSubmissionOnly?'T121 每场仅尝试一次，零成交不重试':p.fokRetryEnabled?`最多${p.fokMaxRetries}次（不含首次），间隔${p.fokRetryIntervalMs}ms，原机会${p.fokRetryWindowMs}ms内`:'关闭，本场同方向只试一次');}
+  if(c.executionPolicy){const p=c.executionPolicy;kv(summary,'订单成交要求','FOK整单成交或零成交，允许限价内跨档');kv(summary,'自动单深度复查',reviewLabel(p));kv(summary,'额外盘口余量',p.depthHeadroomEnabled?`开启，占用上限${p.maxDepthUsagePct}%（含费）`:'关闭，仅检查限价内完整深度');kv(summary,'最低份额',p.minOrderPolicy==='venue'?'仅提示，允许尝试，由平台最终判断':'本地严格校验');kv(summary,'明确零成交后重试',p.firstSubmissionOnly?'T121 每场最多发送一次，零成交不重试':p.fokRetryEnabled?`最多${p.fokMaxRetries}次（不含首次），间隔${p.fokRetryIntervalMs}ms，原机会${p.fokRetryWindowMs}ms内`:'关闭，本场同方向只试一次');}
   kv(summary,'首档设定 / 最大单笔总风险',`${money(c.plan.baseAmount)} / ${money(c.plan.maxOrder)} U`);
   if(c.plan.amountMode==='principal'){kv(summary,'整轮本金 / 手续费预留',`${money(c.plan.principalRound)} / ${c.plan.amountsReady?money(c.plan.feeReserveRound):'待核验'} U`);kv(summary,'下一笔本金 / 手续费预留',`${money(c.plan.nextPrincipal??c.plan.nextAmount)} / ${c.plan.amountsReady?money(c.plan.nextFeeReserve):'待核验'} U`);}
   kv(summary,c.plan.maxLevels===11?'完整11笔最坏累计':'单笔含费预算',`${money(c.plan.fullRound)} U`);
@@ -837,6 +849,7 @@ function renderCapital(parent,c,title){
   if(reasons.length){const list=el('ul',undefined,'warning');[...new Set(reasons)].forEach(v=>list.append(el('li',v)));parent.append(list);}
   parent.append(el('p',c.plan.meaning,'muted'));if(c.executionPreview){parent.append(el('h3','下一笔真实订单检查（不代表入场信号）'));c.executionPreview.forEach(v=>parent.append(el('p',`${v.side}：${v.allowed?'本地执行检查通过，平台仍可拒绝':'不可执行'} · ${v.message}`,v.allowed?'muted':'warning')));}const wrap=el('div',undefined,'table-wrap');
   table(wrap,['档位',c.plan.amountMode==='principal'?'本金 / 费用预留 / 总风险 U':'含费预算 / U','全损累计 / U',auto?'按当前资金':'按已填硬限额'],c.plan.levels.map(v=>[`${v.level} 档`,c.plan.amountMode==='principal'?`${money(v.principal??v.nominalAmount)} / ${c.plan.amountsReady?money(v.feeReserve):'待核验'} / ${money(v.budget)}`:money(v.budget),money(v.cumulative),!c.plan.amountsReady?'费用待核验':auto?(c.plan.failureStopped?'已停止':v.level<c.plan.currentLevel?'已过档':c.coverageThroughLevel==null?'待核对':v.level<=c.coverageThroughLevel?'可覆盖':'不足'):v.blockingLabels.length?v.blockingLabels.join('、')+'不足':'兼容']),'');parent.append(wrap);
+  if(c.executionPolicy)kv(summary,'未发送时复判',c.executionPolicy.localBookRecheck?'开启，仅未发送时可再尝试一次':'关闭');
   if(c.executionPolicy?.firstSubmissionOnly)parent.append(el('p','T121：窗口到期保留档位。判断中断超过 10 秒或跳场会清窗口并结束当前轮；已有未决或持仓先对账。','muted'));
   else parent.append(el('p','暂停或网络中断后保留未完成轮次；先核对UNKNOWN与持仓，再恢复原实例并明确开启。gapReset仍按导入策略定义执行。','muted'));
 }
@@ -882,6 +895,15 @@ async function previewDraft(suggest){
     renderCapital($('#config-preview'),c,suggest?'完整计划建议草稿（未保存）':'草稿预检（未保存）');
   }catch(e){if(revision===draftRevision)notify(e.message,true);}
 }
+$('#apply-execution').addEventListener('click',()=>{
+  const form=$('#config-form');
+  for(const [key,value] of Object.entries(state.executionDefaults)){
+    if(state.executionPolicy?.firstSubmissionOnly&&key.startsWith('fok'))continue;
+    const control=form.elements.namedItem(key);if(control)control.value=String(value);
+  }
+  configOptions(form);form.dispatchEvent(new Event('input'));
+  $('#config-draft-status').textContent='已套用通用下单设置，仅修改草稿，请核对后保存。';
+});
 $('#preview-config').addEventListener('click',()=>previewDraft(false));
 $('#suggest-config').addEventListener('click',()=>previewDraft(true));
 $('#config-form').addEventListener('submit',async e=>{
@@ -964,6 +986,18 @@ function renderCredentialSetup(){
   if(pendingSetup&&(setup?.taskId>pendingSetup.id||setup?.status==='idle'&&performance.now()-pendingSetup.at>5000)){discardDraft();pendingSetup=null;}
   const busy=credentialPosting||setup?.status==='running'||Boolean(pendingSetup);
   document.querySelectorAll('#credential-form input, #credential-form button, #clear-credentials, #sync-wallet').forEach(x=>x.disabled=busy);
+  const memory=state?.accountMemory,configured=Object.values(state?.credentialStatus||{}).filter(Boolean).length;
+  $('#credential-summary').textContent='查看凭据状态 · '+configured+' / 5 项已配置';
+  $('#memory-panel').hidden=!memory?.available;
+  if(memory?.available){
+    $('#memory-heading').textContent=memory.current?'已记住此账户':memory.saved?'本机有已保存的账户':'仅本次使用';
+    const verified=configured===5&&state.wallet?.atUs>0;
+    $('#memory-info').textContent=state.liveEnabled?'请先暂停实盘，再管理本机加密副本。':memory.message||
+      (verified?'可用系统加密保存私钥、钱包地址和 API 凭据。':'核对余额成功后可加密保存。未保存时退出即清空。');
+    const save=$('#remember-account');save.hidden=memory.current;save.disabled=busy||state.liveEnabled||!verified;
+    save.textContent=memory.saved?'更新加密副本':'记住此账户';
+    const forget=$('#forget-account');forget.hidden=!memory.saved;forget.disabled=busy||state.liveEnabled;
+  }
   const blocked=credentialBlock(),clock=$('#credential-clock');
   clock.textContent=blocked?`${blocked}。暂不能生成或恢复 API。可先填写，恢复后请手动点击；输入仅在本页暂留 5 分钟。`:'校时已通过，可提交账户认证。认证成功后请单独核对余额。';
   clock.className=blocked?'notice':'positive';
@@ -1003,7 +1037,16 @@ $('#credential-form').addEventListener('submit',async e=>{
   catch(err){result.textContent=err.message;result.className='error-text';}
   finally{credentialPosting=false;renderCredentialSetup();}
 });
-$('#clear-credentials').addEventListener('click',async()=>{if(await action('/api/credentials',{clear:true},'本次进程的凭据已清除。')){discardDraft();$('#credential-result').textContent='本次凭据已清除。';}});
+async function accountMemory(operation){
+  if(credentialPosting||!confirm(operation==='remember'?'仅在自己的电脑使用。确认使用当前系统用户加密保存已核对的签名私钥、交易钱包地址和 API 凭据？下次联网启动会自动恢复，仍需手动开启实盘。':'删除本机加密副本？本次进程仍保留凭据，退出后需重新填写。'))return;
+  credentialPosting=true;renderCredentialSetup();
+  try{const response=await api('/api/credentials/memory',{action:operation},60000);notify(response.result.message);await refresh();}
+  catch(err){notify(err.message,true);}
+  finally{credentialPosting=false;renderCredentialSetup();}
+}
+$('#remember-account').addEventListener('click',()=>accountMemory('remember'));
+$('#forget-account').addEventListener('click',()=>accountMemory('forget'));
+$('#clear-credentials').addEventListener('click',async()=>{if(state.accountMemory?.saved&&!confirm('只清除本次进程的凭据。下次启动仍会恢复，如需彻底清除，请另点「删除加密副本」。'))return;if(await action('/api/credentials',{clear:true},'本次进程的凭据已清除。')){discardDraft();$('#credential-result').textContent='本次凭据已清除。';}});
 $('#bind-form').addEventListener('submit',async e=>{e.preventDefault();await action('/api/orders/reconcile',Object.fromEntries(new FormData(e.target)),'已核对并提交关联。');});
 $('#open-live').addEventListener('click',()=>{if(!state||stateStale)return;if(!state.readiness?.canEnable){const panel=$('#inspect-checks');panel.open=true;panel.scrollIntoView({block:'start'});return;}renderLiveReview();$('#live-form').reset();$('#live-error').textContent='';$('#live-dialog').showModal();});
 $('#close-live').addEventListener('click',()=>$('#live-dialog').close());

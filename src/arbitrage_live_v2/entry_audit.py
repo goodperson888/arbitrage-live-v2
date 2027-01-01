@@ -23,6 +23,8 @@ LABELS = {
     'ema': '首次机会EMA未通过',
     'used': '本场同方向已使用，等待下一场',
     'book': '等待新鲜且价格合适的盘口',
+    'settlement_wait': '上一笔已结算，正在重新核对余额和授权，本场机会保留',
+    'wallet_wait': '余额快照未就绪，等待重新核对，本场机会保留',
     'account_review': '校时已通过，等待余额、授权和外部挂单复核',
     'clock': '等待可靠校时',
     'candles': '分钟线不连续，等待自动补齐后复核指标',
@@ -65,6 +67,9 @@ VIEWS = {'entry': ENTRY_KINDS, 'feed': FEED_KINDS, 'wallet': WALLET_KINDS}
 def code(reason):
     reason = str(reason)
     for fragments, key in (
+        (('上一笔已结算，正在重新核对',), 'settlement_wait'),
+        (('余额快照未就绪',), 'wallet_wait'),
+        (('已有待执行意图',), 'position'),
         (('平台暂时只允许挂单和撤单',), 'post_only'),
         (('分钟线不连续', '等待连续105根'), 'candles'),
         (('平台明确拒绝：费前买入本金低于最低金额',), 'market_buy_minimum'),
@@ -149,6 +154,22 @@ def execution_facts(data):
     return result
 
 
+# Stable public reasons only. No raw account/SDK text in exports.
+RISK_LABELS = {
+    '可用余额尚未核对或已过期': '余额快照已失效，等待重新核对',
+    '自动分档等待重新核对': '自动分档等待余额、授权及外部挂单复核',
+    '已核对可用资金或授权额度不足': '平台余额或授权额度不足',
+    '超过实例可分配资金': '实例剩余资金不足',
+    '全局分配资金投影': '全局分配资金不足',
+    '单笔预算投影': '超过单笔上限',
+    '总风险敞口投影': '超过敞口上限',
+    'UTC当日净亏损投影': '全损后超过 UTC 日亏上限',
+    '已实现高点回撤投影': '全损后超过回撤上限',
+    '账户存在未纳入V2': '存在外部挂单',
+    '校时未就绪、已过期': '校时未通过',
+}
+
+
 def rejection_facts(kind, data):
     if kind == 'ORDER_ACK' and data.get('status') == 'REJECTED':
         value = data.get('rejectionCode')
@@ -163,6 +184,8 @@ def rejection_facts(kind, data):
               ('公共连接已重建', '公共连接已重建'), ('执行规则或盘口占比', '执行配置已变'),
               ('签名前后费用', '费用、价格步长或最小份额已变'))
     detail = next((label for key, label in labels if key in text), None)
+    if not detail:
+        detail = '；'.join(label for key, label in RISK_LABELS.items() if key in text)
     return dict(rejectStage=kind, **({'localReason': detail} if detail else {}))
 
 

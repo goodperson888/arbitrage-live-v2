@@ -13,14 +13,14 @@ DEFAULT_USAGE_PCT = "80"
 DEFAULTS = dict(depthReview="both", depthHeadroomEnabled=False, minOrderPolicy="venue", fokRetryEnabled=False,
                 fokMaxRetries=2, fokRetryIntervalMs=1000, fokRetryWindowMs=5000)
 RETRY_FIELDS = frozenset(field for field in DEFAULTS if field.startswith('fok'))
-CONFIG_FIELDS = {*DEFAULTS, "maxDepthUsagePct"}
+CONFIG_FIELDS = {*DEFAULTS, "maxDepthUsagePct", "localBookRecheck"}
 
 
 def normalize_options(config, changes):
     result = dict(config)
     for key in CONFIG_FIELDS & changes.keys():
         value = changes[key]
-        if key in {"depthHeadroomEnabled", "fokRetryEnabled"}:
+        if key in {"depthHeadroomEnabled", "fokRetryEnabled", "localBookRecheck"}:
             if type(value) is not bool and value not in ("true", "false"):
                 raise Rejected(f"{key}必须为明确的开启或关闭")
             result[key] = value is True or value == "true"
@@ -69,7 +69,15 @@ def policy(config, bundle=None):
         result.update(amountMode="principal", amountPolicyVersion=amounts.VERSION, feeIncluded=False)
     if (bundle or {}).get('runtime', {}).get('family') == 't121':
         result.update(fokRetryEnabled=False, firstSubmissionOnly=True)
+    # Absence means off for older ledgers, including their historical order hashes.
+    if 'localBookRecheck' in options:
+        result['localBookRecheck'] = options['localBookRecheck']
     return result
+
+
+def preset(config):
+    p = policy(config)
+    return {key: p.get(key, False) for key in CONFIG_FIELDS}
 
 
 def evaluate(levels, budget, cap, fee, config, *, quantity=None):
@@ -125,6 +133,10 @@ def require(levels, budget, cap, fee, config, *, quantity=None):
     return result
 
 
+class BookMoved(Rejected):
+    """The local price or liquidity check failed before dispatch."""
+
+
 def review_depth(book, order, fee, config, *, final, ask_min):
     """Initial full depth is mandatory. A lighter repeat check never changes the signed order."""
     from . import amounts
@@ -135,7 +147,7 @@ def review_depth(book, order, fee, config, *, final, ask_min):
     if not strict:
         best = min((dec(p) for p, size in levels if dec(size) > 0), default=None)
         if best is None or not dec(ask_min) <= best <= dec(cap):
-            raise Rejected('最新卖一为空或超出策略允许价格区间；不发送')
+            raise BookMoved('最新卖一为空或超出策略允许价格区间；不发送')
         if not final:
             # The caller discards the signing snapshot. Do not total depth just to throw it away.
             return {}
@@ -145,11 +157,11 @@ def review_depth(book, order, fee, config, *, final, ask_min):
                           order['execution']['rules'], config)
     if not quote:
         if strict:
-            raise Rejected('限价内完整预算深度不足')
+            raise BookMoved('限价内完整预算深度不足')
         quote = dict(fullBudgetAvailable=False)
     depth = evaluate(levels, order['budget'], cap, fee, config, quantity=order['quote'].get('shares'))
     if strict and not depth['allowed']:
-        raise Rejected(depth['message'])
+        raise BookMoved(depth['message'])
     if not strict:
         depth.update(advisoryOnly=True, message='仅记录当前深度，交平台 FOK 判断整单成交或零成交')
     quote['liquidity'] = depth

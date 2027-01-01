@@ -217,7 +217,10 @@
       if(!blob.size||blob.size>16777216||(file.saved&&file.byteLength!==blob.size))throw Error('下载内容大小异常，请检查本机文件或缩短时段。');
       url=URL.createObjectURL(blob);link.href=url;
       link.download='V2-'+tag+'-'+stamp(r.startUs)+'-'+stamp(r.endUs)+'.comparison.json';
-      status.textContent='对照包已生成 · 来源 '+tag+' · '+instances.length+' 个实例 · '+Object.keys(r.orders).length+' 笔策略订单 · '+[...strategies].join('、')+'。只需发送 .comparison.json 文件。';
+      const orders=Object.values(r.orders), windows=orders.map(o=>o.comparisonContext?.follow).filter(f=>f?.roundIndex);
+      const prior=windows.filter(f=>f.previousOutcome).length;
+      status.textContent='对照包已生成 · 来源 '+tag+' · '+instances.length+' 个实例 · '+orders.length+' 笔策略订单 · '+[...strategies].join('、')+'。'
+        +(windows.length?'其中 '+windows.length+' 笔有跟随场次，'+prior+' 笔含上一场记录。':'')+'只需发送 .comparison.json 文件。';
       $('#comparison-path').textContent=file.saved?'本机副本已校验（下次覆盖） · '+file.byteLength.toLocaleString()+' 字节 · '+file.path:file.error;
       $('#comparison-output').hidden=false;link.click();
     }catch(error){status.textContent=error.message;status.className='error-text';}

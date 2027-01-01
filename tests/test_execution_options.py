@@ -410,3 +410,70 @@ def test_retry_real_fill_is_accounted_once_and_settled_once(audit_env, step, com
     assert a["step"] == (0 if step == 10 else step + 1)
     assert a["failureStopped"] == (step == 10)
     assert D(e.store.read()["orders"][order["id"]]["confirmedCost"]) == confirmed * D(".4168")
+
+
+@pytest.mark.parametrize('mode,sizing,step', [('A5','fixed',0), ('A5','martin11',3),
+                                              ('window','martin11',10), ('engulfing','martin11',1)])
+@pytest.mark.parametrize('phase', ['before_sign', 'after_sign'])
+def test_local_recheck_reuses_original_opportunity_then_counts_only_actual_fok(audit_env, mode, sizing, step, phase):
+    e = audit_env
+    instance, before = start(e, mode=mode, sizing=sizing, step=step, localBookRecheck=True, fokMaxRetries=1)
+    prepare = e.transport.prepare
+    first = fail_once(e, phase)
+    e.transport.prepare = prepare
+    s = e.store.read()
+    assert s['instances'][instance]['unsentRecheck'] == first and e.transport.posts == 0
+    advance(e, mode=mode)  # depth still too thin
+    assert len(e.store.read()['orders']) == 1
+    def reject(_):
+        e.transport.posts += 1
+        return dict(rejected=True, code='fok_not_filled')
+    e.transport.submit = reject
+    e.feed.value['books']['UP']['asks'] = [['.40', '10000']]
+    for _ in range(4):
+        advance(e, mode=mode)
+    after, account = unchanged(e, instance, before)
+    orders = sorted(after['orders'].values(), key=lambda o: o['attempt'])
+    assert len(orders) == 3 and e.transport.posts == 2
+    assert orders[1]['retryOf'] == first and orders[2]['retryOf'] == orders[1]['id']
+    assert orders[1]['decisionId'] != orders[0]['decisionId']
+    assert all(o['nominalAmount'] == str(2**step) and o['side']=='UP' for o in orders)
+    assert after['probes'] == s['probes'] and account['attempted'] == ['fixture-market|UP']
+    assert not after['instances'][instance].get('unsentRecheck')
+
+
+@pytest.mark.parametrize('cause', ['off','pause','subscription','level','probe','veto','unknown','signal'])
+def test_local_recheck_cannot_be_chained_or_follow_stale_evidence(audit_env, cause):
+    e = audit_env
+    instance, _ = start(e, localBookRecheck=cause != 'off')
+    fail_once(e, 'before_sign')
+    if cause == 'pause':
+        e.engine.pause()
+        e.engine.enable('开启真实交易')
+    if cause in ('level', 'probe'):
+        with e.store.transaction() as s:
+            if cause == 'level':
+                s['instances'][instance]['account']['step'] += 1
+            else:
+                next(iter(s['probes'].values()))['allowed'] = False
+    if cause == 'veto':
+        original = e.transport.prepare
+        def move(order):
+            e.feed.value['books']['UP']['asks'] = [['.40','.01']]
+            return original(order)
+        e.transport.prepare = move
+    e.transport.fail_submit = cause == 'unknown'
+    def renew(snap):
+        snap['books']['UP']['asks'] = [['.40','10000']]
+        if cause == 'subscription':
+            snap['feed']['bookGeneration'] = 1
+        if cause == 'signal':
+            snap['feed']['spot'] = None
+    advance(e, mutate=renew)
+    advance(e, mutate=lambda s: s['books']['UP'].update(asks=[['.40','10000']]))
+    state = e.store.read()
+    assert len(state['orders']) == (2 if cause in ('veto','unknown') else 1)
+    assert e.transport.posts == int(cause == 'unknown')
+    assert not state['instances'][instance].get('unsentRecheck')
+    if cause == 'unknown':
+        assert not e.engine.live_enabled and any(o['status']=='UNKNOWN' for o in state['orders'].values())

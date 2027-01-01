@@ -1,7 +1,7 @@
 """One-sided, bounded comparison evidence. No signal evaluation or order construction."""
 from decimal import Decimal
 
-from . import order_rules
+from . import clock_recovery, entry_audit, order_rules
 from .common import dec
 from .entry_audit import mapping, number
 from .pricing import fresh
@@ -75,6 +75,7 @@ def capture(runtime, state, inst, bundle, snap, now, evidence, view, events, sus
                  anchor=opening.get('price'), barEndUs=view.get('indicatorEndUs'), atr=metrics.get('ATR'),
                  score=metrics.get('共享核心距离分数'), askMin=spec.get('askMin'), strategyCap=str(cap),
                  feeRate=fee.get('rate'), feeExponent=fee.get('exponent'))
+    trace.update(reasonCode=evidence.get('code'), recoveryStage=evidence.get('recoveryStage'))
     if spec['mode'] == 't121':
         if not suspended and 'ATTEMPT' not in events and evidence['code'] in ('book', 'depth'):
             trace['stage'] = 'preflight'
@@ -106,7 +107,8 @@ def public(raw):
     if raw.get('schemaVersion') != 1 or type(raw.get('atUs')) is not int or not 0 <= raw['atUs'] < 2**53:
         return None
     out = _fields(raw, dict(mode=('live', 'observe'), side=('UP', 'DOWN'), sizing=('fixed', 'martin11'),
-                            amountMode=('principal', 'total'), stage=STAGES),
+                            amountMode=('principal', 'total'), stage=STAGES,
+                            reasonCode=tuple(entry_audit.LABELS), recoveryStage=tuple(clock_recovery.STAGES)),
                   ('atUs', 'marketStartUs', 'marketEndUs', 'probeAtUs', 'spotSourceUs', 'barEndUs'),
                   ('budget', 'spot', 'anchor', 'atr', 'score', 'askMin', 'strategyCap', 'feeRate', 'feeExponent'))
     out['schemaVersion'] = 1

@@ -97,6 +97,30 @@ async def sample(http, source, url, *, wall=now_us, monotonic_ns=time.monotonic_
         return value
 
 
+def transient_delay(previous, samples, now):
+    """Allow one immediate second measurement, never certify a bad sample."""
+    if (previous.get('status') != 'synced' or not previous.get('generation')
+            or previous.get('nextSampleSeconds') != 15
+            or not 0 <= now - previous['atUs'] <= 20_000_000
+            or not 0 <= previous['uncertaintyUs'] <= TOLERANCE_US
+            or len(samples) != 2 or {v['source'] for v in samples} != {'binance', 'clob'}):
+        return None
+    failed = [v for v in samples if v['status'] != 'ok']
+    if len(failed) != 1:
+        return None
+    bad = failed[0]
+    if bad['status'] != 'slow' and not (bad['status'] == 'unavailable' and bad.get('failureCode') == 'timeout'):
+        return None
+    # Do not mask conflicting offsets, a clock jump, or a stale/cached answer.
+    offset, error = previous['compensationUs'], previous['uncertaintyUs']
+    low, high = offset - error, offset + error
+    for v in samples:
+        if v['status'] != 'unavailable':
+            low = max(low, v['offsetLowerUs'])
+            high = min(high, v['offsetUpperUs'])
+    return bad['source'] if low <= high else None
+
+
 def evaluate(samples, *, at_us):
     statuses = {s["status"] for s in samples}
     reason = next((v for v in ("unavailable", "invalid", "clock_changed", "cached", "slow", "skewed") if v in statuses), "ok")

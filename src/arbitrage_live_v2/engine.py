@@ -8,14 +8,14 @@ from datetime import datetime, timezone
 from decimal import Decimal as D
 from uuid import uuid4
 
-from . import network, runtime_errors, book_savings, decision_trace, entry_motion
+from . import network, runtime_errors, book_savings, decision_trace, entry_motion, follow_evidence
 from . import __version__, accounting, capital, risk, order_rules, readiness, liquidity_guard, execution_retry, entry_status, live_control, entry_audit, clock_recovery
 from .audit import ACCOUNT_FIELDS, decision_evidence, decision_id, evidence_copy, link, snapshot_evidence
 from .sdk_metadata import MetadataConflict
 from .common import Rejected, canonical, dec, digest, now_us, safe_error
 from .core import entry_time, run_config_hash
 from .pricing import fresh, quote_budget
-from . import amounts, availability, incident
+from . import amounts, availability, incident, local_recheck
 from .account_health import AccountHealth, review_step
 from . import recovery, manual_test, fok_receipt, fee_review
 from .review_diagnostics import ReviewConflict
@@ -112,8 +112,10 @@ class Engine:
         self.worker_monitor = None
         from .account_setup import AccountSetup
 
+        self.account_memory = None
         self.account_setup = AccountSetup(self)
         self.account_health = AccountHealth()
+        self._wallet_read_lock = threading.Lock()
         self._last_grid = None
         self.store.verify_events()
         with self.store.transaction() as state:
@@ -145,6 +147,7 @@ class Engine:
                     order["status"] = "UNKNOWN"
             self.store.event("PROCESS_STARTED", session=self.session, mode="observe", recovery=True)
         self.motion = entry_motion.Trail()
+        self.follow_samples = follow_evidence.Samples()
         self.execution_diagnostics = None
         self._diagnostic_last_us = 0
         self.diagnostic_error = None
@@ -344,13 +347,19 @@ class Engine:
                 self.store.event("INSTANCE_CONFIG_CHANGED", instanceId=inst["id"],
                                  previousConfigHash=previous_hash, configHash=inst["configHash"],
                                  cycleId=account["cycleId"], riskVersion=capital.VERSION)
-            defaults = new
-            if (state['active'] and bundle['runtime']['family'] == 't121'
-                    and liquidity_guard.RETRY_FIELDS.isdisjoint(changes)):
-                # Saving unrelated T121 limits must not replace the retry defaults for new inventory instances.
-                defaults = dict(new)
-                for field in liquidity_guard.RETRY_FIELDS:
-                    defaults[field] = state['config'].get(field, liquidity_guard.DEFAULTS[field])
+            # Keep the common execution preset independent of saved instance snapshots.
+            # A capital-only edit on a restored strategy must not replace the preset.
+            defaults = dict(new)
+            preset = state['config']
+            groups = (liquidity_guard.RETRY_FIELDS, {'depthReview', 'depthHeadroomEnabled', 'maxDepthUsagePct'},
+                      {'minOrderPolicy'}, {'localBookRecheck'})
+            for group in groups:
+                if group.isdisjoint(changes):
+                    for field in group:
+                        if field in preset:
+                            defaults[field] = preset[field]
+                        else:
+                            defaults.pop(field, None)
             state["config"] = defaults
             self._refresh_auto_capital(state, self.clock())
             self.store.event("CONFIG_CHANGED", overrides=changes, configHash=digest(defaults), riskVersion=capital.VERSION)
@@ -494,6 +503,12 @@ class Engine:
             live_control.record(self.store, code, at_us=at_us, clock_reason=clock_reason)
 
     def sync_wallet(self, *, background=False):
+        # Direct reviews and queued refreshes share one AccountHealth measurement.
+        # Serialize just reads, never hold the order/engine lock across account I/O.
+        with self._wallet_read_lock:
+            return self._sync_wallet(background=background)
+
+    def _sync_wallet(self, *, background):
         health = self.account_health
         before = self.store.read()
         epoch = before.get('walletEpoch', 0)
@@ -544,6 +559,7 @@ class Engine:
             known = {o.get("remoteId") for o in state["orders"].values()}
             external = [o for o in opens if o["remoteId"] not in known]
             state["wallet"] = dict(wallet, externalOrders=external)
+            state.pop('settlementRefreshEpoch', None)
             if proof:
                 state["accountIdentity"] = proof.owner
             self._refresh_auto_capital(state, now)
@@ -597,6 +613,8 @@ class Engine:
         state["accountIdentity"] = identity.owner if identity else None
         self._invalidate_wallet(state)
         state["wallet"] = dict(balance=None, allowance=None, atUs=0, status="等待只读核对", externalOrders=external)
+        if self.account_memory:
+            self.account_memory.changed()
         self.store.event(event, accountContinuityVersion=recovery.VERSION)
 
     def _identity(self, values=None):
@@ -653,6 +671,9 @@ class Engine:
                     raise Rejected('请先确认到期后仅限原轮次继续真实交易，收尾无时间上限')
                 state['finishConsentV1'] = True
                 self.store.event('LICENSE_FINISH_CONSENT', version=1, instanceId=inst['id'])
+            if not self.live_enabled:
+                inst.pop('unsentRecheck', None)
+                self.follow_samples = follow_evidence.Samples()
             self.live_enabled = True
             self.store.event(
                 "LIVE_ENABLED", instanceId=inst["id"], configHash=inst["configHash"], session=self.session
@@ -1041,10 +1062,18 @@ class Engine:
                 account['cash'] = account['fundedAllocation'] = str(virtual)
             attempted_before = len(account["attempted"])
 
+            wallet_wait = None
+
             def runtime_quote(levels, budget, cap):
+                nonlocal wallet_wait
                 # T121 consumes the closed-bar signal even when the venue fee
                 # is unavailable. Never consume a submission or quote without it.
                 if not fee_ready:
+                    return None
+                # Let the shared T121 core consume the closed candle and maintain its
+                # window. Withhold an executable quote, not the trigger, while stale.
+                if live and spec['mode'] == 't121' and not readiness.wallet_ready(state['wallet'], inst['config'], now):
+                    wallet_wait = 'settlement_wait' if state.get('settlementRefreshEpoch') else 'wallet_wait'
                     return None
                 # Contract: decide appends attempted ONLY after the immutable 1U
                 # probe, before its single actual-rung resize. Never distinguish
@@ -1073,6 +1102,12 @@ class Engine:
                 if kind == "ATTEMPT" and account.get("pending"):
                     attempt_ns[0] = self.timings.now()
                     pending = account["pending"]
+                    if recheck:
+                        if pending['side'] != recheck['side'] or dec(pending['budget']) != dec(recheck['nominalAmount']):
+                            raise Rejected('原未发送意图的方向或档位已改变')
+                        details['recheckOfDecisionId'] = recheck.get('decisionId')
+                        pending.update(attempt=2, localRecheckUsed=True, rootOrderId=recheck['id'], retryOf=recheck['id'],
+                                       firstCreatedUs=recheck['createdUs'])
                     try:
                         pending["decisionId"] = decision_id(inst["id"], pending, "live" if live else "observe")
                     except Exception:
@@ -1093,6 +1128,12 @@ class Engine:
                 )
 
             retry_handled = live and self._retry_tick(state, inst, snap, now, quote, dispatch)
+            recheck = (local_recheck.candidate(state, inst, snap, now, self.session, self.core)
+                       if live and spec['mode'] == 't121' else None)
+            if recheck:
+                # Run the same closed-bar/window/quote checks on a fresh grid.
+                # Restore the original market guard even if the quote is still absent.
+                account['lastAttempt'] = None
             reason = inst["reason"] if retry_handled else self.core.decide(
                 account,
                 spec,
@@ -1109,8 +1150,31 @@ class Engine:
                 base_amount=inst["config"]["baseAmount"] or bundle["sizing"]["baseAmount"],
                 order_delay_us=0 if live else 300000,
             )
+            if recheck:
+                account['lastAttempt'] = recheck['market']['marketId']
+                if 'ATTEMPT' in events:
+                    inst.pop('unsentRecheck', None)
+            elif live and not retry_handled and spec['mode'] != 't121' and inst.get('unsentRecheck'):
+                # Normal signals take precedence; never suppress a different side to retry an old one.
+                recheck = local_recheck.candidate(state, inst, snap, now, self.session, self.core)
+                if recheck:
+                    pending = local_recheck.inventory_pending(recheck, inst['config'], spec, snap, now, self.core)
+                    if pending:
+                        inst.pop('unsentRecheck', None)
+                        account['pending'] = pending
+                        emit('ATTEMPT', marketId=market['marketId'], side=pending['side'], budget=pending['budget'])
+                        reason = '本地未发送，盘口恢复后重新判断一次'
+                    else:
+                        reason = '上次未发送，等待原方向的有效盘口及完整深度'
             if not fee_ready and account['window'] and not account['pending'] and not account['position']:
                 reason = '等待市场真实费率'
+            if wallet_wait:
+                reason = entry_audit.LABELS[wallet_wait]
+            elif spec['mode'] == 't121' and reason == '账户已停止、没有窗口或已有持仓/待执行单':
+                if account.get('position'):
+                    reason = '已有持仓，等待官方结算'
+                elif account.get('pending'):
+                    reason = '已有待执行意图，等待订单核对'
             inst["reason"] = reason
             if live and account["stopped"]:
                 self._disable_live("strategy_stopped", at_us=now)
@@ -1192,6 +1256,8 @@ class Engine:
             execution=execution,
             orderType=rules['orderType'],
             attempt=attempt,
+            entryStep=inst['account']['step'],
+            localRecheckUsed=bool(pending.get('localRecheckUsed')),
             rootOrderId=pending.get("rootOrderId", key),
             retryOf=pending.get("retryOf"),
             retryContext=deepcopy(pending.get("retryContext")),
@@ -1254,6 +1320,7 @@ class Engine:
 
     def _cancel_retries(self, state, reason, inst=None):
         for item in ([inst] if inst else state["instances"].values()):
+            item.pop('unsentRecheck', None)
             retry = item.pop("executionRetry", None)
             if retry:
                 self.store.event("FOK_RETRY_STOPPED", instanceId=item["id"], reason=reason, retry=retry)
@@ -1272,7 +1339,7 @@ class Engine:
             inst["reason"] = reason
             return True
         if now < retry["dueUs"]:
-            inst["reason"] = f"FOK明确零成交，等待第{retry['attempt'] - 1}次重试；档位不变"
+            inst["reason"] = f"FOK明确零成交，等待第{retry['attempt'] - 1 - int(retry.get('localRecheckUsed', False))}次重试；档位不变"
             return True
         pending = execution_retry.intent(order, retry, now)
         inst["account"]["pending"] = pending  # Select the actual side in the shared execution checks.
@@ -1292,7 +1359,7 @@ class Engine:
             inst["reason"] = str(exc)
         else:
             inst.pop("executionRetry", None)
-            inst["reason"] = f"同一机会第{new['attempt'] - 1}次重试，金额和倍投档位保持"
+            inst["reason"] = f"同一机会第{new['attempt'] - 1 - int(new['localRecheckUsed'])}次重试，金额和倍投档位保持"
             self.store.event("FOK_RETRY_INTENT", orderId=new["id"], retryOf=order["id"],
                              rootOrderId=new["rootOrderId"], attempt=new["attempt"], **link(new))
             dispatch.append(new["id"])
@@ -1351,6 +1418,7 @@ class Engine:
             if action == "submit":
                 self.timings.mark(order_id, "queued")
             self.jobs[key] = pool.submit(safe)
+            return True
 
     def _send_review(self, state, order, snap, now, *, final=False):
         inst = state["instances"][order["instanceId"]]
@@ -1376,6 +1444,11 @@ class Engine:
             issues.append("执行规则或盘口占比配置已改变；旧意图不再发送")
         if order.get("amountMode", "total") != amounts.mode(inst["config"]):
             issues.append("本金/含费口径已改变；旧意图不再发送")
+        if order.get('localRecheckUsed') and not order.get('retryContext'):
+            old = state['orders'].get(order.get('retryOf'))
+            if (not local_recheck.valid(state, inst, old, snap, now, self.session, self.core, order_id=order['id'])
+                    or old['side'] != order['side'] or old['nominalAmount'] != order['nominalAmount']):
+                issues.append('原未发送证据、信号或档位已改变，取消本地复判')
         if order.get("retryContext"):
             if not execution_retry.proven_zero(state["orders"].get(order.get("retryOf"))):
                 issues.append("前次订单不再具有明确零成交证据，禁止重试")
@@ -1402,6 +1475,8 @@ class Engine:
                 # Validate the original order that will actually be signed/sent.
                 order_rules.check(order["budget"], order["cap"], order["quote"], rules)
             except Rejected as exc:
+                if isinstance(exc, liquidity_guard.BookMoved):
+                    order['localBookVeto'] = True
                 issues.append(str(exc))
         return issues, quote
 
@@ -1414,9 +1489,14 @@ class Engine:
         order.update(status="REJECTED", reserve="0", reason="；".join(issues))
         order["executionTiming"] = self.timings.snapshot(order["id"], "rejected")
         self._clear_pending(state, order)
+        inst = state['instances'][order['instanceId']]
         if not order.get('manualTest'):
-            state["instances"][order["instanceId"]]["reason"] = order["reason"]
-        self.store.event(phase, orderId=order["id"], reasons=issues, cycleId=order["cycleId"],
+            inst['reason'] = order['reason']
+        recheck = bool(self.live_enabled and not self.clock_hold and local_recheck.eligible(order))
+        if recheck:
+            inst['unsentRecheck'] = order['id']
+            inst['reason'] += '；未发送，本场保留一次重新判断机会'
+        self.store.event(phase, localRecheck=recheck, orderId=order["id"], reasons=issues, cycleId=order["cycleId"],
                          orderType=order.get('orderType'),
                          entryMotion=(order.get('comparisonEvidence') or {}).get('entryMotion'),
                          configHash=order["configHash"], riskVersion=capital.VERSION,
@@ -1598,7 +1678,7 @@ class Engine:
                         and order['session'] == self.session and order.get('clockGeneration', 0) == (self._clock_generation or 0)):
                     spec = state['bundles'][inst['contentHash']]['strategy']['definition']
                     if spec['mode'] == 't121':
-                        retry, stopped = None, 'T121 每场仅尝试一次，零成交不升档' if code == 'fok_not_filled' else None
+                        retry, stopped = None, 'T121 每场最多发送一次，零成交不升档' if code == 'fok_not_filled' else None
                     else:
                         retry, stopped = execution_retry.schedule(order, inst, self.clock(), self.session)
                     if retry:
@@ -2008,6 +2088,7 @@ class Engine:
             day = datetime.fromtimestamp(now / 1000000, timezone.utc).date().isoformat()
             state["daily"][day] = str(dec(state["daily"].get(day, "0")) + pnl)
             self._invalidate_wallet(state)
+            state['settlementRefreshEpoch'] = state['walletEpoch']
             self.store.event(
                 "OFFICIAL_SETTLEMENT",
                 at_us=now,
@@ -2086,6 +2167,10 @@ class Engine:
                     for field in ('askMin', 'strategyCap', 'score'):
                         trace.pop(field, None)
                 evidence['decisionTrace'] = trace
+                feed = snap['feed']
+                generation = (feed.get('timeSync', {}).get('generation'),
+                              feed.get('publicRecovery', {}).get('generation'), inst.get('configHash'))
+                self.follow_samples.record(trace, account, evidence['code'], generation)
             except Exception as exc:
                 runtime_errors.capture(self.store, 'diagnostics', exc)
         if not self.motion.current and evidence.get('side'):
@@ -2183,9 +2268,11 @@ class Engine:
             if hasattr(type(self.transport), "credential_status")
             else {},
             accountSetup=self.account_setup.snapshot(),
+            accountMemory=self.account_memory.status() if self.account_memory else dict(available=False),
             accountHealth=self.account_health.snapshot(),
             accountRecovery=recovery.account_view(state, credentials),
             execution=self.execution_status(state, snap.get("market")),
+            executionDefaults=liquidity_guard.preset(state['config']),
             executionPolicy=liquidity_guard.policy(inst['config'], state['bundles'][inst['contentHash']])
                 if inst else liquidity_guard.policy(state['config']),
             error=self.error,

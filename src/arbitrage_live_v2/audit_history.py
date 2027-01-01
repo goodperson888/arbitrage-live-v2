@@ -57,6 +57,7 @@ STATUS = {'REJECTED': '已拒绝', 'UNKNOWN': '结果未知', 'ACKNOWLEDGED': '�
           'CANCELED': '未成交结束', 'CANCEL_REQUESTED': '取消待核对'}
 # Old snapshots share a generic `signal` code. Preserve only exact known public phrases.
 SIGNALS = (
+    '已有持仓，等待官方结算', '已有待执行意图，等待订单核对',
     '本场K线未命中', '本场信号已检查，等待新窗口', '等待连续105根已收盘分钟线及发布延迟',
     '卖盘为空或卖一不低于0.50', '等待低于0.50且足够当前档完整预算的盘口', '本场已提交，不补单',
     '等待本场开始或已到末60秒', '盘口缺失或超过2秒', '账户已停止、没有窗口或已有持仓/待执行单',
@@ -313,6 +314,8 @@ def _event(at, kind, data, db, seq=None):
                       'metadata', 'price_range'):
             row['code'] = reason
             row['message'] += ' · ' + audit.LABELS[reason]
+    if kind in ('SIGN_GATE_REJECTED', 'SEND_GATE_REJECTED') and data.get('localRecheck') is True:
+        row.update(localRecheck=True, message=row['message'] + '；未发送，本场保留一次重新判断机会')
     if data.get('manualTest') is True:
         row['manualTest'] = True
         row['message'] = '手动试单 · ' + row['message']

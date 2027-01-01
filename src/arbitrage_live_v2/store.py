@@ -44,6 +44,7 @@ def initial_state():
             depthHeadroomEnabled=False,
             # Only inserted for a new ledger. Existing settings keep their saved or legacy policy.
             depthReview="entry",
+            localBookRecheck=True,
             minOrderPolicy="venue",
             fokRetryEnabled=False,
             fokMaxRetries=2,

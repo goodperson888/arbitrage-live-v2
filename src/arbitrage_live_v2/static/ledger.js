@@ -21,7 +21,8 @@
       if(current.remoteId)act.append(button('撤单并核对',()=>action('/api/orders/cancel',{orderId:o.id},'已安排撤单，资金在成交核对后释放。'),'quiet danger'));
     }
     const detail=orderRecoveryCell(o,act,pos), resolved=pos?.status==='RESOLVED';
-    const source=o.manualTest?'手动试单':o.attempt>1?`策略重试 ${o.attempt-1}`:'策略订单';
+    const retries=o.attempt-1-(o.localRecheckUsed?1:0);
+    const source=o.manualTest?'手动试单':retries>0?`FOK 重试 ${retries}`:o.localRecheckUsed?'未发复判':'策略订单';
     const direction=o.side==='UP'?'买涨 ↑':'买跌 ↓';
     const market=pair(direction,source,o.side==='UP'?'positive':'warning');
     market.title=`${o.market.slug} · ${o.id}`;

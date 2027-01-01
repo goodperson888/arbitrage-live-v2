@@ -26,7 +26,8 @@ def schedule(order, inst, now, session):
     if not proven_zero(order):
         return None, "回执不能证明整单零成交，禁止重试"
     attempt = order.get("attempt", 1)
-    if attempt > settings["fokMaxRetries"]:
+    # An unsent local intent is not a venue submission. Keep attempt unique for audit IDs.
+    if attempt - int(bool(order.get('localRecheckUsed'))) > settings["fokMaxRetries"]:
         return None, "已达到最大重试次数（不含首次）"
     first = order.get("firstCreatedUs", order["createdUs"])
     deadline = first + settings["fokRetryWindowMs"] * 1000
@@ -34,12 +35,13 @@ def schedule(order, inst, now, session):
     if due >= deadline:
         return None, "原始机会的重试有效期不足"
     return dict(orderId=order["id"], rootOrderId=order.get("rootOrderId", order["id"]),
+                localRecheckUsed=bool(order.get('localRecheckUsed')),
                 attempt=attempt + 1, dueUs=due, expiresUs=deadline, session=session,
                 configHash=inst["configHash"], cycleId=inst["account"]["cycleId"],
                 step=inst["account"]["step"], budget=order.get("nominalAmount", order["budget"])), None
 
 
-def validate(retry, order, inst, snap, now, session, core, spec, trail, *, order_id=None):
+def validate(retry, order, inst, snap, now, session, core, spec, trail, *, order_id=None, check_book=True):
     """Return a Chinese terminal reason; no bookkeeping/first-opportunity reset."""
     account = inst["account"]
     if spec['mode'] == 't121':
@@ -62,7 +64,7 @@ def validate(retry, order, inst, snap, now, session, core, spec, trail, *, order
     if not spec["minRemaining"] <= remaining <= spec["maxRemaining"] or now >= market["endUs"]:
         return "已超出原策略入场窗口，原机会不重试"
     runtime = core.runtime
-    if not runtime.book_allowed(spec, snap["books"].get(order["side"]), now):
+    if check_book and not runtime.book_allowed(spec, snap["books"].get(order["side"]), now):
         return "盘口陈旧或卖一不在原入场范围，原机会不重试"
     if spec["mode"] in {"window", "engulfing"}:
         window = account["window"]
@@ -86,7 +88,7 @@ def intent(order, retry, now):
                   decisionId=order.get("decisionId"), retryOf=order["id"],
                   rootOrderId=retry["rootOrderId"], attempt=retry["attempt"],
                   firstCreatedUs=order.get("firstCreatedUs", order["createdUs"]),
-                  retryContext=deepcopy(retry))
+                  localRecheckUsed=retry.get('localRecheckUsed', False), retryContext=deepcopy(retry))
     if order.get("comparisonEvidence"):
         result["comparisonEvidence"] = deepcopy(order["comparisonEvidence"])
     return result

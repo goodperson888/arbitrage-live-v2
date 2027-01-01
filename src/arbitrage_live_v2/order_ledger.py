@@ -8,7 +8,7 @@ from .common import Rejected
 from .store import OPEN_ORDERS, Store
 
 TIMES = {'created': 'createdUs', 'opened': 'openedUs', 'resolved': 'resolvedUs'}
-ORDER_FIELDS = ('id', 'instanceId', 'manualTest', 'attempt', 'side', 'createdUs', 'status', 'budget',
+ORDER_FIELDS = ('id', 'instanceId', 'manualTest', 'attempt', 'localRecheckUsed', 'side', 'createdUs', 'status', 'budget',
                 'reserve', 'confirmedCost', 'confirmedQuantity', 'cap', 'remoteId', 'reason', 'feeReviewed',
                 'reconciliation', 'sendLiquidity', 'rejectionCode', 'rejectionDepth', 'receipt', 'integrityIssue',
                 'reviewConflict', 'cycleId', 'rejectStage', 'executionTiming', 'localDepth', 'metadataReview')

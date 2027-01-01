@@ -4,6 +4,6 @@
     "__init__.py": "f0982242fe72da27a8053f213bf4cb012081760a1f1704bb5eec6da7a2047b9e",
     "contract.py": "7814048e9cf6b2cef31a1efbc95d375681fadc1f812386f35c6c7fbc0df29eb9",
     "storage.py": "33edf0e8e47d48fe208aae01cde3985092513a4102caec7a07d4762b057a4898",
-    "observer.py": "fe7754293d8f87e9e4ed77dfaff021fc9cfb9ef8138bb59caa1df8e49cec9ae2"
+    "observer.py": "3f44eb28b8379c6f40a96a2b03844fcd2819df997ad402d1c6625e4bc749888f"
   }
 }
